@@ -161,6 +161,18 @@ impl MainWindow {
             .css_classes(["flat"])
             .build();
 
+        // Primary menu: app-level actions that do not belong on the composer.
+        let menu = gtk::gio::Menu::new();
+        menu.append(Some("MCP Servers…"), Some("app.mcp-servers"));
+        menu.append(Some("New Chat"), Some("app.new-chat"));
+        menu.append(Some("Quit"), Some("app.quit"));
+        let menu_button = gtk::MenuButton::builder()
+            .icon_name("open-menu-symbolic")
+            .tooltip_text("Main Menu")
+            .menu_model(&menu)
+            .build();
+
+        content_header.pack_end(&menu_button);
         content_header.pack_end(&model_button);
         content_header.pack_end(&thinking_button);
         content_header.pack_start(&usage_button);

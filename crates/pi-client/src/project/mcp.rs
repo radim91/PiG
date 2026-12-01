@@ -1,0 +1,504 @@
+//! MCP server configuration and live state.
+//!
+//! What is reachable over RPC was measured rather than assumed; see
+//! `docs/mcp-feasibility.md`. In short:
+//!
+//! - There is **no** structured command for listing servers. `/mcp` is
+//!   reachable through `prompt`, but answers with a fire-and-forget `notify`
+//!   holding one human-readable line per server.
+//! - `login`, `logout` and `reconnect` work as `/mcp <verb> <server>`. Enabling,
+//!   disabling and exposure changes are TUI-only.
+//!
+//! So the server *list* comes from the documented `mcp.json` files, which are
+//! stable standard-format JSON, and live state is overlaid by parsing the
+//! notify text. A line PiG cannot parse yields [`ServerState::Unknown`] rather
+//! than an error: the config is the source of truth, the prose is a bonus.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// One entry in an `mcp.json` file.
+///
+/// Only the fields PiG displays are typed; the rest are preserved implicitly by
+/// never writing these files back. PiG does not edit MCP configuration.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerConfig {
+    /// Stdio servers. Mutually exclusive with `url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// HTTP servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Absent means enabled: `enabled: false` keeps an entry without
+    /// connecting to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+impl ServerConfig {
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    /// How the server is reached, for display.
+    pub fn transport(&self) -> String {
+        if let Some(url) = &self.url {
+            return url.clone();
+        }
+        match &self.command {
+            Some(command) if self.args.is_empty() => command.clone(),
+            Some(command) => format!("{command} {}", self.args.join(" ")),
+            // An entry with neither only overrides `enabled`/exposure of a
+            // user-level server with the same name.
+            None => "(override)".to_string(),
+        }
+    }
+}
+
+/// The `mcp.json` document.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpConfig {
+    #[serde(default)]
+    pub mcp_servers: BTreeMap<String, ServerConfig>,
+}
+
+/// Where a server was configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigScope {
+    /// `~/.pi/agent/mcp.json`.
+    User,
+    /// `<project>/.pi/mcp.json`, read only after project trust is granted.
+    Project,
+}
+
+/// Live state of a server, parsed from `/mcp`'s output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerState {
+    Connected {
+        tools: usize,
+    },
+    Disabled,
+    Failed {
+        error: String,
+    },
+    /// Needs sign-in before it will connect.
+    NeedsAuth,
+    /// No line for this server, or a line PiG could not parse.
+    Unknown,
+}
+
+impl ServerState {
+    pub fn label(&self) -> String {
+        match self {
+            ServerState::Connected { tools } => {
+                format!(
+                    "Connected · {tools} tool{}",
+                    if *tools == 1 { "" } else { "s" }
+                )
+            }
+            ServerState::Disabled => "Disabled".into(),
+            ServerState::Failed { .. } => "Failed".into(),
+            ServerState::NeedsAuth => "Sign-in required".into(),
+            ServerState::Unknown => "Unknown".into(),
+        }
+    }
+
+    /// Whether offering Reconnect makes sense. Those are the only actions RPC
+    /// exposes, so a disabled server offers nothing.
+    pub fn is_reconnectable(&self) -> bool {
+        matches!(
+            self,
+            ServerState::Failed { .. } | ServerState::Connected { .. } | ServerState::NeedsAuth
+        )
+    }
+
+    pub fn needs_attention(&self) -> bool {
+        matches!(self, ServerState::Failed { .. } | ServerState::NeedsAuth)
+    }
+}
+
+/// A configured server with whatever live state is known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpServer {
+    pub name: String,
+    pub config: ServerConfig,
+    pub scope: ConfigScope,
+    pub state: ServerState,
+}
+
+/// Path of the user-level MCP config.
+pub fn user_config_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".pi").join("agent").join("mcp.json"))
+}
+
+/// Path of a project's MCP config.
+pub fn project_config_path(project_path: &Path) -> PathBuf {
+    project_path.join(".pi").join("mcp.json")
+}
+
+/// Read one `mcp.json`. A missing file is an empty config, not an error.
+pub fn read_config(path: &Path) -> std::io::Result<McpConfig> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(McpConfig::default()),
+        Err(e) => return Err(e),
+    };
+    serde_json::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Merge user and project configuration the way Pi does.
+///
+/// A project entry replaces the user-level entry of the same name. An entry
+/// with neither `command` nor `url` overrides only `enabled`, keeping the rest
+/// of the user-level definition.
+pub fn merge(user: &McpConfig, project: &McpConfig) -> Vec<McpServer> {
+    let mut servers: BTreeMap<String, McpServer> = user
+        .mcp_servers
+        .iter()
+        .map(|(name, config)| {
+            (
+                name.clone(),
+                McpServer {
+                    name: name.clone(),
+                    config: config.clone(),
+                    scope: ConfigScope::User,
+                    state: ServerState::Unknown,
+                },
+            )
+        })
+        .collect();
+
+    for (name, config) in &project.mcp_servers {
+        let is_override = config.command.is_none() && config.url.is_none();
+        match servers.get_mut(name) {
+            Some(existing) if is_override => {
+                // Keep the user-level definition, take only `enabled`.
+                existing.config.enabled = config.enabled;
+                existing.scope = ConfigScope::Project;
+            }
+            _ => {
+                servers.insert(
+                    name.clone(),
+                    McpServer {
+                        name: name.clone(),
+                        config: config.clone(),
+                        scope: ConfigScope::Project,
+                        state: ServerState::Unknown,
+                    },
+                );
+            }
+        }
+    }
+
+    servers.into_values().collect()
+}
+
+/// Parse `/mcp`'s notify text into per-server state.
+///
+/// Measured format (pi 1.6.1), one line per server plus optional indented
+/// detail:
+///
+/// ```text
+/// gimp: disabled (codemode)
+/// everything: connected, 17 tools (codemode)
+/// broken: failed (codemode)
+///     spawn definitely-not-a-binary ENOENT
+/// ```
+///
+/// This is prose that upstream may reword, so nothing load-bearing depends on
+/// it: an unrecognized line simply yields no entry, leaving the server
+/// [`ServerState::Unknown`].
+pub fn parse_status(text: &str) -> BTreeMap<String, ServerState> {
+    let mut out: BTreeMap<String, ServerState> = BTreeMap::new();
+    let mut last: Option<String> = None;
+
+    for line in text.lines() {
+        // An indented line is detail for the server above it.
+        if line.starts_with(char::is_whitespace) {
+            let detail = line.trim();
+            if detail.is_empty() {
+                continue;
+            }
+            if let Some(name) = &last {
+                if let Some(ServerState::Failed { error }) = out.get_mut(name) {
+                    if error.is_empty() {
+                        *error = detail.to_string();
+                    }
+                }
+            }
+            continue;
+        }
+
+        let Some((name, rest)) = line.split_once(':') else {
+            // Headers like "MCP servers need attention:" have no state.
+            last = None;
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() || name.contains(' ') {
+            last = None;
+            continue;
+        }
+
+        // Strip the trailing "(codemode, global)" exposure note.
+        let rest = rest.trim();
+        let status = rest.rsplit_once('(').map_or(rest, |(head, _)| head).trim();
+
+        let state = if status.starts_with("disabled") {
+            ServerState::Disabled
+        } else if status.starts_with("connected") {
+            ServerState::Connected {
+                tools: parse_tool_count(status),
+            }
+        } else if status.starts_with("failed") {
+            // The reason may be on this line after "failed: ", or indented
+            // below it.
+            let inline = status
+                .strip_prefix("failed:")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            ServerState::Failed {
+                error: inline.to_string(),
+            }
+        } else if status.contains("sign in") || status.contains("needs authentication") {
+            ServerState::NeedsAuth
+        } else {
+            last = None;
+            continue;
+        };
+
+        out.insert(name.to_string(), state);
+        last = Some(name.to_string());
+    }
+
+    out
+}
+
+/// `connected, 17 tools` → 17.
+fn parse_tool_count(status: &str) -> usize {
+    status
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Overlay parsed live state onto configured servers.
+pub fn apply_status(servers: &mut [McpServer], status: &BTreeMap<String, ServerState>) {
+    for server in servers {
+        if let Some(state) = status.get(&server.name) {
+            server.state = state.clone();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Captured verbatim from a real `/mcp` over RPC, with a connected server,
+    /// two disabled ones and one that failed to spawn.
+    const REAL_STATUS: &str = "gimp: disabled (codemode)
+chrome-devtools: disabled (codemode)
+everything: connected, 17 tools (codemode)
+broken: failed (codemode)
+    spawn definitely-not-a-binary ENOENT";
+
+    #[test]
+    fn parses_the_measured_status_output() {
+        let status = parse_status(REAL_STATUS);
+        assert_eq!(status.len(), 4);
+        assert_eq!(status["gimp"], ServerState::Disabled);
+        assert_eq!(status["chrome-devtools"], ServerState::Disabled);
+        assert_eq!(status["everything"], ServerState::Connected { tools: 17 });
+        assert_eq!(
+            status["broken"],
+            ServerState::Failed {
+                error: "spawn definitely-not-a-binary ENOENT".into()
+            }
+        );
+    }
+
+    /// The startup warning has a header line and an inline reason; it must not
+    /// be mistaken for a server entry.
+    #[test]
+    fn parses_the_startup_warning_shape() {
+        let status = parse_status(
+            "MCP servers need attention:\n  broken: failed: spawn x ENOENT\nRun /mcp to fix.",
+        );
+        assert_eq!(status.len(), 0, "indented entries are detail, not servers");
+    }
+
+    #[test]
+    fn inline_failure_reason_is_captured() {
+        let status = parse_status("broken: failed: spawn x ENOENT (codemode)");
+        assert_eq!(
+            status["broken"],
+            ServerState::Failed {
+                error: "spawn x ENOENT".into()
+            }
+        );
+    }
+
+    #[test]
+    fn exposure_suffix_is_stripped() {
+        let status = parse_status("everything: connected, 5 tools (codemode, global)");
+        assert_eq!(status["everything"], ServerState::Connected { tools: 5 });
+    }
+
+    /// Prose upstream may reword must degrade to Unknown, never to an error or
+    /// a wrong state.
+    #[test]
+    fn unrecognized_lines_yield_no_entry() {
+        let status = parse_status("weird: something we have never seen (codemode)");
+        assert!(status.is_empty());
+        assert!(parse_status("").is_empty());
+        assert!(parse_status("no colon here").is_empty());
+    }
+
+    #[test]
+    fn single_tool_reads_correctly() {
+        let status = parse_status("x: connected, 1 tools (codemode)");
+        assert_eq!(
+            ServerState::Connected { tools: 1 }.label(),
+            "Connected · 1 tool"
+        );
+        assert_eq!(status["x"], ServerState::Connected { tools: 1 });
+    }
+
+    #[test]
+    fn only_reconnectable_states_offer_an_action() {
+        assert!(ServerState::Connected { tools: 1 }.is_reconnectable());
+        assert!(ServerState::Failed {
+            error: String::new()
+        }
+        .is_reconnectable());
+        assert!(ServerState::NeedsAuth.is_reconnectable());
+        // Enabling is TUI-only, so a disabled server has nothing to offer.
+        assert!(!ServerState::Disabled.is_reconnectable());
+        assert!(!ServerState::Unknown.is_reconnectable());
+    }
+
+    #[test]
+    fn failures_and_auth_need_attention() {
+        assert!(ServerState::Failed {
+            error: String::new()
+        }
+        .needs_attention());
+        assert!(ServerState::NeedsAuth.needs_attention());
+        assert!(!ServerState::Connected { tools: 1 }.needs_attention());
+        assert!(!ServerState::Disabled.needs_attention());
+    }
+
+    fn config(json: &str) -> McpConfig {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn reads_the_documented_config_format() {
+        let c = config(
+            r#"{"mcpServers":{
+                "filesystem":{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","."]},
+                "docs":{"url":"https://example.com/mcp","description":"Product docs"},
+                "off":{"command":"x","enabled":false}
+            }}"#,
+        );
+        assert_eq!(c.mcp_servers.len(), 3);
+        assert!(c.mcp_servers["filesystem"].is_enabled());
+        assert!(!c.mcp_servers["off"].is_enabled());
+        assert_eq!(
+            c.mcp_servers["filesystem"].transport(),
+            "npx -y @modelcontextprotocol/server-filesystem ."
+        );
+        assert_eq!(c.mcp_servers["docs"].transport(), "https://example.com/mcp");
+    }
+
+    #[test]
+    fn missing_config_file_is_empty_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = read_config(&dir.path().join("mcp.json")).unwrap();
+        assert!(c.mcp_servers.is_empty());
+    }
+
+    #[test]
+    fn malformed_config_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(read_config(&path).is_err());
+    }
+
+    #[test]
+    fn project_entries_replace_user_entries_of_the_same_name() {
+        let user = config(r#"{"mcpServers":{"a":{"command":"user-cmd"}}}"#);
+        let project = config(r#"{"mcpServers":{"a":{"command":"project-cmd"}}}"#);
+        let merged = merge(&user, &project);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].config.command.as_deref(), Some("project-cmd"));
+        assert_eq!(merged[0].scope, ConfigScope::Project);
+    }
+
+    /// A project entry with no command or url overrides only `enabled`, keeping
+    /// the user-level definition — the documented way to turn a server off in
+    /// one project.
+    #[test]
+    fn bare_project_entry_overrides_only_enabled() {
+        let user = config(r#"{"mcpServers":{"internal":{"command":"user-cmd","args":["x"]}}}"#);
+        let project = config(r#"{"mcpServers":{"internal":{"enabled":false}}}"#);
+        let merged = merge(&user, &project);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].config.command.as_deref(), Some("user-cmd"));
+        assert_eq!(merged[0].config.args, vec!["x"]);
+        assert!(!merged[0].config.is_enabled());
+        assert_eq!(merged[0].scope, ConfigScope::Project);
+    }
+
+    #[test]
+    fn merge_keeps_servers_from_both_scopes() {
+        let user = config(r#"{"mcpServers":{"a":{"command":"x"}}}"#);
+        let project = config(r#"{"mcpServers":{"b":{"command":"y"}}}"#);
+        let merged = merge(&user, &project);
+        let names: Vec<&str> = merged.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn status_overlays_configured_servers() {
+        let user = config(
+            r#"{"mcpServers":{"everything":{"command":"npx"},"gimp":{"command":"uvx"},"ghost":{"command":"z"}}}"#,
+        );
+        let mut servers = merge(&user, &McpConfig::default());
+        apply_status(&mut servers, &parse_status(REAL_STATUS));
+
+        let by_name = |n: &str| servers.iter().find(|s| s.name == n).unwrap().state.clone();
+        assert_eq!(by_name("everything"), ServerState::Connected { tools: 17 });
+        assert_eq!(by_name("gimp"), ServerState::Disabled);
+        // Configured but absent from the status text: unknown, not an error.
+        assert_eq!(by_name("ghost"), ServerState::Unknown);
+    }
+
+    #[test]
+    fn override_only_entry_displays_as_such() {
+        let c = config(r#"{"mcpServers":{"a":{"enabled":false}}}"#);
+        assert_eq!(c.mcp_servers["a"].transport(), "(override)");
+    }
+
+    #[test]
+    fn project_config_path_is_under_dot_pi() {
+        assert_eq!(
+            project_config_path(Path::new("/home/u/proj")),
+            PathBuf::from("/home/u/proj/.pi/mcp.json")
+        );
+    }
+}

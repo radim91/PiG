@@ -1,11 +1,13 @@
 //! Projects: the registry, permission policy, and per-project child lifecycle.
 
 pub mod connection;
+pub mod mcp;
 pub mod permission_request;
 pub mod policy;
 pub mod registry;
 
 pub use connection::{ConnectionState, DeadReason, ErrorEvent, Severity};
+pub use mcp::{McpConfig, McpServer, ServerConfig, ServerState};
 pub use permission_request::{choice, PermissionDecision, PermissionRequest, PERMISSION_MARKER};
 pub use policy::{
     glob_escape, glob_match, needs_approval, Decision, DecisionLifetime, DefaultPolicy,

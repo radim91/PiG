@@ -51,6 +51,8 @@ struct Ui {
     permission_default: Rc<str>,
     /// Model and reasoning state for the project on screen.
     picker: Rc<RefCell<model_picker::ModelPicker>>,
+    /// Latest MCP server state, parsed from `/mcp`'s notify output.
+    mcp_status: Rc<RefCell<std::collections::BTreeMap<String, pi_client::project::ServerState>>>,
 }
 
 #[derive(Clone)]
@@ -178,6 +180,65 @@ impl Ui {
         self.window.set_content_title(&entry.title, &entry.subtitle);
         self.show_chat(project_id);
         self.remember_chat(project_id, Some(&entry.session_id));
+    }
+
+    /// Open the MCP servers dialog for the current project.
+    ///
+    /// The list comes from the `mcp.json` files, which need no running child;
+    /// live state is overlaid when the `/mcp` reply arrives.
+    fn show_mcp(&self, project_id: &str) {
+        let Some(project) = self.project(project_id).cloned() else {
+            return;
+        };
+
+        let user = pi_client::project::mcp::user_config_path()
+            .map(|p| pi_client::project::mcp::read_config(&p))
+            .transpose()
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "cannot read user mcp.json");
+                None
+            })
+            .unwrap_or_default();
+
+        // A project's own mcp.json is ignored by Pi until the project is
+        // trusted, so show it but do not promise it is active.
+        let project_config = pi_client::project::mcp::read_config(
+            &pi_client::project::mcp::project_config_path(&project.path),
+        )
+        .unwrap_or_else(|e| {
+            tracing::error!(error = %e, "cannot read project mcp.json");
+            Default::default()
+        });
+
+        let mut servers = pi_client::project::mcp::merge(&user, &project_config);
+        pi_client::project::mcp::apply_status(&mut servers, &self.mcp_status.borrow());
+
+        let ui = self.clone();
+        let id = project_id.to_string();
+        ui::mcp_dialog::present(&self.window.window, &servers, move |action| {
+            // The three verbs reachable outside the TUI run as prompts; their
+            // output comes back as a notify, like `/mcp` itself.
+            tracing::info!(command = %action.command(), "mcp action");
+            if !ui
+                .host
+                .borrow()
+                .send(&id, ProjectCommand::Prompt(action.command()))
+            {
+                ui.window.present(&Presentation::Toast {
+                    message: "Not connected to Pi".into(),
+                });
+            }
+        });
+    }
+
+    /// Ask the child for MCP server status.
+    ///
+    /// There is no structured command for this; `/mcp` replies with a
+    /// fire-and-forget notify that [`handle_extension_ui`] parses.
+    fn refresh_mcp_status(&self, project_id: &str) {
+        self.host
+            .borrow()
+            .send(project_id, ProjectCommand::Prompt("/mcp".into()));
     }
 
     /// Refresh token usage for the open chat.
@@ -765,6 +826,7 @@ fn activate(
         paths: Rc::new(paths.clone()),
         permission_default: config.defaults.permission_policy.as_str().into(),
         picker: Rc::new(RefCell::new(model_picker::ModelPicker::new())),
+        mcp_status: Rc::new(RefCell::new(Default::default())),
     };
 
     if registry.is_empty() {
@@ -906,6 +968,22 @@ fn activate(
         }
     ));
     app.add_action(&new_chat);
+
+    let mcp = gtk::gio::SimpleAction::new("mcp-servers", None);
+    mcp.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let Some(project_id) = ui.current.borrow().clone() else {
+                ui.window.present(&Presentation::Toast {
+                    message: "Open a project first".into(),
+                });
+                return;
+            };
+            ui.show_mcp(&project_id);
+        }
+    ));
+    app.add_action(&mcp);
 
     // Persist volatile UI state on close rather than on every resize.
     {
@@ -1112,6 +1190,20 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             }
         }
 
+        // MCP status arrives as a notify after the child connects.
+        let mut waited = 0;
+        while waited < 60 && ui.mcp_status.borrow().is_empty() {
+            tick().await;
+            waited += 1;
+        }
+        {
+            let status = ui.mcp_status.borrow();
+            eprintln!("SELFTEST: mcp servers known = {}", status.len());
+            for (name, state) in status.iter() {
+                eprintln!("SELFTEST:   mcp {name}: {}", state.label());
+            }
+        }
+
         // Usage lands asynchronously after the run settles.
         let mut waited = 0;
         while waited < 40 && !ui.window.usage_button.is_visible() {
@@ -1220,6 +1312,7 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                 // `switch_session` always has a live child to talk to.
                 if view == ProjectView::Chat {
                     ui.refresh_models(&project_id);
+                    ui.refresh_mcp_status(&project_id);
                     let restore = ui
                         .last_chat_index(&project_id)
                         .and_then(|idx| ui.chats.borrow().get(idx).cloned());
@@ -1448,6 +1541,17 @@ fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiReq
                 }
                 _ => tracing::info!(project_id, message, "extension notification"),
             }
+
+            // `/mcp` answers through this channel — it is the only server
+            // status RPC exposes. A notify PiG cannot parse is just a
+            // notification, so this never swallows anything.
+            let parsed = pi_client::project::mcp::parse_status(message);
+            if !parsed.is_empty() {
+                tracing::debug!(servers = parsed.len(), "parsed mcp status");
+                *ui.mcp_status.borrow_mut() = parsed;
+                return;
+            }
+
             ui.window.present(&Presentation::Toast {
                 message: message.clone(),
             });

@@ -12,8 +12,9 @@ are resumable, and vice versa.
   chat, streaming responses, tool calls with output, abort, queueing while a run
   is active, tool-permission approval, per-project model / reasoning-effort
   switching, token-usage statistics, and attachments (file picker, drag-and-drop,
-  clipboard paste). Not yet implemented: MCP server surfacing (see
-  `docs/mcp-feasibility.md` for what is reachable).
+  clipboard paste), and MCP server surfacing. See `docs/mcp-feasibility.md` for
+  why MCP is read-mostly: enabling, disabling and exposure are reachable only
+  from Pi's own terminal UI.
 
 ## Requirements
 
