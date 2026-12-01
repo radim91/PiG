@@ -2026,6 +2026,11 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             for _ in 0..50 {
                 gtk::glib::MainContext::default().iteration(false);
             }
+            eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            eprintln!(
+                "SELFTEST: user card padding {}",
+                session.view.user_card_padding()
+            );
             eprintln!(
                 "SELFTEST: heights input={} send_button={} card={}",
                 session.view.input_height(),

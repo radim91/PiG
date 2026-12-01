@@ -147,25 +147,36 @@ impl ChatView {
 
         let status = gtk::Label::builder()
             .xalign(1.0)
-            .hexpand(true)
             .halign(gtk::Align::End)
             .visible(false)
             .css_classes(["dim-label", "caption"])
             .build();
 
+        // An always-present spacer: `status` is hidden most of the time, and a
+        // hidden widget claims no space, so it cannot push the right-hand
+        // group over on its own.
+        let controls_spacer = gtk::Box::builder()
+            .hexpand(true)
+            .orientation(gtk::Orientation::Horizontal)
+            .build();
+        controls_spacer.append(&status);
+
         // Controls sit on their own row inside the card, so they read as part
         // of the input rather than floating beside it.
+        // Attach on the left; model, reasoning, then stop and send on the
+        // right. `status` is the spacer that pushes the right-hand group over.
         let controls = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(4)
-            .margin_start(6)
-            .margin_end(6)
-            .margin_bottom(6)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(10)
+            .margin_bottom(8)
             .build();
         controls.append(&attach_button);
+        controls.append(&controls_spacer);
         controls.append(&model_button);
         controls.append(&thinking_button);
-        controls.append(&status);
         controls.append(&stop_button);
         controls.append(&send_button);
 
@@ -433,6 +444,53 @@ impl ChatView {
         height
     }
 
+    /// Inset between a user turn's card edge and its text, for layout checks.
+    pub fn user_card_padding(&self) -> String {
+        for widget in self.rows.borrow().iter() {
+            if !widget.has_css_class("card") {
+                continue;
+            }
+            // Measure against the header label, not the inner box: GTK folds a
+            // widget's margin into its own allocation, so the box and its
+            // parent share bounds and the gap would read as zero.
+            let Some(inner) = widget.first_child().and_then(|b| b.first_child()) else {
+                continue;
+            };
+            let (Some(outer), Some(text)) = (
+                widget.compute_bounds(&self.root),
+                inner.compute_bounds(&self.root),
+            ) else {
+                continue;
+            };
+            return format!(
+                "left={:.0} top={:.0} right={:.0} bottom={:.0}",
+                text.x() - outer.x(),
+                text.y() - outer.y(),
+                (outer.x() + outer.width()) - (text.x() + text.width()),
+                (outer.y() + outer.height()) - (text.y() + text.height()),
+            );
+        }
+        "no user card found".into()
+    }
+
+    /// Horizontal position of each control, for layout checks.
+    pub fn control_positions(&self) -> String {
+        let at = |w: &gtk::Widget, name: &str| {
+            let b = w.compute_bounds(&self.root);
+            match b {
+                Some(b) => format!("{name}@{:.0}..{:.0}", b.x(), b.x() + b.width()),
+                None => format!("{name}@hidden"),
+            }
+        };
+        format!(
+            "{} {} {} {}",
+            at(self.attach_button.upcast_ref(), "attach"),
+            at(self.model_button.upcast_ref(), "model"),
+            at(self.stop_button.upcast_ref(), "stop"),
+            at(self.send_button.upcast_ref(), "send"),
+        )
+    }
+
     /// Whether the composer currently holds anything.
     pub fn has_input(&self) -> bool {
         let buffer = self.entry.buffer();
@@ -690,8 +748,21 @@ fn turn_widget(turn: &Turn) -> gtk::Widget {
     }
 
     if turn.role == Role::User {
-        container.add_css_class("card");
-        container.set_margin_start(32);
+        // Padding has to go inside the card: margins on the card itself move
+        // it rather than separating its border from the text. The assistant's
+        // turns need none, since they are not boxed.
+        container.set_margin_top(12);
+        container.set_margin_bottom(12);
+        container.set_margin_start(12);
+        container.set_margin_end(12);
+
+        let card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .css_classes(["card"])
+            .margin_start(32)
+            .build();
+        card.append(&container);
+        return card.upcast();
     }
 
     container.upcast()
