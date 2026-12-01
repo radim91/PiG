@@ -5,6 +5,7 @@ pub mod mcp;
 pub mod permission_request;
 pub mod policy;
 pub mod registry;
+pub mod trust;
 
 pub use connection::{ConnectionState, DeadReason, ErrorEvent, Severity};
 pub use mcp::{McpConfig, McpServer, ServerConfig, ServerState};
@@ -14,3 +15,4 @@ pub use policy::{
     PermissionPolicy, PolicyDocument, Rule, ToolAnnotations, Verdict, READ_ONLY_TOOLS,
 };
 pub use registry::{Project, ProjectRegistry, RegistryError};
+pub use trust::{ProtectedResources, TrustDecision, TrustStore};

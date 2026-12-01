@@ -230,6 +230,30 @@ verdict = "deny"
 verdict = "allow"
 ```
 
+### Project trust
+
+Pi requires a trust decision before loading a project's own `.pi` resources (settings,
+`mcp.json`, extensions, skills, prompts, themes, system-prompt files). A bare `.pi`
+directory does not count.
+
+**Measured constraint (pi 1.6.1):** the `project_trust` extension hook *does* fire in RPC
+mode, but `ctx.hasUI` is `false` at that point and `ctx.ui.confirm` returns `false`
+without emitting any `extension_ui_request` — the UI subprotocol is not up that early (by
+`session_start` the same context reports `hasUI: true`). Upstream states the consequence
+directly: *"Print, JSON, and RPC modes cannot show the built-in trust prompt."*
+
+So the decision cannot be made from inside the child. PiG resolves it **before spawning**,
+where it can ask in its own UI, and passes the answer as `--approve` / `--no-approve` —
+verified: a project's `.pi/mcp.json` server appears only with `--approve`.
+
+- A decision already saved in Pi's `~/.pi/agent/trust.json` is honoured without asking,
+  including one made in the Pi TUI. Pi applies the *closest* saved decision, so an
+  ancestor's entry covers its descendants.
+- "Remember" writes back to that same file in Pi's own format (a flat canonical-path to
+  bool map), so the decision works in both directions.
+- Dismissing the dialog denies. Declining to answer must never grant a folder permission
+  to load executable content.
+
 ### Sessions
 
 Pi owns session storage. PiG is a reader and a commander, never a writer of session files.
@@ -440,8 +464,9 @@ sidebar_scroll = 0
   - MCP *tools*, unlike servers, are fully structured via `pi.getAllTools()`, including
     real `annotations` (built-ins declare none). Server identity is recoverable from the
     `mcp__<server>__<tool>` naming rule.
-  - A project-level `.pi/mcp.json` is ignored until the project is trusted, and PiG does
-    not yet handle the `project_trust` hook.
+  - A project-level `.pi/mcp.json` is ignored until the project is trusted. PiG resolves
+    trust before spawning (see Project trust below), so a trusted project's servers do
+    appear.
 
   v1 therefore reads the documented `mcp.json` files for the server list, overlays live
   state parsed from the `/mcp` notify text (a parse failure means "state unknown", never

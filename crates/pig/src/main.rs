@@ -182,6 +182,134 @@ impl Ui {
         self.remember_chat(project_id, Some(&entry.session_id));
     }
 
+    /// Spawn a project's child, resolving project trust first.
+    fn start_project(&self, project: &ProjectEntry) {
+        let ui = self.clone();
+        let project = project.clone();
+        self.resolve_trust(&project.clone(), move |decision| {
+            let mut args = project.spawn_args.clone();
+            if let Some(decision) = decision {
+                tracing::info!(
+                    project = %project.name,
+                    flag = decision.flag(),
+                    "project trust resolved"
+                );
+                args.push(decision.flag().to_string());
+            }
+            ui.host.borrow_mut().ensure_started_with(
+                &project.id,
+                project.path.clone(),
+                &args,
+                &[(
+                    permissions::POLICY_ENV.to_string(),
+                    project.policy_file.to_string_lossy().into_owned(),
+                )],
+            );
+        });
+    }
+
+    /// Resolve a project's trust decision, asking the user if needed.
+    ///
+    /// Must happen **before** spawning: the `project_trust` hook fires inside
+    /// the child with `hasUI: false`, where `ctx.ui.confirm` returns `false`
+    /// without asking, and upstream states plainly that RPC mode cannot show
+    /// the built-in trust prompt. PiG therefore decides here, where it can ask
+    /// in its own UI, and passes the answer as `--approve` / `--no-approve`.
+    ///
+    /// `then` receives the decision (or `None` when the project has no
+    /// protected resources and needs none).
+    fn resolve_trust<F>(&self, project: &ProjectEntry, then: F)
+    where
+        F: Fn(Option<pi_client::project::TrustDecision>) + 'static,
+    {
+        use pi_client::project::trust::{trust_store_path, ProtectedResources, TrustStore};
+
+        let resources = ProtectedResources::scan(&project.path);
+        if resources.is_empty() {
+            then(None);
+            return;
+        }
+
+        // Honour a decision already saved by Pi — including one made in the
+        // Pi TUI — rather than asking again.
+        let store = trust_store_path()
+            .map(|p| TrustStore::load(&p))
+            .transpose()
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "cannot read pi's trust store");
+                None
+            })
+            .unwrap_or_default();
+
+        if let Some(decision) = store.decision_for(&project.path) {
+            tracing::info!(
+                project = %project.name, ?decision,
+                "using pi's saved trust decision"
+            );
+            then(Some(decision));
+            return;
+        }
+
+        tracing::info!(
+            project = %project.name,
+            resources = resources.found.len(),
+            "asking about project trust"
+        );
+
+        let ui = self.clone();
+        let path = project.path.clone();
+        let for_callback = path.clone();
+        let scripted = std::env::var("PIG_SELFTEST_TRUST").ok();
+        if scripted.is_some() {
+            eprintln!(
+                "SELFTEST: trust dialog for {} ({}) -> {}",
+                project.name,
+                resources.found.join(", "),
+                scripted.as_deref().unwrap_or_default()
+            );
+        }
+
+        let dialog = ui::trust_dialog::present(
+            &self.window.window,
+            &project.name,
+            &path,
+            &resources,
+            move |decision, remember| {
+                if remember {
+                    ui.remember_trust(&for_callback, decision);
+                }
+                then(Some(decision));
+            },
+        );
+
+        if let Some(answer) = scripted {
+            // Drive the real dialog, so its response wiring is exercised
+            // rather than bypassed.
+            if !dialog.has_response(&answer) {
+                panic!("trust dialog has no response {answer:?}");
+            }
+            dialog.emit_by_name::<()>("response", &[&answer]);
+        }
+    }
+
+    /// Write a decision into Pi's own trust store, so the Pi TUI honours it too.
+    fn remember_trust(&self, path: &std::path::Path, decision: pi_client::project::TrustDecision) {
+        use pi_client::project::trust::{trust_store_path, TrustStore};
+
+        let Some(store_path) = trust_store_path() else {
+            tracing::error!("cannot determine pi's trust store path");
+            return;
+        };
+        let mut store = TrustStore::load(&store_path).unwrap_or_else(|e| {
+            tracing::error!(error = %e, "cannot read trust store; starting fresh");
+            TrustStore::default()
+        });
+        store.set(path, decision);
+        if let Err(e) = store.save(&store_path) {
+            tracing::error!(error = %e, "failed to persist the trust decision");
+        }
+    }
+
     /// Open the MCP servers dialog for the current project.
     ///
     /// The list comes from the `mcp.json` files, which need no running child;
@@ -864,15 +992,10 @@ fn activate(
             }
 
             if ui.state.borrow().should_spawn_on_open(&project.id) {
-                ui.host.borrow_mut().ensure_started_with(
-                    &project.id,
-                    project.path.clone(),
-                    &project.spawn_args,
-                    &[(
-                        permissions::POLICY_ENV.to_string(),
-                        project.policy_file.to_string_lossy().into_owned(),
-                    )],
-                );
+                // The trust decision has to be made before the child starts:
+                // it is a spawn argument, and the in-child hook cannot prompt
+                // over RPC.
+                ui.start_project(&project);
                 let view = ui
                     .state
                     .borrow_mut()
