@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command as TokioCommand};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, warn};
 
@@ -154,8 +154,20 @@ type PendingMap = Arc<Mutex<HashMap<String, oneshot::Sender<Response>>>>;
 /// A live `pi --mode rpc` child process.
 #[derive(Debug)]
 pub struct Transport {
-    stdin: Option<ChildStdin>,
-    child: Option<Child>,
+    /// Held behind its own lock so a command can be written while another is
+    /// still awaiting its response.
+    ///
+    /// Responses are correlated by id through `pending` and awaited on a
+    /// oneshot, so nothing about the protocol requires one-command-at-a-time.
+    /// Taking `&mut self` for a request did impose exactly that, and it made
+    /// `abort_bash` unreachable: the caller holding the transport was the
+    /// long-running `bash` it was meant to interrupt. Only the stdin write is
+    /// actually exclusive, and only for its own duration.
+    stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    /// Behind the same kind of lock as `stdin`, so shutdown and kill need only
+    /// a shared borrow and the whole transport can be held in an `Arc` without
+    /// an outer mutex serializing unrelated commands.
+    child: AsyncMutex<Option<Child>>,
     pending: PendingMap,
     next_id: AtomicU64,
     reader: Option<JoinHandle<()>>,
@@ -213,8 +225,8 @@ impl Transport {
 
         Ok((
             Self {
-                stdin: Some(stdin),
-                child: Some(child),
+                stdin: Arc::new(AsyncMutex::new(Some(stdin))),
+                child: AsyncMutex::new(Some(child)),
                 pending,
                 next_id: AtomicU64::new(1),
                 reader: Some(reader),
@@ -238,7 +250,7 @@ impl Transport {
     ///
     /// Resolves as soon as Pi answers; for `prompt` that means *accepted*, not
     /// finished — the caller must watch events for completion.
-    pub async fn request(&mut self, command: &Command) -> Result<Response, TransportError> {
+    pub async fn request(&self, command: &Command) -> Result<Response, TransportError> {
         let id = self.alloc_id();
         let (tx, rx) = oneshot::channel();
         self.pending
@@ -264,7 +276,7 @@ impl Transport {
 
     /// Send a command and unwrap its `data`, turning `success: false` into an
     /// error so callers never mistake a failed command for a successful one.
-    pub async fn call(&mut self, command: &Command) -> Result<serde_json::Value, TransportError> {
+    pub async fn call(&self, command: &Command) -> Result<serde_json::Value, TransportError> {
         let response = self.request(command).await?;
         response
             .into_result()
@@ -276,15 +288,16 @@ impl Transport {
 
     /// Answer a blocking extension dialog. Produces no response record.
     pub async fn send_extension_ui_response(
-        &mut self,
+        &self,
         response: &ExtensionUiResponse,
     ) -> Result<(), TransportError> {
         let bytes = encode_record(&OutboundExtensionUiResponse::new(response))?;
         self.write_all(&bytes).await
     }
 
-    async fn write_all(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-        let stdin = self.stdin.as_mut().ok_or(TransportError::NotRunning)?;
+    async fn write_all(&self, bytes: &[u8]) -> Result<(), TransportError> {
+        let mut guard = self.stdin.lock().await;
+        let stdin = guard.as_mut().ok_or(TransportError::NotRunning)?;
         stdin.write_all(bytes).await?;
         stdin.flush().await?;
         Ok(())
@@ -294,22 +307,24 @@ impl Transport {
     ///
     /// Pi disposes its runtime and finishes pending work before exiting, so the
     /// caller must allow time; `kill` is the escalation path.
-    pub async fn shutdown(&mut self) -> Result<Option<i32>, TransportError> {
-        drop(self.stdin.take());
-        let Some(child) = self.child.as_mut() else {
+    pub async fn shutdown(&self) -> Result<Option<i32>, TransportError> {
+        drop(self.stdin.lock().await.take());
+        let mut guard = self.child.lock().await;
+        let Some(child) = guard.as_mut() else {
             return Ok(None);
         };
         let status = child.wait().await?;
-        self.child = None;
+        *guard = None;
         Ok(status.code())
     }
 
     /// Force-kill the child. Used when an orderly shutdown times out.
-    pub async fn kill(&mut self) -> Result<(), TransportError> {
-        drop(self.stdin.take());
-        if let Some(child) = self.child.as_mut() {
+    pub async fn kill(&self) -> Result<(), TransportError> {
+        drop(self.stdin.lock().await.take());
+        let mut guard = self.child.lock().await;
+        if let Some(child) = guard.as_mut() {
             child.kill().await?;
-            self.child = None;
+            *guard = None;
         }
         Ok(())
     }
@@ -608,7 +623,7 @@ mod tests {
             printf '%s\n' "{\"id\":\"pig-1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{}}"
             sleep 5
         "#;
-        let (mut transport, rx) = scripted_pi(script).await;
+        let (transport, rx) = scripted_pi(script).await;
         drop(rx);
 
         let result = tokio::time::timeout(
@@ -634,7 +649,7 @@ mod tests {
             printf '%s\n' "{\"id\":\"pig-1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{\"n\":1}}"
             sleep 0.2
         "#;
-        let (mut transport, _rx) = scripted_pi(script).await;
+        let (transport, _rx) = scripted_pi(script).await;
 
         let first = transport.alloc_id();
         let second = transport.alloc_id();
@@ -687,7 +702,7 @@ mod tests {
     #[tokio::test]
     async fn pending_request_errors_when_child_exits() {
         // Child exits immediately without answering.
-        let (mut transport, _rx) = scripted_pi("exit 0").await;
+        let (transport, _rx) = scripted_pi("exit 0").await;
         let err = transport
             .request(&Command::GetState)
             .await
@@ -705,7 +720,7 @@ mod tests {
             printf '%s\n' '{"id":"pig-1","type":"response","command":"set_model","success":false,"error":"Model not found"}'
             sleep 0.2
         "#;
-        let (mut transport, _rx) = scripted_pi(script).await;
+        let (transport, _rx) = scripted_pi(script).await;
         let err = transport
             .call(&Command::SetModel {
                 provider: "x".into(),

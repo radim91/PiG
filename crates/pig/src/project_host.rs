@@ -17,7 +17,6 @@ use pi_client::rpc::transport::{SpawnConfig, Transport, TransportEvent};
 use pi_client::rpc::{
     Command, Event, ExtensionUiResponse, ImageAttachment, StreamingBehavior, Submission,
 };
-use tokio::sync::Mutex;
 use tracing::Instrument;
 
 use crate::runtime::{ui_channel, RuntimeHandle, UiReceiver, UiSender};
@@ -77,7 +76,15 @@ pub enum UiMessage {
 /// duration of a single `request`, which resolves as soon as Pi answers that
 /// command — for `prompt` that means *accepted*, not finished, so a long run
 /// never blocks other commands.
-pub type ChildHandle = Arc<Mutex<Transport>>;
+/// A live child, shared by every task that talks to it.
+///
+/// Deliberately **not** `Arc<Mutex<Transport>>`. An outer mutex made every
+/// command wait for the slowest one in flight, which left `abort_bash`
+/// unreachable: the lock holder was the long-running `bash` it exists to
+/// interrupt (measured — the abort blocked for the command's full 20s). The
+/// transport serializes only its own stdin write and correlates responses by
+/// id, so concurrent callers are safe without one.
+pub type ChildHandle = Arc<Transport>;
 
 impl std::fmt::Debug for UiMessage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -218,7 +225,7 @@ impl ProjectHost {
                         // Hand the child over *before* announcing Ready, so no
                         // command can be issued against a project whose handle
                         // has not been registered yet.
-                        let child: ChildHandle = Arc::new(Mutex::new(transport));
+                        let child: ChildHandle = Arc::new(transport);
                         let _ = tx
                             .send(UiMessage::Connected {
                                 project_id: id.clone(),
@@ -308,8 +315,7 @@ impl ProjectHost {
         let span = tracing::info_span!("extension_ui_response", project_id = %id);
         self.runtime.spawn(
             async move {
-                let mut transport = child.lock().await;
-                if let Err(err) = transport.send_extension_ui_response(&response).await {
+                if let Err(err) = child.send_extension_ui_response(&response).await {
                     tracing::error!(error = %err, "failed to answer extension dialog");
                 }
             }
@@ -340,10 +346,11 @@ impl ProjectHost {
                 for command in commands {
                     let wire = command.into_command();
                     let name = wire.type_name();
-                    let result = {
-                        let mut transport = child.lock().await;
-                        transport.call(&wire).await
-                    };
+                    // Shared borrow: the transport serializes only the stdin
+                    // write internally, so holding it across the await no
+                    // longer blocks other commands (see `Transport::stdin`).
+                    // This sequence is ordered deliberately, one at a time.
+                    let result = child.call(&wire).await;
                     match result {
                         Ok(data) => {
                             let _ = tx
@@ -389,10 +396,12 @@ impl ProjectHost {
 
         self.runtime.spawn(
             async move {
-                let result = {
-                    let mut transport = child.lock().await;
-                    transport.call(&wire).await
-                };
+                // Only the write is exclusive. Awaiting the response while
+                // holding the child's lock would serialize every command
+                // against the slowest one in flight — which made `abort_bash`
+                // unreachable, since the command holding the lock was the
+                // long-running `bash` it exists to interrupt.
+                let result = child.call(&wire).await;
                 match result {
                     Ok(data) => {
                         tracing::debug!(?data, "command succeeded");
@@ -432,7 +441,7 @@ impl ProjectHost {
             return false;
         };
         self.runtime.spawn(async move {
-            let _ = child.lock().await.kill().await;
+            let _ = child.kill().await;
         });
         true
     }
@@ -448,15 +457,12 @@ impl ProjectHost {
         };
         tracing::info!(project_id, "stopping pi");
         self.runtime.spawn(async move {
-            let mut transport = child.lock().await;
-            match tokio::time::timeout(std::time::Duration::from_secs(5), transport.shutdown())
-                .await
-            {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), child.shutdown()).await {
                 Ok(Ok(code)) => tracing::info!(?code, "pi exited"),
                 Ok(Err(e)) => tracing::warn!(error = %e, "error during shutdown"),
                 Err(_) => {
                     tracing::warn!("pi did not exit in time; killing");
-                    let _ = transport.kill().await;
+                    let _ = child.kill().await;
                 }
             }
         });
@@ -467,17 +473,16 @@ impl ProjectHost {
         for (id, child) in self.children.drain() {
             tracing::info!(project_id = %id, "stopping pi");
             self.runtime.spawn(async move {
-                let mut transport = child.lock().await;
                 // Closing stdin requests an orderly shutdown; Pi finishes
                 // pending work first, so allow time before escalating.
-                match tokio::time::timeout(std::time::Duration::from_secs(5), transport.shutdown())
+                match tokio::time::timeout(std::time::Duration::from_secs(5), child.shutdown())
                     .await
                 {
                     Ok(Ok(code)) => tracing::info!(?code, "pi exited"),
                     Ok(Err(e)) => tracing::warn!(error = %e, "error during shutdown"),
                     Err(_) => {
                         tracing::warn!("pi did not exit in time; killing");
-                        let _ = transport.kill().await;
+                        let _ = child.kill().await;
                     }
                 }
             });
@@ -571,6 +576,11 @@ pub enum ProjectCommand {
     /// Queue a message for delivery once the agent stops.
     FollowUp(String),
     Abort,
+    /// Stop a running shell command without ending the agent's turn.
+    ///
+    /// Distinct from [`ProjectCommand::Abort`], which aborts the whole run:
+    /// `abort_bash` is the only per-tool interrupt pi exposes.
+    AbortBash,
     SwitchSession(PathBuf),
     NewSession,
     GetEntries {
@@ -717,6 +727,7 @@ impl ProjectCommand {
                 images: Vec::new(),
             },
             ProjectCommand::Abort => Command::Abort,
+            ProjectCommand::AbortBash => Command::AbortBash,
             ProjectCommand::SwitchSession(path) => Command::SwitchSession {
                 session_path: path.to_string_lossy().into_owned(),
             },
@@ -835,7 +846,7 @@ mod tests {
             cfg.extra_args = vec!["-c".into(), "sleep 2".into()];
             Transport::spawn(&cfg).await.expect("spawn stub")
         });
-        host.register_child("p1", Arc::new(Mutex::new(transport)));
+        host.register_child("p1", Arc::new(transport));
         host.set_state("p1", ConnectionState::Ready);
 
         host.stop("p1");
@@ -891,7 +902,7 @@ mod tests {
         });
 
         assert!(!host.is_connected("p1"));
-        host.register_child("p1", Arc::new(Mutex::new(transport)));
+        host.register_child("p1", Arc::new(transport));
         assert!(host.is_connected("p1"));
         assert!(host.send("p1", ProjectCommand::Abort));
     }
@@ -906,7 +917,7 @@ mod tests {
             cfg.extra_args = vec!["-c".into(), "sleep 2".into()];
             Transport::spawn(&cfg).await.expect("spawn stub")
         });
-        host.register_child("p1", Arc::new(Mutex::new(transport)));
+        host.register_child("p1", Arc::new(transport));
 
         host.set_state(
             "p1",
@@ -1177,7 +1188,7 @@ mod tests {
             cfg.extra_args = vec!["-c".into(), script.into()];
             Transport::spawn(&cfg).await.expect("spawn stub")
         });
-        host.register_child("p1", Arc::new(Mutex::new(transport)));
+        host.register_child("p1", Arc::new(transport));
 
         assert!(host.send_sequence(
             "p1",

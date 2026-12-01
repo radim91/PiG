@@ -71,7 +71,7 @@ where
 {
     let (transport, events) = Transport::spawn(&config).await.expect("pi should spawn");
 
-    let mut transport = tokio::time::timeout(Duration::from_secs(120), body(transport, events))
+    let transport = tokio::time::timeout(Duration::from_secs(120), body(transport, events))
         .await
         .expect("test body timed out");
 
@@ -83,7 +83,7 @@ async fn spawn_handshake_and_get_state() {
     require_pi!();
     let sandbox = Sandbox::new();
 
-    with_pi(sandbox.config(), |mut transport, _events| async move {
+    with_pi(sandbox.config(), |transport, _events| async move {
         let data = transport
             .call(&Command::GetState)
             .await
@@ -110,7 +110,7 @@ async fn concurrent_commands_correlate_by_id() {
     require_pi!();
     let sandbox = Sandbox::new();
 
-    with_pi(sandbox.config(), |mut transport, _events| async move {
+    with_pi(sandbox.config(), |transport, _events| async move {
         // Issue a mix of commands whose responses are trivially distinguishable.
         let levels = transport
             .call(&Command::GetAvailableThinkingLevels)
@@ -145,7 +145,7 @@ async fn invalid_model_is_reported_as_a_command_error() {
     require_pi!();
     let sandbox = Sandbox::new();
 
-    with_pi(sandbox.config(), |mut transport, _events| async move {
+    with_pi(sandbox.config(), |transport, _events| async move {
         let err = transport
             .call(&Command::SetModel {
                 provider: "definitely-not-a-provider".into(),
@@ -167,7 +167,7 @@ async fn get_entries_returns_a_cursor() {
     require_pi!();
     let sandbox = Sandbox::new();
 
-    with_pi(sandbox.config(), |mut transport, _events| async move {
+    with_pi(sandbox.config(), |transport, _events| async move {
         let data = transport
             .call(&Command::GetEntries { since: None })
             .await
@@ -188,7 +188,7 @@ async fn orderly_shutdown_closes_the_stream() {
     require_pi!();
     let sandbox = Sandbox::new();
 
-    let (mut transport, mut events) = Transport::spawn(&sandbox.config())
+    let (transport, mut events) = Transport::spawn(&sandbox.config())
         .await
         .expect("pi should spawn");
 
@@ -223,7 +223,7 @@ async fn request_after_child_death_errors_promptly() {
     require_pi!();
     let sandbox = Sandbox::new();
 
-    let (mut transport, _events) = Transport::spawn(&sandbox.config())
+    let (transport, _events) = Transport::spawn(&sandbox.config())
         .await
         .expect("pi should spawn");
     transport.call(&Command::GetState).await.expect("get_state");
@@ -250,7 +250,7 @@ async fn prompt_runs_until_agent_settled() {
     require_pi!();
     let sandbox = Sandbox::new();
 
-    with_pi(sandbox.config(), |mut transport, mut events| async move {
+    with_pi(sandbox.config(), |transport, mut events| async move {
         let data = transport
             .call(&Command::Prompt {
                 message: "Reply with exactly: ok".into(),
@@ -309,7 +309,7 @@ async fn extension_commands_cannot_be_queued_but_prompt_accepts_them() {
     require_pi!();
     let sandbox = Sandbox::new();
 
-    with_pi(sandbox.config(), |mut transport, mut events| async move {
+    with_pi(sandbox.config(), |transport, mut events| async move {
         // Drain events: an extension command reports through a notify, and a
         // consumer that never reads stops the reader (see
         // `dropping_the_event_receiver_disconnects_waiters_instead_of_hanging`).
@@ -392,7 +392,7 @@ async fn an_unknown_slash_command_is_sent_to_the_model_as_prose() {
     require_pi!();
     let sandbox = Sandbox::new();
 
-    with_pi(sandbox.config(), |mut transport, mut events| async move {
+    with_pi(sandbox.config(), |transport, mut events| async move {
         // A real run streams events; see the sibling test for why a consumer
         // that stops reading strands later requests.
         tokio::spawn(async move { while events.recv().await.is_some() {} });
@@ -415,4 +415,55 @@ async fn an_unknown_slash_command_is_sent_to_the_model_as_prose() {
         transport
     })
     .await;
+}
+
+/// A command must be able to reach pi while another is still in flight.
+///
+/// `abort_bash` is the case that proves it: the thing it interrupts is a
+/// long-running `bash`, so if commands were serialized against each other the
+/// abort could only arrive after its target had already finished. Measured
+/// before the transport was made concurrent: the abort blocked for the bash's
+/// full 20s and the command ran to completion.
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_bash_interrupts_a_command_still_running() {
+    require_pi!();
+    let sandbox = Sandbox::new();
+
+    let (transport, mut events) = Transport::spawn(&sandbox.config())
+        .await
+        .expect("pi should spawn");
+    let transport = std::sync::Arc::new(transport);
+    tokio::spawn(async move { while events.recv().await.is_some() {} });
+
+    let started = std::time::Instant::now();
+    let runner = {
+        let t = transport.clone();
+        tokio::spawn(async move {
+            t.call(&Command::Bash {
+                command: "sleep 20".into(),
+                exclude_from_context: None,
+            })
+            .await
+        })
+    };
+
+    // Let it get going, then interrupt it.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    tokio::time::timeout(Duration::from_secs(10), transport.call(&Command::AbortBash))
+        .await
+        .expect("abort_bash must not wait for the command it aborts")
+        .expect("abort_bash succeeds");
+
+    let _ = tokio::time::timeout(Duration::from_secs(15), runner)
+        .await
+        .expect("the aborted command must finish promptly")
+        .expect("task");
+
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(15),
+        "abort did not actually stop the command: took {elapsed:?} of a 20s sleep"
+    );
+
+    let _ = tokio::time::timeout(Duration::from_secs(10), transport.shutdown()).await;
 }
