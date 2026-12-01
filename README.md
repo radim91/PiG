@@ -11,7 +11,7 @@ are resumable, and vice versa.
 - Status: **early development**. Working today: projects, chat list, opening a
   chat, streaming responses, tool calls with output, abort, queueing while a run
   is active, adding and removing projects, renaming, forking, duplicating and
-  archiving chats,
+  archiving chats, compacting context,
   reconnecting after a child dies,
   tool-permission approval, per-project model / reasoning-effort
   switching, token-usage statistics, attachments (file picker, drag-and-drop,

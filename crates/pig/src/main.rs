@@ -7,6 +7,7 @@ mod app_state;
 mod attachment;
 mod branching;
 mod chat_list;
+mod compaction;
 mod conversation;
 mod logging;
 mod model_picker;
@@ -168,6 +169,54 @@ impl Ui {
 
         if let Some(project) = self.project(project_id) {
             self.open_project(&project);
+        }
+    }
+
+    /// Compact the open chat's context, then refresh the usage display.
+    fn compact_chat(&self, project_id: &str) {
+        tracing::info!(project_id, "compacting context");
+        if !self.host.borrow().send_sequence(
+            project_id,
+            vec![ProjectCommand::Compact, ProjectCommand::GetSessionStats],
+        ) {
+            self.window.present(&Presentation::Toast {
+                message: "Not connected to Pi".into(),
+            });
+        }
+    }
+
+    /// Report what a compaction did.
+    ///
+    /// "Nothing to compact" is a normal answer, not a failure: Pi refuses
+    /// until the context crosses a proportion of the window, so a short chat
+    /// legitimately has nothing to summarize.
+    fn report_compaction(&self, outcome: compaction::CompactionOutcome) {
+        use compaction::CompactionOutcome;
+        match outcome {
+            CompactionOutcome::Compacted(result) => {
+                eprintln!("SELFTEST: compaction outcome = {}", result.label());
+                tracing::info!(
+                    saved = ?result.tokens_saved(),
+                    "compacted context"
+                );
+                self.window.present(&Presentation::Toast {
+                    message: result.label(),
+                });
+            }
+            CompactionOutcome::NothingToCompact => {
+                eprintln!("SELFTEST: compaction outcome = NothingToCompact");
+                tracing::info!("nothing to compact yet");
+                self.window.present(&Presentation::Toast {
+                    message: "Nothing to compact yet — this chat is still small".into(),
+                });
+            }
+            CompactionOutcome::Failed(message) => {
+                eprintln!("SELFTEST: compaction outcome = Failed({message})");
+                tracing::error!(message, "compaction failed");
+                self.window.present(&Presentation::Toast {
+                    message: format!("Compaction failed: {message}"),
+                });
+            }
         }
     }
 
@@ -1522,6 +1571,43 @@ fn activate(
     ));
     app.add_action(&new_chat);
 
+    let compact = gtk::gio::SimpleAction::new("compact", None);
+    compact.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let Some(project_id) = ui.current.borrow().clone() else {
+                return;
+            };
+            ui.compact_chat(&project_id);
+        }
+    ));
+    app.add_action(&compact);
+
+    // Auto-compaction is on by default in Pi; the toggle lets a user turn it
+    // off for a chat where losing detail matters more than context headroom.
+    let auto_compaction =
+        gtk::gio::SimpleAction::new_stateful("auto-compaction", None, &true.to_variant());
+    auto_compaction.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |action, _| {
+            let enabled = !action.state().and_then(|s| s.get::<bool>()).unwrap_or(true);
+            let Some(project_id) = ui.current.borrow().clone() else {
+                return;
+            };
+            if ui
+                .host
+                .borrow()
+                .send(&project_id, ProjectCommand::SetAutoCompaction { enabled })
+            {
+                action.set_state(&enabled.to_variant());
+                tracing::info!(project_id = %project_id, enabled, "auto-compaction toggled");
+            }
+        }
+    ));
+    app.add_action(&auto_compaction);
+
     let fork = gtk::gio::SimpleAction::new("fork-chat", None);
     fork.connect_activate(glib::clone!(
         #[strong]
@@ -1887,6 +1973,21 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             );
         }
 
+        if std::env::var_os("PIG_SELFTEST_COMPACT").is_some() {
+            eprintln!("SELFTEST: compacting");
+            ui.compact_chat(&project.id);
+            // The outcome arrives asynchronously as a response.
+            for _ in 0..60 {
+                tick().await;
+            }
+            eprintln!(
+                "SELFTEST: usage after compaction = {:?}",
+                ui.window.usage_button.label().map(|s| s.to_string())
+            );
+            app.quit();
+            return;
+        }
+
         // Fork or clone the open chat, then send a message so the new session
         // is actually written (Pi creates it lazily).
         if let Ok(mode) = std::env::var("PIG_SELFTEST_BRANCH") {
@@ -2175,6 +2276,39 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                 ui.state.borrow_mut().set_running(&project_id, true);
             }
 
+            // Automatic compaction happens without PiG asking, so the events
+            // are the only notice the user gets that context was summarized.
+            match &*event {
+                pi_client::rpc::Event::CompactionStart { reason } => {
+                    tracing::info!(project_id = %project_id, ?reason, "compaction started");
+                    // A manual compaction already reports its own result.
+                    if ui.is_current(&project_id) && reason.as_deref() != Some("manual") {
+                        ui.window.present(&Presentation::Toast {
+                            message: compaction::reason_label(reason.as_deref()).into(),
+                        });
+                    }
+                }
+                pi_client::rpc::Event::CompactionEnd {
+                    reason,
+                    aborted,
+                    error_message,
+                    ..
+                } => {
+                    // Context changed, so the usage display is now stale.
+                    if ui.is_current(&project_id) {
+                        ui.refresh_usage(&project_id);
+                    }
+                    if let Some(message) = error_message {
+                        tracing::warn!(project_id = %project_id, message, "compaction failed");
+                    } else if *aborted {
+                        tracing::warn!(project_id = %project_id, "compaction aborted");
+                    } else {
+                        tracing::info!(project_id = %project_id, ?reason, "compaction finished");
+                    }
+                }
+                _ => {}
+            }
+
             // Pi reports a rename through this event, so the sidebar and title
             // update without polling. It also fires for a rename done in the
             // Pi TUI, which PiG should reflect too.
@@ -2252,6 +2386,14 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                     message: "Creating a chat was cancelled".into(),
                 });
             }
+            // A refusal arrives as a command error, so the success path only
+            // ever sees a real compaction.
+            "compact" => {
+                ui.report_compaction(compaction::CompactionOutcome::Compacted(
+                    compaction::parse_result(&data),
+                ));
+            }
+
             "get_fork_messages" => {
                 let points = branching::parse_fork_points(&data);
                 ui.show_fork_picker(&project_id, points);
@@ -2372,6 +2514,21 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             }
             _ => {}
         },
+
+        // Pi reports "nothing to compact" as a failed command even though it
+        // is an ordinary outcome, so it is classified rather than shown as an
+        // error.
+        UiMessage::CommandFailed {
+            project_id,
+            command: "compact",
+            error,
+        } => {
+            if ui.is_current(&project_id) {
+                ui.report_compaction(compaction::classify_error(&error));
+            } else {
+                tracing::info!(project_id = %project_id, error, "compaction result");
+            }
+        }
 
         UiMessage::CommandFailed {
             project_id,

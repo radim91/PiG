@@ -590,6 +590,11 @@ pub enum ProjectCommand {
     },
     /// Duplicate the current branch into a new session.
     Clone,
+    /// Summarize older messages to free context.
+    Compact,
+    SetAutoCompaction {
+        enabled: bool,
+    },
 }
 
 /// Whether a `switch_session` / `new_session` / `fork` / `clone` response says
@@ -680,6 +685,10 @@ impl ProjectCommand {
             ProjectCommand::GetForkMessages => Command::GetForkMessages,
             ProjectCommand::Fork { entry_id } => Command::Fork { entry_id },
             ProjectCommand::Clone => Command::Clone,
+            ProjectCommand::Compact => Command::Compact {
+                custom_instructions: None,
+            },
+            ProjectCommand::SetAutoCompaction { enabled } => Command::SetAutoCompaction { enabled },
         }
     }
 }
@@ -982,6 +991,16 @@ mod tests {
             }
         );
         assert_eq!(ProjectCommand::Clone.into_command(), Command::Clone);
+        assert_eq!(
+            ProjectCommand::Compact.into_command(),
+            Command::Compact {
+                custom_instructions: None
+            }
+        );
+        assert_eq!(
+            ProjectCommand::SetAutoCompaction { enabled: false }.into_command(),
+            Command::SetAutoCompaction { enabled: false }
+        );
         assert_eq!(
             ProjectCommand::SetThinkingLevel {
                 level: "high".into()

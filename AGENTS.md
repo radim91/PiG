@@ -439,6 +439,17 @@ sidebar_scroll = 0
   `extension_ui_response`) only for calls policy doesn't already resolve. See Permissions
   design below.
 - **Token usage statistics**: per chat and per project, from `get_session_stats` and message usage.
+- **Compaction**: manual `compact` plus a `set_auto_compaction` toggle, paired with the
+  context-usage indicator since compaction is the action that follows a full context.
+
+  Measured against pi 1.6.1: Pi **refuses to compact a small session**, answering
+  `success: false` with `"Nothing to compact (session too small)"` — still true after
+  several turns and 21k tokens, because the threshold is a proportion of the context
+  window, not an absolute count. That is an ordinary outcome and is reported as
+  information, never as an error. A refusal still emits `compaction_start` and
+  `compaction_end`, carrying the reason in `compaction_end.errorMessage`, so the events
+  alone do not indicate success. Automatic (`threshold` / `overflow`) compactions happen
+  without PiG asking, so the events are the only notice the user gets.
 
   The two scopes have different sources, deliberately: the open chat uses
   `get_session_stats` on its running child, which is the only source of
