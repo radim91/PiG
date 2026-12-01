@@ -622,7 +622,7 @@ pub fn project_row(
         .width_request(4)
         .height_request(28)
         .valign(gtk::Align::Center)
-        .css_classes([accent_css_class(accent)])
+        .css_classes([accent_css_class(accent), "pig-accent-bar".into()])
         .build();
 
     // Both go in one prefix box rather than two `add_prefix` calls: successive
@@ -697,6 +697,14 @@ where
     popover
 }
 
+/// How far the accent bar is pulled back toward the sidebar's leading edge.
+///
+/// A sidebar row in a `navigation-sidebar` list plus AdwActionRow's own prefix
+/// padding puts the bar ~26px in; this negative pull leaves it at bar_x=12
+/// (verify with `PIG_SELFTEST=1`'s `accent bar=` line). Named rather than
+/// inlined so the two margins that depend on it stay in step.
+const ROW_PADDING: i32 = 14;
+
 /// CSS class name for an accent, matching the provider installed at startup.
 pub fn accent_css_class(accent: pi_client::project::Accent) -> String {
     format!("pig-accent-{}", accent.as_str())
@@ -718,6 +726,20 @@ pub fn install_accent_styles(display: &gtk::gdk::Display) {
             accent.hex()
         );
     }
+
+    // The bar should sit close to the sidebar's leading edge, but a row in
+    // a `navigation-sidebar` list carries its own horizontal padding and
+    // AdwActionRow adds more around the prefix, which left the bar ~26px in.
+    //
+    // A negative leading margin pulls it back out. The matching positive
+    // trailing margin is what keeps it 4px wide: a negative margin on its own
+    // stretches the box across the reclaimed space rather than moving it,
+    // which measured 25px instead of 4. Only the bar is affected; the rest of
+    // the row keeps its padding.
+    let _ = writeln!(
+        css,
+        ".pig-accent-bar {{ margin-left: -{ROW_PADDING}px; margin-right: {ROW_PADDING}px; }}"
+    );
 
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&css);
