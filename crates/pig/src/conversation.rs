@@ -1,0 +1,1177 @@
+//! The displayable transcript model.
+//!
+//! Plain Rust, no GTK types: AGENTS.md § Testing requires `pig`'s own logic to
+//! be separable from `impl` blocks on GTK types and unit tested, since there
+//! are no automated widget tests in v1.
+//!
+//! Streaming rules this model enforces (`docs/pi-rpc/json.md`):
+//!
+//! - `message_update` carries **deltas only**; they are accumulated per
+//!   `contentIndex`.
+//! - `*_end` events carry authoritative content for one block, which
+//!   **replaces** whatever was accumulated.
+//! - `message_end` carries the authoritative whole message, which replaces the
+//!   entire in-progress message.
+//! - `agent_end` is **not** idle; only `agent_settled` is.
+
+use std::collections::BTreeMap;
+
+use pi_client::rpc::event::AssistantMessageEvent;
+use pi_client::rpc::{Content, ContentBlock, Event, Message, Usage};
+
+/// One rendered block inside a turn.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Block {
+    Text(String),
+    /// Model reasoning. Rendered collapsed by default.
+    Thinking(String),
+    ToolCall(ToolCall),
+    Image {
+        mime_type: String,
+        data: String,
+    },
+}
+
+/// A tool call and, once it arrives, its result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Serialized arguments. Accumulated from deltas while streaming, then
+    /// replaced by the authoritative value.
+    pub arguments: String,
+    pub status: ToolStatus,
+    /// Result text, once the tool has run.
+    pub output: Option<String>,
+    pub duration_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolStatus {
+    /// Arguments still streaming.
+    Pending,
+    /// Executing.
+    Running,
+    Ok,
+    Error,
+}
+
+/// Who produced a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    User,
+    Assistant,
+    /// A direct `bash` command, an extension message, or a branch/compaction
+    /// summary — shown, but visually distinct from the conversation proper.
+    System,
+}
+
+/// One message in the transcript.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turn {
+    pub role: Role,
+    pub blocks: Vec<Block>,
+    /// True while this turn is still streaming.
+    pub streaming: bool,
+    pub usage: Option<Usage>,
+    /// Set when the turn ended in an error or was aborted.
+    pub error: Option<String>,
+}
+
+impl Turn {
+    fn new(role: Role) -> Self {
+        Self {
+            role,
+            blocks: Vec::new(),
+            streaming: false,
+            usage: None,
+            error: None,
+        }
+    }
+
+    /// Concatenated visible text, for titles and accessibility labels.
+    pub fn text(&self) -> String {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
+        self.blocks.iter().filter_map(|b| match b {
+            Block::ToolCall(tc) => Some(tc),
+            _ => None,
+        })
+    }
+}
+
+/// What changed, so the view can update incrementally instead of rebuilding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// Nothing visible changed.
+    None,
+    /// A turn was appended.
+    Appended(usize),
+    /// An existing turn changed.
+    Updated(usize),
+    /// Run state changed (spinner / abort button).
+    RunState,
+    /// Everything changed; rebuild.
+    Reset,
+}
+
+/// The transcript of one chat.
+#[derive(Debug, Clone, Default)]
+pub struct Conversation {
+    turns: Vec<Turn>,
+    /// Index of the assistant turn currently streaming, if any.
+    active: Option<usize>,
+    /// Accumulated deltas for the active message, keyed by `contentIndex`.
+    /// Separate from `turns` so an authoritative `message_end` can discard them
+    /// wholesale rather than trying to reconcile.
+    pending: BTreeMap<usize, PendingBlock>,
+    /// True between `agent_start` and `agent_settled`.
+    running: bool,
+    /// Pending steering / follow-up messages, from `queue_update`.
+    queued: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PendingBlock {
+    Text(String),
+    Thinking(String),
+    ToolCall {
+        id: String,
+        name: String,
+        arguments: String,
+    },
+}
+
+impl Conversation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn turns(&self) -> &[Turn] {
+        &self.turns
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    pub fn queued(&self) -> &[String] {
+        &self.queued
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.turns.is_empty()
+    }
+
+    /// Replace the whole transcript, e.g. after `get_entries` on chat switch.
+    ///
+    /// Tool results are persisted as their own `toolResult` messages rather
+    /// than attached to the call, so they are folded back onto the matching
+    /// `ToolCall` here. Without this, a reopened chat shows every tool stuck
+    /// at `Pending` with no output.
+    pub fn load(&mut self, messages: impl IntoIterator<Item = Message>) -> Change {
+        let mut turns: Vec<Turn> = Vec::new();
+
+        for message in messages {
+            if let Message::ToolResult {
+                tool_call_id,
+                content,
+                is_error,
+                ..
+            } = &message
+            {
+                attach_tool_result(&mut turns, tool_call_id, &content.to_text(), *is_error);
+                continue;
+            }
+            if let Some(turn) = turn_from_message(message) {
+                turns.push(turn);
+            }
+        }
+
+        self.turns = turns;
+        self.active = None;
+        self.pending.clear();
+        Change::Reset
+    }
+
+    /// Append a locally submitted user message immediately, so the UI echoes
+    /// input without waiting for Pi to round-trip it.
+    pub fn push_local_user(&mut self, text: String) -> Change {
+        let mut turn = Turn::new(Role::User);
+        turn.blocks.push(Block::Text(text));
+        self.turns.push(turn);
+        Change::Appended(self.turns.len() - 1)
+    }
+
+    /// Fold one session event into the transcript.
+    pub fn apply(&mut self, event: &Event) -> Change {
+        match event {
+            Event::AgentStart => {
+                self.running = true;
+                Change::RunState
+            }
+            // `agent_end` is NOT idle: retries, compaction, steering and queued
+            // work may still follow. Only `agent_settled` clears the run.
+            Event::AgentEnd { .. } => Change::None,
+            Event::AgentSettled { aborted } => {
+                self.running = false;
+                if *aborted {
+                    if let Some(idx) = self.active.take() {
+                        self.finish_streaming(idx);
+                        self.turns[idx].error = Some("Aborted".into());
+                        self.pending.clear();
+                        return Change::Updated(idx);
+                    }
+                }
+                self.active = None;
+                self.pending.clear();
+                Change::RunState
+            }
+
+            Event::MessageStart { message } => self.on_message_start(message),
+            Event::MessageUpdate {
+                assistant_message_event,
+                usage,
+            } => self.on_update(assistant_message_event, usage),
+            Event::MessageEnd { message } => self.on_message_end(message),
+
+            Event::ToolExecutionStart { tool_call_id, .. } => {
+                self.set_tool_status(tool_call_id, ToolStatus::Running, None, None)
+            }
+            Event::ToolExecutionEnd {
+                tool_call_id,
+                result,
+                is_error,
+                duration_ms,
+                ..
+            } => {
+                let status = if *is_error {
+                    ToolStatus::Error
+                } else {
+                    ToolStatus::Ok
+                };
+                let output = tool_result_text(result);
+                self.set_tool_status(tool_call_id, status, output, *duration_ms)
+            }
+
+            Event::QueueUpdate {
+                steering,
+                follow_up,
+            } => {
+                self.queued = steering.iter().chain(follow_up).cloned().collect();
+                Change::RunState
+            }
+
+            _ => Change::None,
+        }
+    }
+
+    fn on_message_start(&mut self, message: &Message) -> Change {
+        match message {
+            Message::Assistant { .. } => {
+                let mut turn = Turn::new(Role::Assistant);
+                turn.streaming = true;
+                self.turns.push(turn);
+                let idx = self.turns.len() - 1;
+                self.active = Some(idx);
+                self.pending.clear();
+                Change::Appended(idx)
+            }
+            // A user message echoed by Pi duplicates what `push_local_user`
+            // already showed; only append when it is genuinely new.
+            Message::User { content, .. } => {
+                let text = content.to_text();
+                if self
+                    .turns
+                    .last()
+                    .is_some_and(|t| t.role == Role::User && t.text() == text)
+                {
+                    return Change::None;
+                }
+                match turn_from_message(message.clone()) {
+                    Some(turn) => {
+                        self.turns.push(turn);
+                        Change::Appended(self.turns.len() - 1)
+                    }
+                    None => Change::None,
+                }
+            }
+            _ => Change::None,
+        }
+    }
+
+    fn on_update(&mut self, event: &AssistantMessageEvent, usage: &Usage) -> Change {
+        let Some(idx) = self.active else {
+            return Change::None;
+        };
+
+        match event {
+            AssistantMessageEvent::TextStart { content_index } => {
+                self.pending
+                    .insert(*content_index, PendingBlock::Text(String::new()));
+            }
+            AssistantMessageEvent::TextDelta {
+                content_index,
+                delta,
+            } => match self.pending.get_mut(content_index) {
+                Some(PendingBlock::Text(buf)) => buf.push_str(delta),
+                _ => {
+                    self.pending
+                        .insert(*content_index, PendingBlock::Text(delta.clone()));
+                }
+            },
+            // Authoritative content for this block replaces the accumulation.
+            AssistantMessageEvent::TextEnd {
+                content_index,
+                content,
+            } => {
+                self.pending
+                    .insert(*content_index, PendingBlock::Text(content.clone()));
+            }
+
+            AssistantMessageEvent::ThinkingStart { content_index } => {
+                self.pending
+                    .insert(*content_index, PendingBlock::Thinking(String::new()));
+            }
+            AssistantMessageEvent::ThinkingDelta {
+                content_index,
+                delta,
+            } => match self.pending.get_mut(content_index) {
+                Some(PendingBlock::Thinking(buf)) => buf.push_str(delta),
+                _ => {
+                    self.pending
+                        .insert(*content_index, PendingBlock::Thinking(delta.clone()));
+                }
+            },
+            AssistantMessageEvent::ThinkingEnd {
+                content_index,
+                content,
+            } => {
+                self.pending
+                    .insert(*content_index, PendingBlock::Thinking(content.clone()));
+            }
+
+            AssistantMessageEvent::ToolCallStart {
+                content_index,
+                id,
+                tool_name,
+            } => {
+                self.pending.insert(
+                    *content_index,
+                    PendingBlock::ToolCall {
+                        id: id.clone(),
+                        name: tool_name.clone(),
+                        arguments: String::new(),
+                    },
+                );
+            }
+            AssistantMessageEvent::ToolCallDelta {
+                content_index,
+                delta,
+            } => {
+                if let Some(PendingBlock::ToolCall { arguments, .. }) =
+                    self.pending.get_mut(content_index)
+                {
+                    arguments.push_str(delta);
+                }
+            }
+            AssistantMessageEvent::ToolCallEnd {
+                content_index,
+                tool_call,
+            } => {
+                let id = tool_call
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let name = tool_call
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let arguments = tool_call
+                    .get("arguments")
+                    .map(pretty_json)
+                    .unwrap_or_default();
+                self.pending.insert(
+                    *content_index,
+                    PendingBlock::ToolCall {
+                        id,
+                        name,
+                        arguments,
+                    },
+                );
+            }
+
+            AssistantMessageEvent::Error { reason, error } => {
+                let detail = error
+                    .as_ref()
+                    .map(|e| e.to_string())
+                    .or_else(|| reason.clone())
+                    .unwrap_or_else(|| "stream error".into());
+                self.turns[idx].error = Some(detail);
+            }
+
+            AssistantMessageEvent::Start
+            | AssistantMessageEvent::Done { .. }
+            | AssistantMessageEvent::Unknown(_) => {}
+        }
+
+        self.turns[idx].usage = Some(usage.clone());
+        self.rebuild_active_blocks(idx);
+        Change::Updated(idx)
+    }
+
+    /// `message_end` is authoritative: replace the whole in-progress message.
+    fn on_message_end(&mut self, message: &Message) -> Change {
+        match message {
+            Message::Assistant {
+                content,
+                usage,
+                error_message,
+                ..
+            } => {
+                let Some(idx) = self.active else {
+                    // An assistant message we never saw start (e.g. replayed
+                    // history) is still worth showing.
+                    return match turn_from_message(message.clone()) {
+                        Some(turn) => {
+                            self.turns.push(turn);
+                            Change::Appended(self.turns.len() - 1)
+                        }
+                        None => Change::None,
+                    };
+                };
+
+                // Preserve tool results already attached to streamed calls: the
+                // authoritative message carries the calls but not their output.
+                let results: BTreeMap<String, (ToolStatus, Option<String>, Option<u64>)> = self
+                    .turns[idx]
+                    .tool_calls()
+                    .map(|tc| {
+                        (
+                            tc.id.clone(),
+                            (tc.status, tc.output.clone(), tc.duration_ms),
+                        )
+                    })
+                    .collect();
+
+                let mut blocks = blocks_from_content(content);
+                for block in &mut blocks {
+                    if let Block::ToolCall(tc) = block {
+                        if let Some((status, output, duration)) = results.get(&tc.id) {
+                            tc.status = *status;
+                            tc.output = output.clone();
+                            tc.duration_ms = *duration;
+                        }
+                    }
+                }
+
+                let turn = &mut self.turns[idx];
+                turn.blocks = blocks;
+                turn.streaming = false;
+                turn.usage = Some(usage.clone());
+                if let Some(err) = error_message {
+                    turn.error = Some(err.clone());
+                }
+
+                self.active = None;
+                self.pending.clear();
+                Change::Updated(idx)
+            }
+            Message::User { .. } => Change::None,
+            other => match turn_from_message(other.clone()) {
+                Some(turn) => {
+                    self.turns.push(turn);
+                    Change::Appended(self.turns.len() - 1)
+                }
+                None => Change::None,
+            },
+        }
+    }
+
+    /// Project accumulated deltas onto the active turn, preserving any tool
+    /// results already received.
+    fn rebuild_active_blocks(&mut self, idx: usize) {
+        let results: BTreeMap<String, (ToolStatus, Option<String>, Option<u64>)> = self.turns[idx]
+            .tool_calls()
+            .map(|tc| {
+                (
+                    tc.id.clone(),
+                    (tc.status, tc.output.clone(), tc.duration_ms),
+                )
+            })
+            .collect();
+
+        let blocks = self
+            .pending
+            .values()
+            .map(|p| match p {
+                PendingBlock::Text(t) => Block::Text(t.clone()),
+                PendingBlock::Thinking(t) => Block::Thinking(t.clone()),
+                PendingBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                } => {
+                    let (status, output, duration) =
+                        results
+                            .get(id)
+                            .cloned()
+                            .unwrap_or((ToolStatus::Pending, None, None));
+                    Block::ToolCall(ToolCall {
+                        id: id.clone(),
+                        name: name.clone(),
+                        arguments: arguments.clone(),
+                        status,
+                        output,
+                        duration_ms: duration,
+                    })
+                }
+            })
+            .collect();
+
+        self.turns[idx].blocks = blocks;
+    }
+
+    fn finish_streaming(&mut self, idx: usize) {
+        if let Some(turn) = self.turns.get_mut(idx) {
+            turn.streaming = false;
+        }
+    }
+
+    /// Update a tool call wherever it lives, searching newest turn first.
+    fn set_tool_status(
+        &mut self,
+        tool_call_id: &str,
+        status: ToolStatus,
+        output: Option<String>,
+        duration_ms: Option<u64>,
+    ) -> Change {
+        for (idx, turn) in self.turns.iter_mut().enumerate().rev() {
+            for block in &mut turn.blocks {
+                if let Block::ToolCall(tc) = block {
+                    if tc.id == tool_call_id {
+                        tc.status = status;
+                        if output.is_some() {
+                            tc.output = output;
+                        }
+                        if duration_ms.is_some() {
+                            tc.duration_ms = duration_ms;
+                        }
+                        return Change::Updated(idx);
+                    }
+                }
+            }
+        }
+        Change::None
+    }
+}
+
+/// Convert a persisted/authoritative message into a turn.
+///
+/// Returns `None` for messages that carry no displayable content (system
+/// prompts, usage-only records).
+fn turn_from_message(message: Message) -> Option<Turn> {
+    match message {
+        // The system prompt is Pi's business, not chat content.
+        Message::System { .. } => None,
+
+        Message::User { content, .. } => {
+            let mut turn = Turn::new(Role::User);
+            turn.blocks = blocks_from_content(&content);
+            (!turn.blocks.is_empty()).then_some(turn)
+        }
+
+        Message::Assistant {
+            content,
+            usage,
+            error_message,
+            ..
+        } => {
+            let mut turn = Turn::new(Role::Assistant);
+            turn.blocks = blocks_from_content(&content);
+            turn.usage = Some(usage);
+            turn.error = error_message;
+            (!turn.blocks.is_empty() || turn.error.is_some()).then_some(turn)
+        }
+
+        // Tool results are attached to their call by `Conversation::load`, not
+        // shown as their own turn.
+        Message::ToolResult { .. } => None,
+
+        Message::BashExecution {
+            command,
+            output,
+            exit_code,
+            ..
+        } => {
+            let mut turn = Turn::new(Role::System);
+            turn.blocks.push(Block::ToolCall(ToolCall {
+                id: String::new(),
+                name: "bash".into(),
+                arguments: command,
+                status: if exit_code.unwrap_or(0) == 0 {
+                    ToolStatus::Ok
+                } else {
+                    ToolStatus::Error
+                },
+                output: Some(output),
+                duration_ms: None,
+            }));
+            Some(turn)
+        }
+
+        Message::Custom {
+            content, display, ..
+        } => {
+            if !display {
+                return None;
+            }
+            let mut turn = Turn::new(Role::System);
+            turn.blocks = blocks_from_content(&content);
+            (!turn.blocks.is_empty()).then_some(turn)
+        }
+
+        Message::BranchSummary { summary, .. } | Message::CompactionSummary { summary, .. } => {
+            let mut turn = Turn::new(Role::System);
+            turn.blocks.push(Block::Text(summary));
+            Some(turn)
+        }
+    }
+}
+
+/// Fold a persisted tool result onto the call it belongs to, searching the most
+/// recent turns first.
+fn attach_tool_result(turns: &mut [Turn], tool_call_id: &str, text: &str, is_error: bool) {
+    for turn in turns.iter_mut().rev() {
+        for block in &mut turn.blocks {
+            if let Block::ToolCall(tc) = block {
+                if tc.id == tool_call_id {
+                    tc.status = if is_error {
+                        ToolStatus::Error
+                    } else {
+                        ToolStatus::Ok
+                    };
+                    if !text.is_empty() {
+                        tc.output = Some(text.to_string());
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn blocks_from_content(content: &Content) -> Vec<Block> {
+    match content {
+        Content::Text(t) => {
+            if t.is_empty() {
+                Vec::new()
+            } else {
+                vec![Block::Text(t.clone())]
+            }
+        }
+        Content::Blocks(blocks) => blocks
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text, .. } if !text.is_empty() => {
+                    Some(Block::Text(text.clone()))
+                }
+                ContentBlock::Thinking {
+                    thinking, redacted, ..
+                } => {
+                    if *redacted {
+                        Some(Block::Thinking("[redacted]".into()))
+                    } else if thinking.is_empty() {
+                        None
+                    } else {
+                        Some(Block::Thinking(thinking.clone()))
+                    }
+                }
+                ContentBlock::ToolCall {
+                    id,
+                    name,
+                    arguments,
+                    ..
+                } => Some(Block::ToolCall(ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    arguments: pretty_json(arguments),
+                    status: ToolStatus::Pending,
+                    output: None,
+                    duration_ms: None,
+                })),
+                ContentBlock::Image { data, mime_type } => Some(Block::Image {
+                    mime_type: mime_type.clone(),
+                    data: data.clone(),
+                }),
+                _ => None,
+            })
+            .collect(),
+    }
+}
+
+/// Extract displayable text from a tool result payload.
+fn tool_result_text(result: &serde_json::Value) -> Option<String> {
+    let content = result.get("content")?.as_array()?;
+    let text: String = content
+        .iter()
+        .filter_map(|b| {
+            if b.get("type")?.as_str()? == "text" {
+                b.get("text")?.as_str().map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
+fn pretty_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => serde_json::to_string_pretty(other).unwrap_or_else(|_| other.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ev(json: serde_json::Value) -> Event {
+        serde_json::from_value(json).expect("valid event")
+    }
+
+    fn assistant_start() -> Event {
+        ev(json!({"type":"message_start","message":{
+            "role":"assistant","content":[],"stopReason":"pending","timestamp":1}}))
+    }
+
+    fn delta(index: usize, text: &str) -> Event {
+        ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"text_delta","contentIndex":index,"delta":text}}))
+    }
+
+    #[test]
+    fn accumulates_text_deltas() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&delta(0, "Hel"));
+        c.apply(&delta(0, "lo"));
+        assert_eq!(c.turns()[0].text(), "Hello");
+        assert!(c.turns()[0].streaming);
+    }
+
+    /// The rule that is easy to get wrong: `message_end` replaces, never appends.
+    #[test]
+    fn message_end_replaces_accumulated_text() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&delta(0, "partial garbled"));
+        c.apply(&ev(json!({"type":"message_end","message":{
+            "role":"assistant","content":[{"type":"text","text":"Final answer"}],
+            "stopReason":"stop","timestamp":2}})));
+
+        assert_eq!(c.turns().len(), 1, "must not append a second turn");
+        assert_eq!(c.turns()[0].text(), "Final answer");
+        assert!(!c.turns()[0].streaming);
+    }
+
+    /// `text_end` is authoritative for its block too.
+    #[test]
+    fn text_end_replaces_its_block() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&delta(0, "gar"));
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"text_end","contentIndex":0,"content":"clean"}})));
+        assert_eq!(c.turns()[0].text(), "clean");
+    }
+
+    #[test]
+    fn blocks_keep_content_index_order() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        // Deliver out of order; display order must follow contentIndex.
+        c.apply(&delta(1, "second"));
+        c.apply(&delta(0, "first"));
+        assert_eq!(c.turns()[0].text(), "firstsecond");
+    }
+
+    #[test]
+    fn thinking_is_a_separate_block_from_text() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"thinking_delta","contentIndex":0,"delta":"hmm"}})));
+        c.apply(&delta(1, "answer"));
+
+        let blocks = &c.turns()[0].blocks;
+        assert_eq!(blocks[0], Block::Thinking("hmm".into()));
+        assert_eq!(blocks[1], Block::Text("answer".into()));
+        // Thinking must not leak into the visible text.
+        assert_eq!(c.turns()[0].text(), "answer");
+    }
+
+    #[test]
+    fn tool_call_streams_then_executes() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"toolcall_start","contentIndex":0,"id":"c1","toolName":"bash"}})));
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"toolcall_delta","contentIndex":0,"delta":"{\"command\":"}})));
+
+        let tc = c.turns()[0].tool_calls().next().unwrap().clone();
+        assert_eq!(tc.name, "bash");
+        assert_eq!(tc.status, ToolStatus::Pending);
+
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"toolcall_end","contentIndex":0,
+             "toolCall":{"id":"c1","name":"bash","arguments":{"command":"ls"}}}})));
+        c.apply(&ev(
+            json!({"type":"tool_execution_start","toolCallId":"c1","toolName":"bash"}),
+        ));
+        assert_eq!(
+            c.turns()[0].tool_calls().next().unwrap().status,
+            ToolStatus::Running
+        );
+
+        c.apply(&ev(
+            json!({"type":"tool_execution_end","toolCallId":"c1","toolName":"bash",
+            "result":{"content":[{"type":"text","text":"out"}]},"isError":false,"durationMs":12}),
+        ));
+
+        let tc = c.turns()[0].tool_calls().next().unwrap().clone();
+        assert_eq!(tc.status, ToolStatus::Ok);
+        assert_eq!(tc.output.as_deref(), Some("out"));
+        assert_eq!(tc.duration_ms, Some(12));
+        assert!(tc.arguments.contains("ls"));
+    }
+
+    /// The authoritative message carries tool calls but not their results, so
+    /// the replace must not wipe output already received.
+    #[test]
+    fn message_end_preserves_tool_results() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"toolcall_end","contentIndex":0,
+             "toolCall":{"id":"c1","name":"bash","arguments":{"command":"ls"}}}})));
+        c.apply(&ev(
+            json!({"type":"tool_execution_end","toolCallId":"c1","toolName":"bash",
+            "result":{"content":[{"type":"text","text":"out"}]},"isError":false,"durationMs":5}),
+        ));
+
+        c.apply(&ev(json!({"type":"message_end","message":{
+            "role":"assistant",
+            "content":[{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"}}],
+            "stopReason":"toolUse","timestamp":2}})));
+
+        let tc = c.turns()[0].tool_calls().next().unwrap();
+        assert_eq!(tc.status, ToolStatus::Ok);
+        assert_eq!(tc.output.as_deref(), Some("out"), "result must survive");
+    }
+
+    #[test]
+    fn failed_tool_is_marked_error() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"toolcall_end","contentIndex":0,
+             "toolCall":{"id":"c1","name":"read","arguments":{}}}})));
+        c.apply(&ev(
+            json!({"type":"tool_execution_end","toolCallId":"c1","toolName":"read",
+            "result":{"content":[{"type":"text","text":"ENOENT"}]},"isError":true}),
+        ));
+        let tc = c.turns()[0].tool_calls().next().unwrap();
+        assert_eq!(tc.status, ToolStatus::Error);
+        assert_eq!(tc.output.as_deref(), Some("ENOENT"));
+    }
+
+    /// `agent_end` is not idle; only `agent_settled` is.
+    #[test]
+    fn only_agent_settled_clears_the_running_flag() {
+        let mut c = Conversation::new();
+        c.apply(&ev(json!({"type":"agent_start"})));
+        assert!(c.is_running());
+
+        c.apply(&ev(
+            json!({"type":"agent_end","messages":[],"willRetry":true}),
+        ));
+        assert!(c.is_running(), "agent_end must not mark the run finished");
+
+        c.apply(&ev(json!({"type":"agent_settled","aborted":false})));
+        assert!(!c.is_running());
+    }
+
+    #[test]
+    fn abort_marks_the_streaming_turn() {
+        let mut c = Conversation::new();
+        c.apply(&ev(json!({"type":"agent_start"})));
+        c.apply(&assistant_start());
+        c.apply(&delta(0, "partial"));
+        c.apply(&ev(json!({"type":"agent_settled","aborted":true})));
+
+        assert!(!c.is_running());
+        assert_eq!(c.turns()[0].error.as_deref(), Some("Aborted"));
+        assert!(!c.turns()[0].streaming);
+        assert_eq!(c.turns()[0].text(), "partial", "partial output is kept");
+    }
+
+    #[test]
+    fn locally_echoed_user_message_is_not_duplicated() {
+        let mut c = Conversation::new();
+        c.push_local_user("hello".into());
+        c.apply(&ev(json!({"type":"message_start","message":{
+            "role":"user","content":"hello","timestamp":1}})));
+        assert_eq!(c.turns().len(), 1, "echo must not duplicate the turn");
+
+        c.apply(&ev(json!({"type":"message_start","message":{
+            "role":"user","content":"different","timestamp":2}})));
+        assert_eq!(c.turns().len(), 2);
+    }
+
+    #[test]
+    fn queue_update_is_surfaced() {
+        let mut c = Conversation::new();
+        c.apply(&ev(
+            json!({"type":"queue_update","steering":["a"],"followUp":["b"]}),
+        ));
+        assert_eq!(c.queued(), ["a", "b"]);
+    }
+
+    #[test]
+    fn load_drops_system_prompts_and_tool_results() {
+        let messages: Vec<Message> = vec![
+            serde_json::from_value(json!({"role":"system","content":"prompt","timestamp":1}))
+                .unwrap(),
+            serde_json::from_value(json!({"role":"user","content":"hi","timestamp":2})).unwrap(),
+            serde_json::from_value(json!({"role":"assistant",
+                "content":[{"type":"text","text":"hey"}],"stopReason":"stop","timestamp":3}))
+            .unwrap(),
+            serde_json::from_value(
+                json!({"role":"toolResult","toolCallId":"c1","toolName":"bash",
+                "content":[{"type":"text","text":"out"}],"isError":false,"timestamp":4}),
+            )
+            .unwrap(),
+        ];
+        let mut c = Conversation::new();
+        assert_eq!(c.load(messages), Change::Reset);
+
+        let roles: Vec<Role> = c.turns().iter().map(|t| t.role).collect();
+        assert_eq!(roles, vec![Role::User, Role::Assistant]);
+    }
+
+    /// Regression: a reopened chat must show tool output. Results are persisted
+    /// as separate `toolResult` messages, so loading has to reattach them; the
+    /// live-event path cannot help here because there are no events on reload.
+    #[test]
+    fn load_reattaches_persisted_tool_results() {
+        let messages: Vec<Message> = vec![
+            serde_json::from_value(json!({"role":"user","content":"run it","timestamp":1}))
+                .unwrap(),
+            serde_json::from_value(json!({"role":"assistant",
+                "content":[{"type":"toolCall","id":"c1","name":"bash",
+                            "arguments":{"command":"echo hi"}}],
+                "stopReason":"toolUse","timestamp":2}))
+            .unwrap(),
+            serde_json::from_value(json!({"role":"toolResult","toolCallId":"c1",
+                "toolName":"bash","content":[{"type":"text","text":"hi\n"}],
+                "isError":false,"timestamp":3}))
+            .unwrap(),
+        ];
+
+        let mut c = Conversation::new();
+        c.load(messages);
+
+        let tc = c
+            .turns()
+            .iter()
+            .flat_map(|t| t.tool_calls())
+            .next()
+            .expect("tool call present");
+        assert_eq!(tc.status, ToolStatus::Ok, "must not stay Pending on reload");
+        assert_eq!(tc.output.as_deref(), Some("hi\n"));
+        // The result must not also appear as a turn of its own.
+        assert_eq!(c.turns().len(), 2);
+    }
+
+    #[test]
+    fn load_marks_failed_tool_results_as_errors() {
+        let messages: Vec<Message> = vec![
+            serde_json::from_value(json!({"role":"assistant",
+                "content":[{"type":"toolCall","id":"c1","name":"read","arguments":{}}],
+                "stopReason":"toolUse","timestamp":1}))
+            .unwrap(),
+            serde_json::from_value(json!({"role":"toolResult","toolCallId":"c1",
+                "toolName":"read","content":[{"type":"text","text":"ENOENT"}],
+                "isError":true,"timestamp":2}))
+            .unwrap(),
+        ];
+        let mut c = Conversation::new();
+        c.load(messages);
+        let tc = c.turns()[0].tool_calls().next().unwrap();
+        assert_eq!(tc.status, ToolStatus::Error);
+        assert_eq!(tc.output.as_deref(), Some("ENOENT"));
+    }
+
+    #[test]
+    fn orphan_tool_result_on_load_is_dropped_not_rendered() {
+        // A result whose call is not in this branch must not create a turn.
+        let messages: Vec<Message> = vec![serde_json::from_value(json!({"role":"toolResult",
+            "toolCallId":"missing","toolName":"bash",
+            "content":[{"type":"text","text":"x"}],"isError":false,"timestamp":1}))
+        .unwrap()];
+        let mut c = Conversation::new();
+        c.load(messages);
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn bash_execution_renders_as_a_system_tool_block() {
+        let msg: Message = serde_json::from_value(json!({"role":"bashExecution",
+            "command":"ls","output":"a\nb","exitCode":0,"cancelled":false,
+            "truncated":false,"timestamp":1}))
+        .unwrap();
+        let turn = turn_from_message(msg).unwrap();
+        assert_eq!(turn.role, Role::System);
+        let tc = turn.tool_calls().next().unwrap();
+        assert_eq!(tc.arguments, "ls");
+        assert_eq!(tc.status, ToolStatus::Ok);
+    }
+
+    #[test]
+    fn hidden_custom_messages_are_not_shown() {
+        let hidden: Message = serde_json::from_value(json!({"role":"custom",
+            "customType":"x","content":"secret","display":false,"timestamp":1}))
+        .unwrap();
+        assert!(turn_from_message(hidden).is_none());
+
+        let shown: Message = serde_json::from_value(json!({"role":"custom",
+            "customType":"x","content":"visible","display":true,"timestamp":1}))
+        .unwrap();
+        assert_eq!(turn_from_message(shown).unwrap().text(), "visible");
+    }
+
+    #[test]
+    fn images_become_image_blocks() {
+        let msg: Message = serde_json::from_value(json!({"role":"user",
+            "content":[{"type":"image","data":"iVBOR","mimeType":"image/png"}],
+            "timestamp":1}))
+        .unwrap();
+        let turn = turn_from_message(msg).unwrap();
+        assert_eq!(
+            turn.blocks[0],
+            Block::Image {
+                mime_type: "image/png".into(),
+                data: "iVBOR".into()
+            }
+        );
+    }
+
+    #[test]
+    fn stream_error_is_recorded_on_the_turn() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"error","reason":"overloaded"}})));
+        assert_eq!(c.turns()[0].error.as_deref(), Some("overloaded"));
+    }
+
+    #[test]
+    fn events_without_an_active_message_are_ignored_safely() {
+        let mut c = Conversation::new();
+        // Deltas with no message_start must not panic or invent a turn.
+        assert_eq!(c.apply(&delta(0, "orphan")), Change::None);
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn change_reports_the_affected_turn() {
+        let mut c = Conversation::new();
+        assert_eq!(c.apply(&assistant_start()), Change::Appended(0));
+        assert_eq!(c.apply(&delta(0, "x")), Change::Updated(0));
+    }
+
+    // ---- replay of recorded real `pi` output ----
+    //
+    // Synthetic events only prove the model handles what I imagined. These
+    // replay the transcripts captured from an actual `pi --mode rpc` run that
+    // `pi-client`'s fixtures already cover, so the view model is validated
+    // against the same ground truth as the protocol layer.
+
+    fn replay_fixture(name: &str) -> Conversation {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pi-client/tests/fixtures/transcripts")
+            .join(name);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("missing fixture {}: {e}", path.display()));
+
+        let mut c = Conversation::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            if let Ok(pi_client::rpc::Inbound::Event(event)) = pi_client::rpc::decode_inbound(line)
+            {
+                c.apply(&event);
+            }
+        }
+        c
+    }
+
+    #[test]
+    fn replays_a_real_streaming_tool_run() {
+        let c = replay_fixture("stream-tool-run.jsonl");
+
+        assert!(!c.is_running(), "run ended at agent_settled");
+        assert!(!c.is_empty(), "transcript must not be empty");
+        assert!(
+            c.turns().iter().all(|t| !t.streaming),
+            "no turn may still be marked streaming after the run settled"
+        );
+
+        // The run executed one bash tool call, which must be attached to a turn
+        // with its result, not left pending.
+        let tools: Vec<&ToolCall> = c.turns().iter().flat_map(|t| t.tool_calls()).collect();
+        assert_eq!(tools.len(), 1, "fixture runs exactly one tool");
+        assert_eq!(tools[0].name, "bash");
+        assert_eq!(tools[0].status, ToolStatus::Ok);
+        assert!(
+            tools[0].output.is_some(),
+            "tool result must survive the authoritative message_end"
+        );
+        assert!(
+            !tools[0].arguments.is_empty(),
+            "tool arguments must be reconstructed from deltas"
+        );
+
+        // Assistant text arrived as deltas and must be present.
+        let text: String = c
+            .turns()
+            .iter()
+            .filter(|t| t.role == Role::Assistant)
+            .map(|t| t.text())
+            .collect();
+        assert!(!text.trim().is_empty(), "assistant text was lost");
+    }
+
+    #[test]
+    fn replays_a_real_retry_run_without_ending_early() {
+        // This transcript has several `agent_end`s before one `agent_settled`.
+        let c = replay_fixture("retry-run.jsonl");
+        assert!(!c.is_running(), "only agent_settled may clear the run flag");
+        assert!(!c.is_empty());
+        assert!(c.turns().iter().all(|t| !t.streaming));
+    }
+}

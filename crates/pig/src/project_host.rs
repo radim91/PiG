@@ -22,13 +22,19 @@ use crate::runtime::{ui_channel, RuntimeHandle, UiReceiver, UiSender};
 
 /// A message crossing from a tokio task to the UI thread.
 ///
-/// Only plain owned values: no sockets, no tokio handles, no raw bytes.
-#[derive(Debug)]
+/// Carries only owned values and the child handle itself — never raw bytes,
+/// sockets, or borrowed state.
 pub enum UiMessage {
     /// A project's connection state changed.
     Connection {
         project_id: String,
         state: ConnectionState,
+    },
+    /// A child finished spawning; the UI thread takes ownership of its handle
+    /// so it can send commands. Always followed by `Connection { Ready }`.
+    Connected {
+        project_id: String,
+        child: ChildHandle,
     },
     /// A session event for a project.
     Event {
@@ -39,6 +45,62 @@ pub enum UiMessage {
     Stderr { project_id: String, line: String },
     /// A record PiG could not decode. Surfaced, never silently dropped.
     Malformed { project_id: String, detail: String },
+    /// A command sent from the UI failed on the wire.
+    CommandFailed {
+        project_id: String,
+        command: &'static str,
+        error: String,
+    },
+}
+
+/// A live child, shared between the UI thread (which sends commands) and the
+/// tokio task that owns its event pump.
+///
+/// The mutex serializes command writes to one stdin. It is held only for the
+/// duration of a single `request`, which resolves as soon as Pi answers that
+/// command — for `prompt` that means *accepted*, not finished, so a long run
+/// never blocks other commands.
+pub type ChildHandle = Arc<Mutex<Transport>>;
+
+impl std::fmt::Debug for UiMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UiMessage::Connection { project_id, state } => f
+                .debug_struct("Connection")
+                .field("project_id", project_id)
+                .field("state", state)
+                .finish(),
+            UiMessage::Connected { project_id, .. } => f
+                .debug_struct("Connected")
+                .field("project_id", project_id)
+                .finish_non_exhaustive(),
+            UiMessage::Event { project_id, event } => f
+                .debug_struct("Event")
+                .field("project_id", project_id)
+                .field("event", &event.type_name())
+                .finish(),
+            UiMessage::Stderr { project_id, line } => f
+                .debug_struct("Stderr")
+                .field("project_id", project_id)
+                .field("line", line)
+                .finish(),
+            UiMessage::Malformed { project_id, detail } => f
+                .debug_struct("Malformed")
+                .field("project_id", project_id)
+                .field("detail", detail)
+                .finish(),
+            UiMessage::CommandFailed {
+                project_id,
+                command,
+                error,
+            } => f
+                .debug_struct("CommandFailed")
+                .field("project_id", project_id)
+                .field("command", command)
+                .field("error", error)
+                .finish(),
+        }
+    }
 }
 
 /// Supervises every project's child process.
@@ -47,7 +109,7 @@ pub struct ProjectHost {
     tx: UiSender<UiMessage>,
     /// Spawn settings shared by every project; cwd is overridden per project.
     template: SpawnConfig,
-    children: HashMap<String, Arc<Mutex<Transport>>>,
+    children: HashMap<String, ChildHandle>,
     states: HashMap<String, ConnectionState>,
 }
 
@@ -83,6 +145,13 @@ impl ProjectHost {
     /// Returns immediately; the UI learns the outcome through [`UiMessage`].
     /// Called on first access (lazy spawn) and on an explicit reconnect.
     pub fn ensure_started(&mut self, project_id: &str, cwd: PathBuf) {
+        self.ensure_started_with(project_id, cwd, &[]);
+    }
+
+    /// Like [`Self::ensure_started`], with per-project arguments appended after
+    /// the shared template's (so a project override wins over the global
+    /// default, which `pi` resolves last-one-wins).
+    pub fn ensure_started_with(&mut self, project_id: &str, cwd: PathBuf, extra_args: &[String]) {
         if matches!(
             self.states.get(project_id),
             Some(ConnectionState::Connecting) | Some(ConnectionState::Ready)
@@ -94,6 +163,7 @@ impl ProjectHost {
 
         let mut config = self.template.clone();
         config.cwd = cwd;
+        config.extra_args.extend_from_slice(extra_args);
 
         let id = project_id.to_string();
         let tx = self.tx.clone();
@@ -104,13 +174,23 @@ impl ProjectHost {
                 match Transport::spawn(&config).await {
                     Ok((transport, events)) => {
                         tracing::info!(command = %config.display_command(), "pi started");
+                        // Hand the child over *before* announcing Ready, so no
+                        // command can be issued against a project whose handle
+                        // has not been registered yet.
+                        let child: ChildHandle = Arc::new(Mutex::new(transport));
+                        let _ = tx
+                            .send(UiMessage::Connected {
+                                project_id: id.clone(),
+                                child,
+                            })
+                            .await;
                         let _ = tx
                             .send(UiMessage::Connection {
                                 project_id: id.clone(),
                                 state: ConnectionState::Ready,
                             })
                             .await;
-                        pump_events(id, transport, events, tx).await;
+                        pump_events(id, events, tx).await;
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "failed to start pi");
@@ -136,6 +216,53 @@ impl ProjectHost {
             self.children.remove(project_id);
         }
         self.states.insert(project_id.to_string(), state);
+    }
+
+    /// Register a freshly spawned child so commands can reach it.
+    pub fn register_child(&mut self, project_id: &str, child: ChildHandle) {
+        self.children.insert(project_id.to_string(), child);
+    }
+
+    /// Send a command to a project's child, off the UI thread.
+    ///
+    /// Returns `false` when the project has no live child. Wire failures arrive
+    /// asynchronously as [`UiMessage::CommandFailed`] rather than being
+    /// swallowed.
+    pub fn send(&self, project_id: &str, command: ProjectCommand) -> bool {
+        let Some(child) = self.children.get(project_id).cloned() else {
+            tracing::warn!(project_id, ?command, "no live child for command");
+            return false;
+        };
+
+        let id = project_id.to_string();
+        let tx = self.tx.clone();
+        let wire = command.into_command();
+        let name = wire.type_name();
+        let span = tracing::info_span!("command", project_id = %id, command = name);
+
+        self.runtime.spawn(
+            async move {
+                let result = {
+                    let mut transport = child.lock().await;
+                    transport.call(&wire).await
+                };
+                match result {
+                    Ok(data) => tracing::debug!(?data, "command succeeded"),
+                    Err(err) => {
+                        tracing::error!(error = %err, "command failed");
+                        let _ = tx
+                            .send(UiMessage::CommandFailed {
+                                project_id: id,
+                                command: name,
+                                error: err.to_string(),
+                            })
+                            .await;
+                    }
+                }
+            }
+            .instrument(span),
+        );
+        true
     }
 
     /// Kill every child. Called once, on app quit.
@@ -167,7 +294,6 @@ impl ProjectHost {
 /// Forward a child's event stream to the UI until it exits.
 async fn pump_events(
     project_id: String,
-    _transport: Transport,
     mut events: tokio::sync::mpsc::UnboundedReceiver<TransportEvent>,
     tx: UiSender<UiMessage>,
 ) {
@@ -226,12 +352,35 @@ async fn pump_events(
 /// Commands a project's child can be asked to run from the UI thread.
 #[derive(Debug, Clone)]
 pub enum ProjectCommand {
+    /// Start a run. Rejected by Pi if the agent is already streaming — use
+    /// [`ProjectCommand::Steer`] or [`ProjectCommand::FollowUp`] instead.
     Prompt(String),
+    /// Queue a message for delivery after the current assistant turn finishes
+    /// its tool calls.
+    Steer(String),
+    /// Queue a message for delivery once the agent stops.
+    FollowUp(String),
     Abort,
     SwitchSession(PathBuf),
+    NewSession,
+    GetEntries {
+        since: Option<String>,
+    },
 }
 
 impl ProjectCommand {
+    /// Pick the right queueing command for the current run state.
+    ///
+    /// Sending a bare `prompt` while Pi is streaming is an error, so a composer
+    /// that submits during a run must steer instead.
+    pub fn submit(message: String, running: bool) -> Self {
+        if running {
+            ProjectCommand::Steer(message)
+        } else {
+            ProjectCommand::Prompt(message)
+        }
+    }
+
     /// Translate into the wire command.
     pub fn into_command(self) -> Command {
         match self {
@@ -240,10 +389,22 @@ impl ProjectCommand {
                 images: Vec::new(),
                 streaming_behavior: None,
             },
+            ProjectCommand::Steer(message) => Command::Steer {
+                message,
+                images: Vec::new(),
+            },
+            ProjectCommand::FollowUp(message) => Command::FollowUp {
+                message,
+                images: Vec::new(),
+            },
             ProjectCommand::Abort => Command::Abort,
             ProjectCommand::SwitchSession(path) => Command::SwitchSession {
                 session_path: path.to_string_lossy().into_owned(),
             },
+            ProjectCommand::NewSession => Command::NewSession {
+                parent_session: None,
+            },
+            ProjectCommand::GetEntries { since } => Command::GetEntries { since },
         }
     }
 }
@@ -313,6 +474,96 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn send_without_a_live_child_is_refused_not_silently_dropped() {
+        let (host, _rx) = host();
+        assert!(
+            !host.send("p1", ProjectCommand::Prompt("hi".into())),
+            "a project with no child cannot accept commands"
+        );
+    }
+
+    #[test]
+    fn registering_a_child_enables_sending() {
+        let rt = RuntimeHandle::new().unwrap();
+        let (mut host, _rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
+
+        // A scripted child standing in for pi: accepts a command, answers it.
+        let (transport, _events) = rt.handle().block_on(async {
+            let mut cfg = SpawnConfig::new(std::env::temp_dir());
+            cfg.binary = "sh".into();
+            cfg.extra_args = vec!["-c".into(), "sleep 2".into()];
+            Transport::spawn(&cfg).await.expect("spawn stub")
+        });
+
+        assert!(!host.is_connected("p1"));
+        host.register_child("p1", Arc::new(Mutex::new(transport)));
+        assert!(host.is_connected("p1"));
+        assert!(host.send("p1", ProjectCommand::Abort));
+    }
+
+    #[test]
+    fn death_unregisters_the_child_so_commands_are_refused() {
+        let rt = RuntimeHandle::new().unwrap();
+        let (mut host, _rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
+        let (transport, _events) = rt.handle().block_on(async {
+            let mut cfg = SpawnConfig::new(std::env::temp_dir());
+            cfg.binary = "sh".into();
+            cfg.extra_args = vec!["-c".into(), "sleep 2".into()];
+            Transport::spawn(&cfg).await.expect("spawn stub")
+        });
+        host.register_child("p1", Arc::new(Mutex::new(transport)));
+
+        host.set_state(
+            "p1",
+            ConnectionState::Dead(DeadReason::Exited { code: Some(1) }),
+        );
+        assert!(!host.is_connected("p1"));
+        assert!(!host.send("p1", ProjectCommand::Abort));
+    }
+
+    #[test]
+    fn submit_steers_during_a_run_and_prompts_when_idle() {
+        // A bare `prompt` during streaming is rejected by Pi, so the composer
+        // must switch to steering.
+        assert!(matches!(
+            ProjectCommand::submit("x".into(), false),
+            ProjectCommand::Prompt(_)
+        ));
+        assert!(matches!(
+            ProjectCommand::submit("x".into(), true),
+            ProjectCommand::Steer(_)
+        ));
+    }
+
+    #[test]
+    fn queueing_commands_map_to_their_wire_forms() {
+        assert_eq!(
+            ProjectCommand::Steer("s".into()).into_command(),
+            Command::Steer {
+                message: "s".into(),
+                images: vec![]
+            }
+        );
+        assert_eq!(
+            ProjectCommand::FollowUp("f".into()).into_command(),
+            Command::FollowUp {
+                message: "f".into(),
+                images: vec![]
+            }
+        );
+        assert_eq!(
+            ProjectCommand::NewSession.into_command(),
+            Command::NewSession {
+                parent_session: None
+            }
+        );
+        assert_eq!(
+            ProjectCommand::GetEntries { since: None }.into_command(),
+            Command::GetEntries { since: None }
+        );
     }
 
     #[test]

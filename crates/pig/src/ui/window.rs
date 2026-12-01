@@ -12,8 +12,16 @@ pub struct MainWindow {
     pub window: adw::ApplicationWindow,
     pub toasts: adw::ToastOverlay,
     pub banner: adw::Banner,
+    /// Projects list, the root of the sidebar's navigation stack.
     pub sidebar_list: gtk::ListBox,
+    /// Chats of the project currently drilled into.
+    pub chat_list: gtk::ListBox,
+    /// Sidebar drill-down: projects → chats.
+    pub sidebar_nav: adw::NavigationView,
+    chats_page: adw::NavigationPage,
+    chats_title: adw::WindowTitle,
     pub content: adw::Bin,
+    pub content_title: adw::WindowTitle,
     pub split_view: adw::NavigationSplitView,
 }
 
@@ -56,9 +64,49 @@ impl MainWindow {
         let sidebar_toolbar = adw::ToolbarView::builder().content(&sidebar_scroll).build();
         sidebar_toolbar.add_top_bar(&sidebar_header);
 
+        let projects_page = adw::NavigationPage::builder()
+            .title("Projects")
+            .tag("projects")
+            .child(&sidebar_toolbar)
+            .build();
+
+        // ---- sidebar: chats of the selected project ----
+        let chat_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::Single)
+            .css_classes(["navigation-sidebar"])
+            .build();
+
+        let chat_scroll = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .child(&chat_list)
+            .build();
+
+        let chats_title = adw::WindowTitle::new("Chats", "");
+        let chats_header = adw::HeaderBar::builder().title_widget(&chats_title).build();
+        chats_header.pack_end(
+            &gtk::Button::builder()
+                .icon_name("document-new-symbolic")
+                .tooltip_text("New Chat")
+                .action_name("app.new-chat")
+                .build(),
+        );
+
+        let chats_toolbar = adw::ToolbarView::builder().content(&chat_scroll).build();
+        chats_toolbar.add_top_bar(&chats_header);
+
+        let chats_page = adw::NavigationPage::builder()
+            .title("Chats")
+            .tag("chats")
+            .child(&chats_toolbar)
+            .build();
+
+        let sidebar_nav = adw::NavigationView::new();
+        sidebar_nav.add(&projects_page);
+
         let sidebar_page = adw::NavigationPage::builder()
             .title("Projects")
-            .child(&sidebar_toolbar)
+            .child(&sidebar_nav)
             .build();
 
         // ---- content: banner + chat area, wrapped in a toast overlay ----
@@ -81,8 +129,9 @@ impl MainWindow {
         let toasts = adw::ToastOverlay::new();
         toasts.set_child(Some(&content_box));
 
+        let content_title = adw::WindowTitle::new("PiG", "");
         let content_header = adw::HeaderBar::builder()
-            .title_widget(&adw::WindowTitle::new("PiG", ""))
+            .title_widget(&content_title)
             .build();
 
         let content_toolbar = adw::ToolbarView::builder().content(&toasts).build();
@@ -107,8 +156,40 @@ impl MainWindow {
             toasts,
             banner,
             sidebar_list,
+            chat_list,
+            sidebar_nav,
+            chats_page,
+            chats_title,
             content,
+            content_title,
             split_view,
+        }
+    }
+
+    /// Drill into a project's chat list.
+    pub fn show_chats(&self, project_name: &str, subtitle: &str) {
+        self.chats_title.set_title(project_name);
+        self.chats_title.set_subtitle(subtitle);
+        if self.sidebar_nav.find_page("chats").is_none() {
+            self.sidebar_nav.add(&self.chats_page);
+        }
+        self.sidebar_nav.push_by_tag("chats");
+    }
+
+    /// Title shown above the chat area.
+    pub fn set_content_title(&self, title: &str, subtitle: &str) {
+        self.content_title.set_title(title);
+        self.content_title.set_subtitle(subtitle);
+    }
+
+    /// Replace the chat list rows.
+    pub fn populate_chats(&self, entries: &[crate::chat_list::ChatEntry]) {
+        while let Some(child) = self.chat_list.first_child() {
+            self.chat_list.remove(&child);
+        }
+        for entry in entries {
+            self.chat_list
+                .append(&chat_row(&entry.title, &entry.subtitle));
         }
     }
 

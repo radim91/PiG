@@ -8,8 +8,10 @@ and renders real Pi sessions. Sessions created in the Pi TUI appear in PiG and
 are resumable, and vice versa.
 
 - App ID: `dev.radim91.PiG`
-- Status: **early development** — the `pi-client` protocol/session layer is
-  implemented and tested; the GTK chat UI is still being built out.
+- Status: **early development**. Working today: projects, chat list, opening a
+  chat, streaming responses, tool calls with output, abort, and queueing while a
+  run is active. Not yet implemented: the permission extension, attachments,
+  model/thinking switching from the UI, and token-usage display.
 
 ## Requirements
 
@@ -34,6 +36,26 @@ cargo test -p pi-client --test live_pi   # integration against a real `pi`
 The `live_pi` suite spawns an actual `pi --mode rpc` child in a disposable temp
 directory and skips itself when `pi` is not installed. It never touches
 `~/.pi/agent/sessions/`.
+
+### UI self-test
+
+There are no automated widget tests in v1 (see `AGENTS.md` § Testing), so the
+click-path is exercised by a driver that runs the real app and operates it as a
+user would — open the first project, open its newest chat, submit a prompt, wait
+for the run to settle, and print the resulting transcript:
+
+```bash
+PIG_SELFTEST=1 cargo run -p pig
+PIG_SELFTEST=1 PIG_SELFTEST_PROMPT="Run the bash tool once with: echo hi" cargo run -p pig
+```
+
+It needs a display and a reachable model. Point it at throwaway state to avoid
+touching your real configuration:
+
+```bash
+XDG_CONFIG_HOME=/tmp/pig/config XDG_DATA_HOME=/tmp/pig/data \
+  XDG_STATE_HOME=/tmp/pig/state PIG_SELFTEST=1 cargo run -p pig
+```
 
 ## Layout
 

@@ -4,9 +4,12 @@
 //! and renders real Pi sessions.
 
 mod app_state;
+mod chat_list;
+mod conversation;
 mod logging;
 mod project_host;
 mod runtime;
+mod session_ui;
 mod ui;
 
 use std::cell::RefCell;
@@ -19,9 +22,173 @@ use pi_client::config::{Config, Paths, State};
 use pi_client::project::{ConnectionState, ErrorEvent, ProjectRegistry};
 
 use crate::app_state::{AppState, Presentation, ProjectView};
-use crate::project_host::{ProjectHost, UiMessage};
+use crate::project_host::{ProjectCommand, ProjectHost, UiMessage};
 use crate::runtime::RuntimeHandle;
+use crate::session_ui::SessionRegistry;
 use crate::ui::MainWindow;
+
+/// Everything the UI thread shares between callbacks.
+#[derive(Clone)]
+struct Ui {
+    window: Rc<MainWindow>,
+    host: Rc<RefCell<ProjectHost>>,
+    state: Rc<RefCell<AppState>>,
+    sessions: Rc<SessionRegistry>,
+    projects: Rc<Vec<ProjectEntry>>,
+    /// Project whose chat is currently displayed.
+    current: Rc<RefCell<Option<String>>>,
+    /// Chats of the project currently drilled into.
+    chats: Rc<RefCell<chat_list::ChatList>>,
+    /// Where Pi keeps its sessions. PiG only ever reads this.
+    sessions_root: Rc<std::path::PathBuf>,
+}
+
+#[derive(Clone)]
+struct ProjectEntry {
+    id: String,
+    name: String,
+    path: std::path::PathBuf,
+    /// Extra `pi` arguments from this project's overrides, appended after the
+    /// global defaults so the project wins.
+    spawn_args: Vec<String>,
+}
+
+impl Ui {
+    fn project(&self, id: &str) -> Option<&ProjectEntry> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+
+    fn name_of(&self, id: &str) -> String {
+        self.project(id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    }
+
+    fn is_current(&self, id: &str) -> bool {
+        self.current.borrow().as_deref() == Some(id)
+    }
+
+    /// Show a project's chat view, creating its session on first open.
+    fn show_chat(&self, project_id: &str) {
+        let session = self.sessions.get_or_create(project_id);
+        if session.claim_wiring() {
+            self.connect_composer(project_id, &session);
+        }
+        self.window.set_content(&session.view.root);
+        session.view.focus_input();
+    }
+
+    /// Rescan a project's chats and show them in the sidebar.
+    fn open_project(&self, project: &ProjectEntry) {
+        match chat_list::ChatList::scan(&self.sessions_root, &project.path) {
+            Ok(list) => {
+                for (path, error) in &list.unreadable {
+                    // A chat we cannot read is a real failure, not an empty list.
+                    tracing::error!(path = %path.display(), error, "unreadable session file");
+                }
+                if !list.unreadable.is_empty() {
+                    self.window.present(&Presentation::Toast {
+                        message: format!("{} chat(s) could not be read", list.unreadable.len()),
+                    });
+                }
+                self.window.populate_chats(&list.entries);
+                let subtitle = match list.len() {
+                    0 => "No chats yet".to_string(),
+                    1 => "1 chat".to_string(),
+                    n => format!("{n} chats"),
+                };
+                self.window.show_chats(&project.name, &subtitle);
+                *self.chats.borrow_mut() = list;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, path = %project.path.display(), "failed to scan chats");
+                self.window.present(&Presentation::Toast {
+                    message: format!("Could not list chats: {e}"),
+                });
+            }
+        }
+    }
+
+    /// Switch the project's child to a chat and load its transcript.
+    fn open_chat(&self, project_id: &str, entry: &chat_list::ChatEntry) {
+        let session = self.sessions.get_or_create(project_id);
+        *session.session_path.borrow_mut() = Some(entry.path.clone());
+
+        // Chats inside a project are switched on the same child, never by
+        // spawning another process.
+        self.host.borrow().send(
+            project_id,
+            ProjectCommand::SwitchSession(entry.path.clone()),
+        );
+
+        // Render from the file immediately; `switch_session` only confirms the
+        // child followed us, and the file is the same data Pi just loaded.
+        match std::fs::read_to_string(&entry.path) {
+            Ok(text) => {
+                let tree = pi_client::session::SessionTree::parse(&text);
+                if !tree.malformed.is_empty() {
+                    tracing::warn!(
+                        count = tree.malformed.len(),
+                        path = %entry.path.display(),
+                        "session file has records PiG could not decode"
+                    );
+                }
+                let leaf = tree.leaf_id().map(str::to_owned);
+                let messages: Vec<pi_client::rpc::Message> = match leaf {
+                    // Only the active branch is the conversation; abandoned
+                    // branches live in the file but are not the current chat.
+                    Some(leaf) => tree
+                        .path_to_root(&leaf)
+                        .into_iter()
+                        .filter_map(|e| e.message().cloned())
+                        .collect(),
+                    None => Vec::new(),
+                };
+                session.load(messages);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, path = %entry.path.display(), "cannot read session");
+                self.window.present(&Presentation::Toast {
+                    message: format!("Could not open chat: {e}"),
+                });
+            }
+        }
+
+        self.window.set_content_title(&entry.title, &entry.subtitle);
+        self.show_chat(project_id);
+    }
+
+    fn connect_composer(&self, project_id: &str, session: &Rc<session_ui::ChatSession>) {
+        let ui = self.clone();
+        let id = project_id.to_string();
+        let weak = Rc::downgrade(session);
+        session.view.connect_submit(move || {
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            let Some(text) = session.view.take_input() else {
+                return;
+            };
+
+            // A bare `prompt` during streaming is rejected by Pi, so submitting
+            // mid-run steers instead.
+            let command = ProjectCommand::submit(text.clone(), session.is_running());
+            if ui.host.borrow().send(&id, command) {
+                session.echo_user(text);
+            } else {
+                ui.window.present(&Presentation::Toast {
+                    message: "Not connected to Pi".into(),
+                });
+            }
+        });
+
+        let ui = self.clone();
+        let id = project_id.to_string();
+        session.view.connect_stop(move || {
+            ui.host.borrow().send(&id, ProjectCommand::Abort);
+        });
+    }
+}
 
 const APP_ID: &str = "dev.radim91.PiG";
 
@@ -68,8 +235,17 @@ fn main() -> glib::ExitCode {
 
     let app = adw::Application::builder().application_id(APP_ID).build();
 
+    // `PIG_SELFTEST=1` drives the UI without a user: open the first project,
+    // open its newest chat, submit a prompt, and quit once the run settles.
+    // This is how the click-path is exercised in the absence of widget tests
+    // (AGENTS.md § Testing defers headless-display CI).
+    let selftest = std::env::var_os("PIG_SELFTEST").is_some_and(|v| v == "1");
+
     app.connect_activate(move |app| {
-        activate(app, &paths, &config, &runtime, config_error.as_deref());
+        let ui = activate(app, &paths, &config, &runtime, config_error.as_deref());
+        if selftest {
+            run_selftest(app, ui);
+        }
     });
 
     // GTK must own argv parsing; pass none so `pi`-style flags are not eaten.
@@ -84,7 +260,7 @@ fn activate(
     config: &Config,
     runtime: &RuntimeHandle,
     config_error: Option<&str>,
-) {
+) -> Ui {
     let state = State::load(&paths.state_file()).unwrap_or_else(|e| {
         tracing::error!(error = %e, "failed to load state.toml; using defaults");
         State::default()
@@ -98,7 +274,7 @@ fn activate(
     // Resolve how `pi` will be launched once, at startup: inside a Flatpak the
     // agent runs on the host via `flatpak-spawn --host --`, and `config.toml`'s
     // `[defaults] pi_binary` may override the binary for non-standard installs.
-    let spawn_template = pi_client::rpc::transport::SpawnConfig::new(".")
+    let mut spawn_template = pi_client::rpc::transport::SpawnConfig::new(".")
         .with_binary(
             config
                 .defaults
@@ -107,6 +283,13 @@ fn activate(
                 .unwrap_or_else(|| "pi".to_string()),
         )
         .with_argv_prefix(pi_client::rpc::transport::host_argv_prefix());
+
+    // Apply the configured defaults at spawn time. `--model` accepts the same
+    // `provider/id` form PiG stores, so no translation is needed. Absent
+    // settings leave pi's own defaults untouched.
+    if let Some(model) = &config.defaults.model {
+        spawn_template = spawn_template.with_arg("--model").with_arg(model.clone());
+    }
     tracing::info!(
         command = %spawn_template.display_command(),
         flatpak = pi_client::rpc::transport::in_flatpak_sandbox(),
@@ -118,20 +301,46 @@ fn activate(
     // The child supervisor lives on the UI thread; every child it owns runs on
     // the tokio runtime and reports back over `rx`.
     let (host, rx) = ProjectHost::new(runtime.clone(), spawn_template);
-    let host = Rc::new(RefCell::new(host));
-    let app_state = Rc::new(RefCell::new(AppState::new()));
 
     // Sidebar rows, in registry order. Row index maps to project index.
-    let projects: Vec<(String, String, std::path::PathBuf)> = registry
+    let projects: Vec<ProjectEntry> = registry
         .iter()
-        .map(|p| (p.id.clone(), p.display_name.clone(), p.path.clone()))
+        .map(|p| {
+            let mut spawn_args = Vec::new();
+            if let Some(model) = &p.model {
+                spawn_args.push("--model".into());
+                spawn_args.push(model.clone());
+            }
+            ProjectEntry {
+                id: p.id.clone(),
+                name: p.display_name.clone(),
+                path: p.path.clone(),
+                spawn_args,
+            }
+        })
         .collect();
 
-    for (_, display_name, path) in &projects {
-        let row = ui::window::project_row(display_name, &path.to_string_lossy());
+    for project in &projects {
+        let row = ui::window::project_row(&project.name, &project.path.to_string_lossy());
         window.sidebar_list.append(&row);
     }
     tracing::info!(projects = registry.len(), "loaded project registry");
+
+    let sessions_root = pi_client::config::pi_sessions_dir().unwrap_or_else(|| {
+        tracing::error!("cannot determine Pi's session directory");
+        std::path::PathBuf::new()
+    });
+
+    let ui = Ui {
+        window: window.clone(),
+        host: Rc::new(RefCell::new(host)),
+        state: Rc::new(RefCell::new(AppState::new())),
+        sessions: Rc::new(SessionRegistry::new()),
+        projects: Rc::new(projects),
+        current: Rc::new(RefCell::new(None)),
+        chats: Rc::new(RefCell::new(chat_list::ChatList::default())),
+        sessions_root: Rc::new(sessions_root),
+    };
 
     if registry.is_empty() {
         window.show_placeholder();
@@ -140,29 +349,48 @@ fn activate(
     // Opening a project lazily starts its child (never eagerly at launch).
     window.sidebar_list.connect_row_activated(glib::clone!(
         #[strong]
-        host,
-        #[strong]
-        app_state,
-        #[strong]
-        window,
-        #[strong]
-        projects,
+        ui,
         move |_, row| {
-            let Some((id, name, path)) = projects.get(row.index() as usize) else {
+            let Some(project) = ui.projects.get(row.index() as usize).cloned() else {
                 return;
             };
-            window.clear_banner();
+            ui.window.clear_banner();
+            *ui.current.borrow_mut() = Some(project.id.clone());
 
-            if app_state.borrow().should_spawn_on_open(id) {
-                host.borrow_mut().ensure_started(id, path.clone());
-                let view = app_state
+            // The chat list comes from the session store and needs no child,
+            // so it renders before the connection is up.
+            ui.open_project(&project);
+
+            if ui.state.borrow().should_spawn_on_open(&project.id) {
+                ui.host.borrow_mut().ensure_started_with(
+                    &project.id,
+                    project.path.clone(),
+                    &project.spawn_args,
+                );
+                let view = ui
+                    .state
                     .borrow_mut()
-                    .set_connection(id, ConnectionState::Connecting);
-                render(&window, &view, name);
+                    .set_connection(&project.id, ConnectionState::Connecting);
+                render(&ui, &view, &project.id);
             } else {
-                let view = app_state.borrow().view(id);
-                render(&window, &view, name);
+                let view = ui.state.borrow().view(&project.id);
+                render(&ui, &view, &project.id);
             }
+        }
+    ));
+
+    // Selecting a chat switches the project's existing child to that session.
+    window.chat_list.connect_row_activated(glib::clone!(
+        #[strong]
+        ui,
+        move |_, row| {
+            let Some(project_id) = ui.current.borrow().clone() else {
+                return;
+            };
+            let Some(entry) = ui.chats.borrow().get(row.index() as usize).cloned() else {
+                return;
+            };
+            ui.open_chat(&project_id, &entry);
         }
     ));
 
@@ -172,16 +400,8 @@ fn activate(
         rx,
         glib::clone!(
             #[strong]
-            host,
-            #[strong]
-            app_state,
-            #[strong]
-            window,
-            #[strong]
-            projects,
-            move |message| {
-                handle_ui_message(message, &host, &app_state, &window, &projects);
-            }
+            ui,
+            move |message| handle_ui_message(message, &ui)
         ),
     );
 
@@ -194,6 +414,35 @@ fn activate(
     }
 
     install_actions(app, paths, &window);
+
+    // New Chat: `new_session` on the project's existing child, then rescan.
+    let new_chat = gtk::gio::SimpleAction::new("new-chat", None);
+    new_chat.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let Some(project_id) = ui.current.borrow().clone() else {
+                return;
+            };
+            if !ui
+                .host
+                .borrow()
+                .send(&project_id, ProjectCommand::NewSession)
+            {
+                ui.window.present(&Presentation::Toast {
+                    message: "Not connected to Pi".into(),
+                });
+                return;
+            }
+            if let Some(session) = ui.sessions.get(&project_id) {
+                session.load(Vec::new());
+                *session.session_path.borrow_mut() = None;
+            }
+            ui.window.set_content_title("New Chat", "");
+            ui.show_chat(&project_id);
+        }
+    ));
+    app.add_action(&new_chat);
 
     // Persist volatile UI state on close rather than on every resize.
     {
@@ -219,22 +468,134 @@ fn activate(
     // keeps going while another project is focused.
     app.connect_shutdown(glib::clone!(
         #[strong]
-        host,
-        move |_| host.borrow_mut().shutdown_all()
+        ui,
+        move |_| ui.host.borrow_mut().shutdown_all()
     ));
 
     window.present_window();
+    ui
+}
+
+/// Drive the UI as a user would, then quit. Enabled by `PIG_SELFTEST=1`.
+///
+/// Exercises the click-path end to end against a real `pi` child: open the
+/// first project, open its newest chat, submit a prompt, wait for the run to
+/// settle, and report what the transcript ended up containing.
+fn run_selftest(app: &adw::Application, ui: Ui) {
+    let app = app.clone();
+    glib::spawn_future_local(async move {
+        let tick = || glib::timeout_future(std::time::Duration::from_millis(400));
+
+        let Some(project) = ui.projects.first().cloned() else {
+            eprintln!("SELFTEST: no projects registered");
+            app.quit();
+            return;
+        };
+        eprintln!("SELFTEST: opening project {}", project.name);
+
+        // Activate the first sidebar row exactly as a click would.
+        if let Some(row) = ui.window.sidebar_list.row_at_index(0) {
+            ui.window.sidebar_list.select_row(Some(&row));
+            row.emit_activate();
+        }
+
+        // Wait for the child to connect.
+        let mut waited = 0;
+        while !ui.state.borrow().view(&project.id).eq(&ProjectView::Chat) && waited < 60 {
+            tick().await;
+            waited += 1;
+        }
+        eprintln!(
+            "SELFTEST: connection view = {:?}",
+            ui.state.borrow().view(&project.id)
+        );
+
+        let chats = ui.chats.borrow().len();
+        eprintln!("SELFTEST: {chats} chat(s) listed");
+
+        // Open the newest chat, if the project has one.
+        if chats > 0 {
+            if let Some(row) = ui.window.chat_list.row_at_index(0) {
+                row.emit_activate();
+            }
+            tick().await;
+            let session = ui.sessions.get_or_create(&project.id);
+            eprintln!(
+                "SELFTEST: loaded transcript with {} turn(s)",
+                session.conversation.borrow().turns().len()
+            );
+        }
+
+        // Submit a prompt through the composer.
+        let session = ui.sessions.get_or_create(&project.id);
+        let prompt = std::env::var("PIG_SELFTEST_PROMPT")
+            .unwrap_or_else(|_| "Reply with exactly: PIG-SELFTEST-OK".to_string());
+        session.view.set_input(&prompt);
+        eprintln!("SELFTEST: submitting prompt");
+        session.view.emit_submit();
+
+        // Wait for the run to settle.
+        let mut waited = 0;
+        while waited < 150 {
+            tick().await;
+            waited += 1;
+            if session.is_running() {
+                break;
+            }
+        }
+        while session.is_running() && waited < 300 {
+            tick().await;
+            waited += 1;
+        }
+
+        let conversation = session.conversation.borrow();
+        eprintln!(
+            "SELFTEST: settled={} turns={}",
+            !conversation.is_running(),
+            conversation.turns().len()
+        );
+        for (i, turn) in conversation.turns().iter().enumerate() {
+            let text = turn.text();
+            let preview: String = text.chars().take(80).collect();
+            eprintln!(
+                "SELFTEST:   [{i}] {:?} blocks={} tools={} error={:?} {preview:?}",
+                turn.role,
+                turn.blocks.len(),
+                turn.tool_calls().count(),
+                turn.error
+            );
+            for tc in turn.tool_calls() {
+                let out: String = tc
+                    .output
+                    .as_deref()
+                    .unwrap_or("<none>")
+                    .chars()
+                    .take(60)
+                    .collect();
+                eprintln!(
+                    "SELFTEST:        tool {} status={:?} args={:?} out={:?}",
+                    tc.name,
+                    tc.status,
+                    tc.arguments.chars().take(60).collect::<String>(),
+                    out
+                );
+            }
+        }
+        drop(conversation);
+
+        app.quit();
+    });
 }
 
 /// Render a project's view. Policy was already decided in `app_state`.
-fn render(window: &MainWindow, view: &ProjectView, project_name: &str) {
+fn render(ui: &Ui, view: &ProjectView, project_id: &str) {
     match view {
-        ProjectView::Placeholder => window.show_placeholder(),
-        ProjectView::Connecting => window.show_connecting(project_name),
-        ProjectView::Chat => window.show_placeholder(),
+        ProjectView::Placeholder => ui.window.show_placeholder(),
+        ProjectView::Connecting => ui.window.show_connecting(&ui.name_of(project_id)),
+        ProjectView::Chat => ui.show_chat(project_id),
         ProjectView::Error { message, reconnect } => {
-            window.present(&Presentation::Banner {
-                project_id: None,
+            ui.window.present(&Presentation::Banner {
+                project_id: Some(project_id.to_string()),
                 message: message.clone(),
                 reconnect: *reconnect,
             });
@@ -243,50 +604,72 @@ fn render(window: &MainWindow, view: &ProjectView, project_name: &str) {
 }
 
 /// The single place where messages from tokio become UI changes.
-fn handle_ui_message(
-    message: UiMessage,
-    host: &Rc<RefCell<ProjectHost>>,
-    app_state: &Rc<RefCell<AppState>>,
-    window: &Rc<MainWindow>,
-    projects: &[(String, String, std::path::PathBuf)],
-) {
-    let name_of = |id: &str| {
-        projects
-            .iter()
-            .find(|(pid, _, _)| pid == id)
-            .map(|(_, name, _)| name.clone())
-            .unwrap_or_else(|| id.to_string())
-    };
-
+fn handle_ui_message(message: UiMessage, ui: &Ui) {
     match message {
+        UiMessage::Connected { project_id, child } => {
+            // Register before Ready arrives, so the composer can never send to
+            // a project whose handle is missing.
+            ui.host.borrow_mut().register_child(&project_id, child);
+        }
+
         UiMessage::Connection { project_id, state } => {
             tracing::info!(project_id = %project_id, ?state, "connection state changed");
-            host.borrow_mut().set_state(&project_id, state.clone());
-            let view = app_state
+            ui.host.borrow_mut().set_state(&project_id, state.clone());
+            let view = ui
+                .state
                 .borrow_mut()
                 .set_connection(&project_id, state.clone());
+
+            // Only the focused project may repaint the content area; a
+            // background project's state change must not steal the view.
+            if !ui.is_current(&project_id) {
+                return;
+            }
 
             if let Some(reason) = state.reason() {
                 // A dead child is connection-level: persistent banner, not a toast.
                 let event = ErrorEvent::connection(Some(project_id.clone()), reason);
-                window.present(&Presentation::for_error(&event, reason.is_reconnectable()));
+                ui.window
+                    .present(&Presentation::for_error(&event, reason.is_reconnectable()));
             } else {
-                window.clear_banner();
-                render(window, &view, &name_of(&project_id));
+                ui.window.clear_banner();
+                render(ui, &view, &project_id);
             }
         }
+
         UiMessage::Event { project_id, event } => {
+            tracing::debug!(project_id = %project_id, event = event.type_name(), "event");
+
             // `agent_end` is not idle; only `agent_settled` is.
             if event.is_settled() {
-                app_state.borrow_mut().set_running(&project_id, false);
+                ui.state.borrow_mut().set_running(&project_id, false);
             } else if matches!(*event, pi_client::rpc::Event::AgentStart) {
-                app_state.borrow_mut().set_running(&project_id, true);
+                ui.state.borrow_mut().set_running(&project_id, true);
             }
-            tracing::debug!(project_id = %project_id, event = event.type_name(), "event");
+
+            // Fold into the project's own transcript whether or not it is the
+            // one on screen: an unwatched run keeps streaming into its session.
+            if let Some(session) = ui.sessions.get(&project_id) {
+                session.apply(&event);
+            }
         }
+
         UiMessage::Stderr { project_id, line } => {
             tracing::debug!(target: "pi::stderr", project_id = %project_id, "{line}");
         }
+
+        UiMessage::CommandFailed {
+            project_id,
+            command,
+            error,
+        } => {
+            // One command failed; the project is still usable → toast.
+            tracing::error!(project_id = %project_id, command, error, "command failed");
+            let event =
+                ErrorEvent::transient(Some(project_id), format!("`{command}` failed: {error}"));
+            ui.window.present(&Presentation::for_error(&event, false));
+        }
+
         UiMessage::Malformed { project_id, detail } => {
             // Never a silent swallow: malformed records are fatal-class.
             tracing::error!(project_id = %project_id, detail, "malformed record from pi");
@@ -295,7 +678,7 @@ fn handle_ui_message(
                 "Pi sent a record PiG could not understand",
             )
             .with_detail(detail);
-            window.present(&Presentation::for_error(&event, false));
+            ui.window.present(&Presentation::for_error(&event, false));
         }
     }
 }

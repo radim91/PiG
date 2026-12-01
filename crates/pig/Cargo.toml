@@ -25,3 +25,6 @@ async-channel.workspace = true
 # `adw::Spinner` needs 1.6, the `ToastOverlay` builder needs 1.7.
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_7"] }
+
+[dev-dependencies]
+tempfile = "3"

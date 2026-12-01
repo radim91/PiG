@@ -750,6 +750,7 @@ dependencies = [
  "pi-client",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-appender",
