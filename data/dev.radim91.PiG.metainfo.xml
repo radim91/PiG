@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.radim91.PiG</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+
+  <name>PiG</name>
+  <summary>Native GNOME front end for the Pi coding agent</summary>
+
+  <description>
+    <p>
+      PiG is a GTK4/libadwaita client for the Pi coding agent. It drives real
+      Pi processes and renders real Pi sessions, so chats started in the Pi
+      terminal UI appear in PiG and remain resumable in both directions.
+    </p>
+    <p>Features:</p>
+    <ul>
+      <li>Projects, each hosting multiple chats backed by Pi sessions</li>
+      <li>Streaming assistant output, reasoning blocks and tool calls</li>
+      <li>Per-chat model and thinking-level switching</li>
+      <li>Tool-permission policy with native approval dialogs</li>
+      <li>Token usage statistics per chat and per project</li>
+    </ul>
+    <p>
+      Pi itself is not bundled and must be installed separately.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">dev.radim91.PiG.desktop</launchable>
+  <url type="homepage">https://github.com/radim91/PiG</url>
+  <url type="bugtracker">https://github.com/radim91/PiG/issues</url>
+
+  <developer id="dev.radim91">
+    <name>Radim</name>
+  </developer>
+
+  <content_rating type="oars-1.1"/>
+
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <recommends>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </recommends>
+
+  <releases>
+    <release version="0.1.0" date="2026-12-01">
+      <description>
+        <p>Initial development release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

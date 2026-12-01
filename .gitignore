@@ -1,0 +1,13 @@
+/target
+**/*.rs.bk
+*.pdb
+
+# Build / packaging artefacts
+/build
+/.flatpak-builder
+/repo
+*.flatpak
+*.pkg.tar.zst
+# makepkg scratch dirs (crate sources live under crates/, so these are safe)
+/pkg/
+/src/

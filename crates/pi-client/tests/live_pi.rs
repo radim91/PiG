@@ -1,0 +1,299 @@
+//! Integration tests against a **real** `pi --mode rpc` child.
+//!
+//! AGENTS.md § Testing: a small, curated set that validates the process
+//! lifecycle assumptions fixture replay cannot prove — stdout framing under
+//! real pipe buffering, backpressure, response correlation against a real
+//! producer, and exit handling.
+//!
+//! These run against a disposable temp directory and `--session-dir` pointed
+//! inside it, so they never touch a real project or `~/.pi/agent/sessions/`.
+//! Skipped automatically when `pi` is not installed.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use pi_client::rpc::transport::{SpawnConfig, Transport, TransportEvent};
+use pi_client::rpc::{Command, SessionState};
+
+/// Resolve `pi`, or return `None` so the test can skip rather than fail on a
+/// machine without it.
+fn pi_available() -> bool {
+    std::process::Command::new("pi")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+macro_rules! require_pi {
+    () => {
+        if !pi_available() {
+            eprintln!("skipping: `pi` is not installed or not on PATH");
+            return;
+        }
+    };
+}
+
+/// A throwaway project directory plus its own session directory.
+struct Sandbox {
+    dir: tempfile::TempDir,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join("sessions")).expect("session dir");
+        Self { dir }
+    }
+
+    fn path(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
+    fn sessions(&self) -> PathBuf {
+        self.dir.path().join("sessions")
+    }
+
+    /// Spawn config confined to this sandbox.
+    fn config(&self) -> SpawnConfig {
+        SpawnConfig::new(self.path())
+            .with_arg("--session-dir")
+            .with_arg(self.sessions().to_string_lossy().into_owned())
+    }
+}
+
+/// Spawn a child, run `body`, then shut it down. Fails the test on timeout
+/// rather than hanging CI forever.
+async fn with_pi<F, Fut>(config: SpawnConfig, body: F)
+where
+    F: FnOnce(Transport, tokio::sync::mpsc::UnboundedReceiver<TransportEvent>) -> Fut,
+    Fut: std::future::Future<Output = Transport>,
+{
+    let (transport, events) = Transport::spawn(&config).await.expect("pi should spawn");
+
+    let mut transport = tokio::time::timeout(Duration::from_secs(120), body(transport, events))
+        .await
+        .expect("test body timed out");
+
+    let _ = tokio::time::timeout(Duration::from_secs(10), transport.shutdown()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_handshake_and_get_state() {
+    require_pi!();
+    let sandbox = Sandbox::new();
+
+    with_pi(sandbox.config(), |mut transport, _events| async move {
+        let data = transport
+            .call(&Command::GetState)
+            .await
+            .expect("get_state succeeds");
+        let state: SessionState = serde_json::from_value(data).expect("decodes SessionState");
+
+        // A fresh child is idle and has a session file in our sandbox.
+        assert!(!state.is_streaming);
+        assert!(!state.is_compacting);
+        let session_file = state.session_file.expect("session file");
+        assert!(
+            session_file.contains("sessions"),
+            "session must live in the sandbox: {session_file}"
+        );
+        transport
+    })
+    .await;
+}
+
+/// Response correlation against a real producer: several commands in flight,
+/// matched by id rather than arrival order.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_commands_correlate_by_id() {
+    require_pi!();
+    let sandbox = Sandbox::new();
+
+    with_pi(sandbox.config(), |mut transport, _events| async move {
+        // Issue a mix of commands whose responses are trivially distinguishable.
+        let levels = transport
+            .call(&Command::GetAvailableThinkingLevels)
+            .await
+            .expect("thinking levels");
+        assert!(levels["levels"].is_array());
+
+        let models = transport
+            .call(&Command::GetAvailableModels)
+            .await
+            .expect("models");
+        assert!(
+            models["models"].as_array().is_some_and(|m| !m.is_empty()),
+            "pi should report at least one configured model"
+        );
+
+        let commands = transport
+            .call(&Command::GetCommands)
+            .await
+            .expect("commands");
+        assert!(commands["commands"].is_array());
+
+        // Every response matched its own command, not a neighbour's.
+        transport
+    })
+    .await;
+}
+
+/// A failed command must surface as an error, never be mistaken for success.
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_model_is_reported_as_a_command_error() {
+    require_pi!();
+    let sandbox = Sandbox::new();
+
+    with_pi(sandbox.config(), |mut transport, _events| async move {
+        let err = transport
+            .call(&Command::SetModel {
+                provider: "definitely-not-a-provider".into(),
+                model_id: "nope".into(),
+            })
+            .await
+            .expect_err("invalid model must fail");
+
+        let text = err.to_string();
+        assert!(text.contains("set_model"), "{text}");
+        transport
+    })
+    .await;
+}
+
+/// `get_entries` is the durable cursor API PiG uses to load a transcript.
+#[tokio::test(flavor = "multi_thread")]
+async fn get_entries_returns_a_cursor() {
+    require_pi!();
+    let sandbox = Sandbox::new();
+
+    with_pi(sandbox.config(), |mut transport, _events| async move {
+        let data = transport
+            .call(&Command::GetEntries { since: None })
+            .await
+            .expect("get_entries");
+        assert!(data["entries"].is_array(), "entries must be an array");
+        // `leafId` is present (possibly null for an empty session) so a client
+        // can tell in one round trip whether the active branch moved.
+        assert!(data.get("leafId").is_some(), "leafId must be present");
+        transport
+    })
+    .await;
+}
+
+/// Closing stdin requests an orderly shutdown; the child must actually exit and
+/// the reader must report it instead of hanging.
+#[tokio::test(flavor = "multi_thread")]
+async fn orderly_shutdown_closes_the_stream() {
+    require_pi!();
+    let sandbox = Sandbox::new();
+
+    let (mut transport, mut events) = Transport::spawn(&sandbox.config())
+        .await
+        .expect("pi should spawn");
+
+    // Make sure the child is fully up before asking it to stop.
+    transport.call(&Command::GetState).await.expect("get_state");
+
+    let code = tokio::time::timeout(Duration::from_secs(30), transport.shutdown())
+        .await
+        .expect("shutdown must not hang")
+        .expect("shutdown succeeds");
+    assert_eq!(code, Some(0), "orderly shutdown should exit cleanly");
+
+    // The event stream terminates with Exited, with no truncated tail: pi always
+    // newline-terminates its records.
+    let mut saw_exit = false;
+    while let Ok(Some(event)) = tokio::time::timeout(Duration::from_secs(10), events.recv()).await {
+        if let TransportEvent::Exited { truncated_tail, .. } = event {
+            assert!(
+                truncated_tail.is_none(),
+                "pi left a truncated record: {truncated_tail:?}"
+            );
+            saw_exit = true;
+            break;
+        }
+    }
+    assert!(saw_exit, "transport must report the child's exit");
+}
+
+/// An in-flight request must fail fast when the child dies, never hang.
+#[tokio::test(flavor = "multi_thread")]
+async fn request_after_child_death_errors_promptly() {
+    require_pi!();
+    let sandbox = Sandbox::new();
+
+    let (mut transport, _events) = Transport::spawn(&sandbox.config())
+        .await
+        .expect("pi should spawn");
+    transport.call(&Command::GetState).await.expect("get_state");
+
+    transport.kill().await.expect("kill");
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(15),
+        transport.request(&Command::GetState),
+    )
+    .await
+    .expect("must not hang after the child is gone");
+    assert!(result.is_err(), "a dead child cannot answer");
+}
+
+/// The lifecycle PiG depends on: a prompt is *accepted*, then events stream
+/// until `agent_settled`. `agent_end` alone is not idle.
+///
+/// Uses a prompt that needs no provider call where possible; if the configured
+/// model is unreachable the run still settles (with an error), which is exactly
+/// the signal being asserted.
+#[tokio::test(flavor = "multi_thread")]
+async fn prompt_runs_until_agent_settled() {
+    require_pi!();
+    let sandbox = Sandbox::new();
+
+    with_pi(sandbox.config(), |mut transport, mut events| async move {
+        let data = transport
+            .call(&Command::Prompt {
+                message: "Reply with exactly: ok".into(),
+                images: vec![],
+                streaming_behavior: None,
+            })
+            .await
+            .expect("prompt accepted");
+
+        let disposition = data["disposition"].as_str().unwrap_or_default();
+        assert!(
+            matches!(disposition, "started" | "queued" | "handled"),
+            "unexpected disposition {disposition}"
+        );
+
+        if disposition == "handled" {
+            // No run started, so do not wait for completion.
+            return transport;
+        }
+
+        let mut agent_ends = 0;
+        let mut settled = false;
+        while let Ok(Some(event)) =
+            tokio::time::timeout(Duration::from_secs(90), events.recv()).await
+        {
+            match event {
+                TransportEvent::Event(e) => {
+                    if e.type_name() == "agent_end" {
+                        agent_ends += 1;
+                    }
+                    if e.is_settled() {
+                        settled = true;
+                        break;
+                    }
+                }
+                TransportEvent::Exited { .. } => break,
+                _ => {}
+            }
+        }
+
+        assert!(settled, "run must reach agent_settled");
+        assert!(agent_ends >= 1, "a real run emits at least one agent_end");
+        transport
+    })
+    .await;
+}

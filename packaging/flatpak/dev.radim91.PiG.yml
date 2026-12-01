@@ -1,0 +1,48 @@
+app-id: dev.radim91.PiG
+runtime: org.gnome.Platform
+runtime-version: '49'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: pig
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/pig/cargo
+
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+
+  # `pi` runs on the HOST via `flatpak-spawn --host --`, not inside the sandbox.
+  # PiG bundles neither Node nor Pi. Consequence, accepted deliberately (see
+  # AGENTS.md § Packaging): the agent and its tools execute unsandboxed with the
+  # user's own ~/.pi configuration, credentials and MCP servers — identical to
+  # running `pi` in a terminal. The sandbox scopes the GTK client only.
+  - --talk-name=org.freedesktop.Flatpak
+
+  # Reading Pi's session store for the chat list when no child is running.
+  - --filesystem=~/.pi:ro
+
+modules:
+  - name: pig
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_NET_OFFLINE: 'true'
+    build-commands:
+      - cargo --offline build --release --package pig
+      - install -Dm0755 target/release/pig /app/bin/pig
+      - install -Dm0644 data/dev.radim91.PiG.desktop
+        /app/share/applications/dev.radim91.PiG.desktop
+      - install -Dm0644 data/dev.radim91.PiG.metainfo.xml
+        /app/share/metainfo/dev.radim91.PiG.metainfo.xml
+    sources:
+      - type: dir
+        path: ../..
+      # Generated with flatpak-cargo-generator.py from Cargo.lock; regenerate
+      # whenever dependencies change.
+      - cargo-sources.json

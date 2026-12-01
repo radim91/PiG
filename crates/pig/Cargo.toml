@@ -1,0 +1,27 @@
+[package]
+name = "pig"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native GNOME/GTK front end for the Pi coding agent"
+
+[[bin]]
+name = "pig"
+path = "src/main.rs"
+
+[dependencies]
+pi-client = { path = "../pi-client" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+async-channel.workspace = true
+# Feature gates track the GNOME platform PiG targets (GTK 4.12+, libadwaita 1.7+),
+# which is what the Flatpak `org.gnome.Platform` runtime and current Arch ship.
+# `adw::Spinner` needs 1.6, the `ToastOverlay` builder needs 1.7.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+adw = { package = "libadwaita", version = "0.9", features = ["v1_7"] }

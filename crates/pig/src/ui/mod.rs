@@ -1,0 +1,8 @@
+//! GTK4/libadwaita widgets.
+//!
+//! Policy decisions live in [`crate::app_state`] as plain Rust; this module
+//! only renders them.
+
+pub mod window;
+
+pub use window::MainWindow;

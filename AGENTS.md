@@ -1,0 +1,415 @@
+# PiG — Pi GTK client
+
+Native GNOME/GTK front end for the [Pi](https://github.com/earendil-works/pi) coding agent.
+PiG never reimplements the agent: it drives real `pi` processes and renders real Pi sessions.
+
+- App ID: `dev.radim91.PiG`
+- Repository root: `/home/radim/dev/PiG`
+
+## Tech stack
+
+- Rust (2021 edition or later), async via `tokio` bridged into the GLib main loop
+  (`glib::spawn_future_local` / channels). No blocking I/O on the UI thread.
+- GTK4 + libadwaita (GNOME HIG, adaptive layout).
+- Packaging: Flatpak (primary) and native Arch `PKGBUILD`.
+
+## Async/GTK bridging
+
+GTK4's main loop is single-threaded; widgets may only be touched from the GLib main
+context. Pi child-process I/O is handled by a `tokio` runtime that runs **off** that
+thread, with results handed across a channel.
+
+- `pig` (the binary crate) owns one `tokio::runtime::Runtime`, started on a dedicated
+  background OS thread at app startup and shut down on quit.
+- All child-process spawning, JSONL framing, command/response correlation, and event
+  decoding happens inside that runtime — i.e. inside `pi-client`, driven by the tasks
+  `pig` spawns onto it.
+- Results cross to the GTK thread via an `async_channel` whose sender is `Send` (used
+  from tokio tasks) and whose receiver is drained by a `glib::spawn_future_local` task
+  on the main context. Only plain owned Rust values (decoded events,
+  `Result<Response, _>`) cross the channel — never raw bytes, sockets, or tokio handles.
+  (`glib::MainContext::channel()` was the original choice here, but it was removed in
+  glib 0.18; `async_channel` + `spawn_future_local` is its documented replacement and
+  preserves the same property — a `Send` sender, a main-thread-only receiver.)
+- `glib::spawn_future_local` is for main-thread-local futures only (e.g. sequencing UI
+  updates, timers via `glib::timeout_future`); it does not run tokio I/O and must not be
+  used to drive `pi-client` internals.
+- Rationale: keeps `pi-client` free of any `glib`/GTK dependency, so it stays testable
+  headlessly (`#[tokio::test]`, no display server); keeps multiple concurrent projects'
+  event streams multiplexed by tokio's scheduler instead of competing for the GLib main
+  loop; makes "no blocking I/O on the UI thread" structurally true rather than a
+  discipline that can be silently violated.
+- Rejected alternatives: driving everything through `glib`'s own async I/O primitives
+  (ties `pi-client` to GTK); running a current-thread tokio runtime cooperatively driven
+  from inside the GLib main loop (avoids the extra thread/channel, but integrating two
+  competing event-loop drivers on one thread is fragile and not a well-trodden pattern
+  in gtk-rs).
+
+## Crate layout
+
+Workspace, split along the GTK boundary (Option D):
+
+```
+pig/                       (workspace root)
+  Cargo.toml
+  crates/
+    pi-client/             // GTK-free: RPC framing, commands/events, session
+                           // discovery & JSONL parsing, project registry,
+                           // per-project pi child lifecycle/orchestration
+      src/
+        rpc/                // framing, command/response correlation, event types
+        session/            // session file discovery, jsonl parsing, chat metadata
+        project/            // registry, projects.toml, child lifecycle
+        config.rs           // XDG paths, config.toml, state.toml
+    pig/                   // binary: GTK4/libadwaita UI only, depends on pi-client
+      src/
+        main.rs
+        ui/
+          app.rs
+          sidebar.rs
+          chat_view.rs
+          tool_render/      // per-tool-type renderers
+          dialogs/
+```
+
+- `pi-client` has no GTK dependency: protocol and session logic must be testable
+  headlessly (fixture JSONL in, parsed events/state out), without a display server.
+- `pig` depends on `pi-client`; dependencies never go the other way.
+- This boundary is also the seam for the post-v1 plugin host: `pi-client` is the
+  embeddable, UI-agnostic library; `pig` is one consumer of it.
+- If `pi-client` grows unwieldy, splitting it into `pi-rpc` / `pi-session` crates
+  is a mechanical workspace refactor, not a redesign — module boundaries inside
+  `pi-client` already mirror that split.
+
+## Pi integration (authoritative)
+
+PiG talks to Pi over **RPC mode**, not the TypeScript SDK (the SDK is in-process Node/Bun only).
+
+- One long-lived child per project: `pi --mode rpc` spawned with the project directory as cwd.
+- Chats inside a project are switched with the `switch_session` command on that same child,
+  not by spawning more processes. `new_session`, `fork`, `clone` create chats.
+- Child process lifecycle:
+  - Spawn lazily: a project's child starts on first access (its sidebar entry is opened),
+    not eagerly for every registered project at app launch. Show a connecting state in
+    the UI while the spawn + RPC handshake completes.
+  - Once spawned, keep alive for the rest of the app session regardless of UI focus; kill
+    all children only on app quit. Switching between already-opened projects must be
+    instant in both directions, and an in-flight run keeps going while another project is
+    focused (runs are not tied to being watched).
+  - On unexpected child exit, do not auto-restart. Mark the project's connection as dead
+    with a reason, surface it as a user-visible, actionable error (per Conventions below),
+    and offer an explicit reconnect action that respawns on demand.
+  - No idle-timeout eviction in v1; revisit only if resource usage across realistic
+    numbers of open projects proves to be a problem.
+  - This is `pi-client`'s `project` module's responsibility (see Crate layout); `pig`
+    only reacts to connection-state changes it emits.
+
+  Rejected: eager spawn-all-at-startup (wastes resources on unopened projects); kill on
+  every defocus (thrashes spawn/kill, kills in-flight runs when the user looks away);
+  transparent auto-restart on crash (masks failures, violates "never a silent swallow").
+  Kept open for later: idle-timeout eviction, pre-warming on sidebar hover/focus.
+- Protocol: strict JSONL on stdin/stdout.
+  - Split records on `\n` only. Never on `U+2028` / `U+2029` (they are legal inside JSON strings).
+  - Stdout is protocol-only; stderr is diagnostics and goes to the PiG log.
+  - Read stdout continuously — stalling the reader stalls Pi (backpressure).
+  - Correlate command `id` → `response`; never rely on response ordering.
+- Run lifecycle:
+  - A successful `prompt` response means *accepted*, not finished; inspect `data.disposition`
+    (`handled` means no run started — do not wait for completion).
+  - Subscribe to events before sending a prompt.
+  - `message_update` carries **deltas**; on `message_end` replace the accumulated text with the
+    authoritative message.
+  - `agent_end` is not the end: retries, compaction, steering and queued work may follow.
+    Idle state is `agent_settled`.
+- Relevant docs: vendored under `docs/pi-rpc/` (`rpc.md`, `rpc-commands.md`,
+  `rpc-extension-ui.md`, `json.md`, `message-types.md`, `session-format.md`) — a
+  point-in-time copy from the installed `pi` package version, not a live reference.
+  See `docs/pi-rpc/README.md` for provenance and re-vendoring instructions.
+
+### Permissions
+
+Pi has no built-in tool-approval system (`docs/pi-rpc` does not cover this — see
+upstream `security.md`: "it does not ask for approval before every tool call"). Approval
+only happens if an extension's `tool_call` hook explicitly requests it, as Codex-style
+confirm extensions do (see upstream `extensions.md`'s `tool_call` + `annotations`
+example). There is no structured "permission request" RPC message — only generic
+`select`/`confirm` `extension_ui_request`s with free-text `title`/`message`.
+
+Consequence: **PiG ships and bundles its own Pi extension** (TypeScript, loaded into
+every spawned child via `pi --mode rpc -e <path-to-pig-extension>`, not relying on the
+user's `~/.pi/agent/extensions/` or project `.pi/extensions/` auto-discovery). This
+extension is the actual enforcement point; PiG's GTK side only renders dialogs and never
+enforces anything itself.
+
+- The extension hooks `tool_call`. For each call it looks up the tool's `annotations`
+  (`readOnlyHint`, `destructiveHint`, `openWorldHint` via `pi.getAllTools()`) and
+  evaluates PiG's stored policy for that project (see Storage → `projects.toml`
+  `permission_policy`) against `event.toolName` + `event.input`.
+- If policy already resolves the call (a matching rule, or the project default is
+  `allow_project`/`deny`), the extension returns a decision immediately (`undefined` to
+  allow, `{ block: true, reason }` to deny) — no dialog, no round trip to PiG's UI.
+- If policy does not resolve the call (default `ask`, no matching rule), the extension
+  calls `ctx.ui.select(title, ["Allow", "Allow for project", "Deny"])` (or `confirm` for a
+  simpler yes/no), encoding `toolName` + a serialized summary of `input` into the dialog
+  text since the protocol carries no structured fields here. PiG parses that back out on
+  the GTK side to render a native permission dialog with real tool/argument context
+  instead of showing the raw string.
+- PiG writes the resolved policy to a location the bundled extension reads directly
+  (e.g. a project-scoped config file path passed to the extension, or an env var set at
+  spawn time) so the extension can decide without depending on PiG's GTK process being
+  responsive — the extension is the source of truth for enforcement, PiG's UI is a
+  policy editor and a dialog renderer.
+- A user's "Allow" / "Allow for project" response to a live dialog is translated by PiG
+  into a `permission_policy` update (see decision lifetime below) written back to
+  `projects.toml` (for `project` lifetime) or kept in-memory only (for `once`/`session`),
+  then re-synced to the extension.
+
+#### Policy shape
+
+Granularity: per tool name plus an optional match pattern against the tool's `input`
+(e.g. a command-prefix/glob for `bash`, a path glob for `edit`/`write`). A rule with no
+`pattern` matches any input for that tool; a rule with no `tool` and no `pattern` matches
+any call at all ("allow everything"). Rules are checked in list order, first match wins;
+no match falls through to the project's `default`.
+
+Decision lifetime, per a live dialog response: `once` (this single call only, never
+persisted), `session` (held in-memory for the lifetime of the project's child process,
+never written to `projects.toml`), `project` (persisted as a rule in `projects.toml`).
+
+Default verdict when nothing matches: `ask | allow_project | deny`, set per-project in
+`projects.toml`, falling back to `config.toml`'s `[defaults] permission_policy`.
+
+```toml
+# inside a [[projects]] entry in projects.toml
+[projects.permission_policy]
+default = "ask"                # ask | allow_project | deny; absent = inherit config.toml
+
+[[projects.permission_policy.rules]]
+tool = "bash"
+pattern = "git *"               # glob matched against event.input.command
+verdict = "allow"
+
+[[projects.permission_policy.rules]]
+tool = "edit"
+pattern = "src/**"              # glob matched against event.input.path
+verdict = "allow"
+
+[[projects.permission_policy.rules]]
+tool = "bash"
+pattern = "rm -rf *"
+verdict = "deny"
+
+[[projects.permission_policy.rules]]
+# no tool, no pattern: matches any call — "allow everything" for this project
+verdict = "allow"
+```
+
+### Sessions
+
+Pi owns session storage. PiG is a reader and a commander, never a writer of session files.
+
+- Location: `~/.pi/agent/sessions/--<path>--/<timestamp>_<session-id>.jsonl`
+  (`<path>` = project cwd with the leading separator stripped and `/ \ :` replaced by `-`).
+- Format: JSONL entry tree (v3) linked by `id` / `parentId`, supporting in-place branching.
+- Chat list for a project = the session files in that project's directory, read for metadata
+  (name, timestamps, model, token usage); full transcripts are loaded through `get_entries` /
+  `get_messages` on the running child, or parsed from JSONL when no child is running.
+- Sessions created in the Pi TUI must appear in PiG and be resumable, and vice versa.
+
+## Storage
+
+All PiG state is user-global under XDG, **never** inside the user's repositories:
+
+- `$XDG_CONFIG_HOME/pig/config.toml` — app settings and global defaults (model, thinking
+  level, permission policy) that project entries inherit unless overridden.
+- `$XDG_DATA_HOME/pig/projects.toml` — project registry (path, display name, icon,
+  per-project overrides of model / thinking level / permission policy).
+- `$XDG_STATE_HOME/pig/` — logs (`pig.log`) and `state.toml` (volatile UI state: window
+  geometry, per-project last-opened chat, scroll position — things that change far more
+  often than settings and aren't "configuration").
+
+All three files are TOML and carry a top-level `schema_version` integer for future
+migrations. A project is simply a registered directory plus this metadata. PiG writes no
+files into the project.
+
+### `config.toml`
+
+```toml
+schema_version = 1
+
+[defaults]
+model = "anthropic/claude-sonnet-4-5"
+thinking_level = "medium"
+permission_policy = "ask"   # ask | allow_project | deny — fallback when a project
+                             # has no override
+
+[logging]
+level = "info"               # tracing filter directive, e.g. "pig=debug,pi_client=trace"
+```
+
+### `projects.toml`
+
+Project entries have a stable `id` (ULID) independent of `path`/`display_name`, so
+renames/moves don't orphan references to them from `state.toml` or elsewhere. Fields left
+unset inherit from `config.toml`'s `[defaults]`.
+
+```toml
+schema_version = 1
+
+[[projects]]
+id = "01JA3ZXG3VQ8K4N7R2E9P6H1YB"
+path = "/home/radim/dev/PiG"
+display_name = "PiG"
+created_at = "2025-01-15T10:00:00Z"
+# icon, model, thinking_level, permission_policy: absent = inherit from [defaults]
+# permission_policy: see Pi integration → Permissions for the full shape (default +
+# rules)
+```
+
+### `state.toml`
+
+Volatile, UI-owned, not meant to be hand-edited; kept separate from `config.toml` /
+`projects.toml` precisely because it churns on every window resize / chat switch.
+
+```toml
+schema_version = 1
+
+[window]
+width = 1200
+height = 800
+maximized = false
+
+[projects."01JA3ZXG3VQ8K4N7R2E9P6H1YB"]
+last_chat_id = "..."
+sidebar_scroll = 0
+```
+
+## Error handling & logging
+
+- Logging: `tracing` + `tracing-subscriber`, with a file-writer layer (non-blocking,
+  e.g. `tracing-appender`) writing to `$XDG_STATE_HOME/pig/pig.log`, plus a stdout layer
+  for `cargo run` dev visibility. Use spans (e.g. `#[tracing::instrument]`) to carry
+  project/chat/command-id context automatically instead of manually formatting it into
+  every message — this matters because most of the codebase is concurrent tokio tasks,
+  one set per open project.
+- User-visible errors: centralized event bus, not ad hoc per-call-site handling.
+  `pi-client` emits typed error events (project, scope, message, detail) over the same
+  channel used for RPC events (see Async/GTK bridging); `pig`'s top-level app object
+  subscribes once and is the only place that renders errors into widgets. `Result`
+  returns from `pi-client` calls are still used where a caller needs to react
+  programmatically (retries, etc.); the bus is for presentation, not a `Result`
+  replacement. Convention: any error that a user-initiated action waits on and that does
+  not resolve transparently (e.g. an automatic retry that succeeds) must reach the bus.
+  This is what makes "never a silent swallow" structurally enforced rather than a
+  discipline that can be forgotten at a new call site.
+- Severity → presentation mapping:
+  - Transient/recoverable (one command failed, rest of the project still usable) →
+    `AdwToast`.
+  - Connection-level (child died, project unusable until reconnect) → persistent banner
+    on that project's view with a Reconnect action.
+  - Fatal/unexpected (invariant violation, malformed record) → `AdwAlertDialog`.
+  - All three are also logged at `error`/`warn` via `tracing`, so a bug report has the
+    durable trail even if the user dismissed the toast.
+
+## Testing
+
+- `pi-client` (RPC framing, event decoding, session parsing): both hand-written JSON/JSONL
+  fixtures (for edge cases that are hard to provoke from a real run — malformed records,
+  `U+2028`/`U+2029` inside strings, out-of-order responses, delta-then-authoritative-replace)
+  and recorded real transcripts (full `pi --mode rpc` sessions captured from an actual run,
+  covering realistic sequences like subscribe → prompt → deltas → tool calls → message_end
+  → agent_end → agent_settled). Check in recorded transcripts under
+  `crates/pi-client/tests/fixtures/`; re-capture them in the same commit that bumps the
+  vendored snapshot under `docs/pi-rpc/`.
+- Session file parsing (on-disk JSONL v3 entry tree): same fixture approach — check in a
+  handful of real, sanitized/minimized session files, covering branching (`parentId` forks)
+  since that's the structurally tricky part of the format.
+- `pig` (GTK layer): no automated widget/rendering tests in v1 (GTK isn't built for that,
+  and headless-display CI — `Xvfb`/`weston --headless` — is a real maintenance cost better
+  deferred). Instead, keep `pig`'s own logic (e.g. "given this event-bus message, which
+  project's banner state changes") in plain Rust structs/functions separable from `impl`
+  blocks on GTK types, and unit test that. Widget rendering itself is covered by manual
+  testing before releases.
+- Integration tests against a real `pi` binary: a small, curated set that spawns an actual
+  `pi --mode rpc` child against a disposable temp project directory (never a real project,
+  never touching `~/.pi/agent/sessions/` for anything but that throwaway dir) and drives
+  `pi-client`'s public API through a couple of realistic flows (spawn → subscribe → prompt
+  → observe `agent_settled`; spawn → switch_session → get_entries). This is the layer that
+  validates the process-lifecycle assumptions in "Pi integration" (backpressure, stdout
+  framing under real buffering, exit handling) that fixture replay alone cannot prove.
+  Requires `pi` installed in CI; keep this suite small — it is not the primary coverage
+  mechanism.
+
+## Features
+
+### v1
+
+- **Projects**: registry of directories; each project hosts multiple chats (Pi sessions).
+  Sidebar: projects → chats. One `pi --mode rpc` child per project, chats via `switch_session`.
+- **Chat**: streaming assistant text, reasoning blocks, tool calls with collapsible
+  input/output, queueing (steer / follow-up), abort.
+- **Models & reasoning**: per-chat model switching and thinking level via `get_available_models`,
+  `set_model`, `get_available_thinking_levels`, `set_thinking_level`. Includes turning reasoning off.
+- **Permissions**: Pi itself has no built-in tool-approval system — it does not ask
+  before tool calls unless an extension's `tool_call` hook requests confirmation. PiG
+  ships its own bundled extension (loaded per child via `pi -e <path>`) that hooks
+  `tool_call`, consults PiG-authored policy, and raises `select`/`confirm` dialogs (which
+  arrive over RPC as generic `extension_ui_request` records, answered with
+  `extension_ui_response`) only for calls policy doesn't already resolve. See Permissions
+  design below.
+- **Token usage statistics**: per chat and per project, from `get_session_stats` and message usage.
+- **Attachments**: any file type the user picks. Drag-and-drop onto the chat, clipboard paste,
+  and a file picker. Images render inline; other files are attached by path/content per Pi's
+  attachment handling.
+- **MCP servers**: configured through Pi settings and surfaced in the PiG UI. MCP is a built-in
+  Pi extension in CLI mode, so no client-side MCP implementation is written.
+
+### Post-v1
+
+- **Plugin ecosystem**: no public plugin API in v1. Keep the boundary clean — UI panes, tool
+  renderers and session sources behind Rust traits — so a plugin host can be added later without
+  restructuring.
+
+## Packaging
+
+### Flatpak
+
+- Runtime: `org.gnome.Platform` (current stable).
+- `pi` runs on the **host**, spawned via `flatpak-spawn --host -- pi --mode rpc ...`
+  (declared permission: `--talk-name=org.freedesktop.Flatpak`). PiG does not bundle Node
+  or Pi. Consequence, accepted deliberately: the agent and its tools execute unsandboxed
+  with the user's own `~/.pi` configuration, credentials and MCP servers — identical to
+  running `pi` in a terminal. The sandbox protects nothing about agent execution; it only
+  scopes the GTK client.
+- Mechanism: `flatpak-spawn --host` as a literal subprocess (same `tokio::process::Command`
+  code path as the non-Flatpak case; only the argv gains a `flatpak-spawn --host --`
+  prefix). Not the raw `org.freedesktop.Flatpak` D-Bus portal directly, and not the
+  separate `host-spawn` project — `flatpak-spawn` ships in every Flatpak runtime image,
+  needs no extra dependency, and forwards stdio transparently across the extra process
+  hop.
+- Sandbox detection: check for `/.flatpak-info` (the standard detection file Flatpak
+  creates inside the sandbox) once at startup, cached; prefix spawn calls with
+  `flatpak-spawn --host --` only when it's present, so the same `pi-client` code runs
+  unmodified on the Arch build.
+- Locating `pi` on the host: default is a bare `pi` on the host's `PATH` as resolved by
+  `flatpak-spawn --host` (matches whatever the user's terminal already resolves, zero
+  configuration). `config.toml`'s `[defaults]` may set an explicit `pi_binary` path to
+  override this for non-standard installs; this override is config-file-only in v1, not
+  exposed in the GTK preferences UI.
+- Failure mode: `pi` not found on the host is a connection-level error (see Error
+  handling & logging's severity mapping) — a persistent banner naming the exact command
+  that was attempted, not a silent hang or generic crash.
+
+### Arch
+
+- In-repo `PKGBUILD` for a native build linking the system GTK4/libadwaita; `pi` is a runtime
+  dependency resolved from `PATH`.
+
+## Conventions
+
+- Never write to `~/.pi/agent/sessions/` directly.
+- Never parse Pi stdout with a generic line reader.
+- Every long-running operation is cancellable from the UI.
+- Errors from Pi (`success: false`, process exit, malformed record) surface as user-visible,
+  actionable messages — never a silent swallow. See Error handling & logging for the
+  mechanism (event bus, severity mapping).

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=PiG
+GenericName=Coding Agent
+Comment=Native GNOME front end for the Pi coding agent
+Exec=pig
+Icon=dev.radim91.PiG
+Terminal=false
+Categories=Development;IDE;
+Keywords=pi;agent;ai;coding;assistant;
+StartupNotify=true
+StartupWMClass=dev.radim91.PiG
