@@ -411,8 +411,21 @@ sidebar_scroll = 0
   window is known. Both are rendered as *unknown* — never as `0%`, which would claim an
   empty context when the opposite just happened.
 - **Attachments**: any file type the user picks. Drag-and-drop onto the chat, clipboard paste,
-  and a file picker. Images render inline; other files are attached by path/content per Pi's
-  attachment handling.
+  and a file picker.
+
+  **Measured constraint (pi 1.6.1):** `prompt` / `steer` / `follow_up` carry `message`
+  plus an `images` array of base64 `ImageContent`, and that is the *only* structured
+  attachment channel — RPC explicitly rejects `@file` arguments, so the CLI's file syntax
+  is unavailable. A non-image file therefore cannot be "attached" at all; PiG inlines it
+  into the message as a fenced block (fence grown to outlast any backticks in the
+  content), or references it by path when it is binary or over 128 KiB, so the agent can
+  read only the part it needs with its own tools rather than having megabytes pasted into
+  context.
+
+  A **text-only model silently accepts images and ignores them** — no error anywhere in
+  the stream (10 of 28 models on a test machine declare `input: ["text"]`). PiG therefore
+  checks the model's declared `input` itself and, when images are unsupported, names them
+  in the text and toasts instead of letting the attachment vanish.
 - **MCP servers**: configured through Pi settings and surfaced in the PiG UI. MCP is a built-in
   Pi extension in CLI mode, so no client-side MCP implementation is written.
 

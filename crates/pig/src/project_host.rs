@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use pi_client::project::{ConnectionState, DeadReason};
 use pi_client::rpc::transport::{SpawnConfig, Transport, TransportEvent};
-use pi_client::rpc::{Command, Event, ExtensionUiResponse};
+use pi_client::rpc::{Command, Event, ExtensionUiResponse, ImageAttachment};
 use tokio::sync::Mutex;
 use tracing::Instrument;
 
@@ -495,9 +495,19 @@ pub enum ProjectCommand {
     /// Start a run. Rejected by Pi if the agent is already streaming — use
     /// [`ProjectCommand::Steer`] or [`ProjectCommand::FollowUp`] instead.
     Prompt(String),
+    /// A prompt carrying image attachments.
+    PromptWithImages {
+        message: String,
+        images: Vec<ImageAttachment>,
+    },
     /// Queue a message for delivery after the current assistant turn finishes
     /// its tool calls.
     Steer(String),
+    /// A steering message carrying image attachments.
+    SteerWithImages {
+        message: String,
+        images: Vec<ImageAttachment>,
+    },
     /// Queue a message for delivery once the agent stops.
     FollowUp(String),
     Abort,
@@ -546,6 +556,25 @@ impl ProjectCommand {
         }
     }
 
+    /// As [`Self::submit`], carrying image attachments.
+    ///
+    /// `steer` accepts the same `images` field as `prompt`, so attachments work
+    /// mid-run too.
+    pub fn submit_with_images(
+        message: String,
+        images: Vec<ImageAttachment>,
+        running: bool,
+    ) -> Self {
+        if images.is_empty() {
+            return Self::submit(message, running);
+        }
+        if running {
+            ProjectCommand::SteerWithImages { message, images }
+        } else {
+            ProjectCommand::PromptWithImages { message, images }
+        }
+    }
+
     /// Translate into the wire command.
     pub fn into_command(self) -> Command {
         match self {
@@ -554,10 +583,18 @@ impl ProjectCommand {
                 images: Vec::new(),
                 streaming_behavior: None,
             },
+            ProjectCommand::PromptWithImages { message, images } => Command::Prompt {
+                message,
+                images,
+                streaming_behavior: None,
+            },
             ProjectCommand::Steer(message) => Command::Steer {
                 message,
                 images: Vec::new(),
             },
+            ProjectCommand::SteerWithImages { message, images } => {
+                Command::Steer { message, images }
+            }
             ProjectCommand::FollowUp(message) => Command::FollowUp {
                 message,
                 images: Vec::new(),
@@ -717,6 +754,46 @@ mod tests {
         ));
         assert!(matches!(
             ProjectCommand::submit("x".into(), true),
+            ProjectCommand::Steer(_)
+        ));
+    }
+
+    #[test]
+    fn image_attachments_ride_on_prompt_and_steer() {
+        let image = ImageAttachment::new("Zm9v", "image/png");
+
+        match ProjectCommand::submit_with_images("hi".into(), vec![image.clone()], false)
+            .into_command()
+        {
+            Command::Prompt {
+                message, images, ..
+            } => {
+                assert_eq!(message, "hi");
+                assert_eq!(images, vec![image.clone()]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Mid-run submits steer, and `steer` takes the same images field.
+        match ProjectCommand::submit_with_images("hi".into(), vec![image.clone()], true)
+            .into_command()
+        {
+            Command::Steer { message, images } => {
+                assert_eq!(message, "hi");
+                assert_eq!(images, vec![image]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn submitting_without_images_uses_the_plain_commands() {
+        assert!(matches!(
+            ProjectCommand::submit_with_images("hi".into(), vec![], false),
+            ProjectCommand::Prompt(_)
+        ));
+        assert!(matches!(
+            ProjectCommand::submit_with_images("hi".into(), vec![], true),
             ProjectCommand::Steer(_)
         ));
     }

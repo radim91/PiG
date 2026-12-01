@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 pi-client = { path = "../pi-client" }
 anyhow.workspace = true
+thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

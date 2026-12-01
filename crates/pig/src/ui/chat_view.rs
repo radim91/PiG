@@ -7,6 +7,9 @@
 use adw::prelude::*;
 use gtk::glib;
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::conversation::{Block, Change, Conversation, Role, ToolCall, ToolStatus, Turn};
 
 /// Transcript + composer for one chat.
@@ -17,7 +20,11 @@ pub struct ChatView {
     entry: gtk::TextView,
     send_button: gtk::Button,
     stop_button: gtk::Button,
+    attach_button: gtk::Button,
+    attachments_box: gtk::Box,
     status: gtk::Label,
+    /// Files staged for the next message.
+    attachments: Rc<RefCell<Vec<crate::attachment::Attachment>>>,
     /// Widgets currently rendered, parallel to `Conversation::turns()`, so an
     /// incremental `Change` can replace exactly one row.
     rows: std::cell::RefCell<Vec<gtk::Widget>>,
@@ -81,6 +88,13 @@ impl ChatView {
             .css_classes(["destructive-action", "circular"])
             .build();
 
+        let attach_button = gtk::Button::builder()
+            .icon_name("mail-attachment-symbolic")
+            .tooltip_text("Attach files")
+            .valign(gtk::Align::End)
+            .css_classes(["circular", "flat"])
+            .build();
+
         let composer = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(8)
@@ -89,9 +103,20 @@ impl ChatView {
             .margin_start(12)
             .margin_end(12)
             .build();
+        composer.append(&attach_button);
         composer.append(&entry_scroller);
         composer.append(&stop_button);
         composer.append(&send_button);
+
+        // Pending attachments, shown above the composer until sent.
+        let attachments_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .margin_start(14)
+            .margin_end(14)
+            .margin_top(4)
+            .visible(false)
+            .build();
 
         let status = gtk::Label::builder()
             .xalign(0.0)
@@ -105,21 +130,151 @@ impl ChatView {
             .child(&composer)
             .build();
 
+        let attachments_clamp = adw::Clamp::builder()
+            .maximum_size(860)
+            .child(&attachments_box)
+            .build();
+
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&scroller);
         root.append(&status);
+        root.append(&attachments_clamp);
         root.append(&composer_clamp);
 
-        Self {
+        let view = Self {
             root,
             list,
             scroller,
             entry,
             send_button,
             stop_button,
+            attach_button,
+            attachments_box,
             status,
             rows: std::cell::RefCell::new(Vec::new()),
-        }
+            attachments: Rc::new(RefCell::new(Vec::new())),
+        };
+        view.install_drop_target();
+        view.install_paste();
+        view
+    }
+
+    /// Accept files dropped anywhere on the chat view.
+    fn install_drop_target(&self) {
+        let target =
+            gtk::DropTarget::new(gtk::gio::File::static_type(), gtk::gdk::DragAction::COPY);
+        // A multi-file drop arrives as a FileList, a single one as a File.
+        target.set_types(&[
+            gtk::gdk::FileList::static_type(),
+            gtk::gio::File::static_type(),
+        ]);
+
+        let attachments = Rc::clone(&self.attachments);
+        let strip = self.attachments_box.clone();
+        target.connect_drop(move |_, value, _, _| {
+            let paths: Vec<std::path::PathBuf> = if let Ok(list) = value.get::<gtk::gdk::FileList>()
+            {
+                list.files().iter().filter_map(|f| f.path()).collect()
+            } else if let Ok(file) = value.get::<gtk::gio::File>() {
+                file.path().into_iter().collect()
+            } else {
+                return false;
+            };
+            if paths.is_empty() {
+                return false;
+            }
+            add_paths(&attachments, &strip, &paths);
+            true
+        });
+        self.root.add_controller(target);
+    }
+
+    /// Ctrl+V with an image on the clipboard attaches it.
+    fn install_paste(&self) {
+        let keys = gtk::EventControllerKey::new();
+        let attachments = Rc::clone(&self.attachments);
+        let strip = self.attachments_box.clone();
+        keys.connect_key_pressed(move |controller, key, _, modifier| {
+            if key != gtk::gdk::Key::v || !modifier.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                return glib::Propagation::Proceed;
+            }
+            let Some(clipboard) = controller.widget().map(|w| w.clipboard()) else {
+                return glib::Propagation::Proceed;
+            };
+            // Only intercept when the clipboard actually holds an image;
+            // otherwise ordinary text paste must still work.
+            if !clipboard
+                .formats()
+                .contains_type(gtk::gdk::Texture::static_type())
+            {
+                return glib::Propagation::Proceed;
+            }
+
+            let attachments = Rc::clone(&attachments);
+            let strip = strip.clone();
+            clipboard.read_texture_async(gtk::gio::Cancellable::NONE, move |result| match result {
+                Ok(Some(texture)) => {
+                    let bytes = texture.save_to_png_bytes();
+                    match crate::attachment::Attachment::from_image_bytes(
+                        "pasted-image.png",
+                        "image/png",
+                        &bytes,
+                    ) {
+                        Ok(a) => {
+                            attachments.borrow_mut().push(a);
+                            refresh_strip(&attachments, &strip);
+                        }
+                        Err(e) => tracing::warn!(error = %e, "cannot attach pasted image"),
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => tracing::warn!(error = %e, "cannot read clipboard image"),
+            });
+            glib::Propagation::Stop
+        });
+        self.entry.add_controller(keys);
+    }
+
+    /// Open a file chooser and attach whatever is picked.
+    pub fn connect_attach(&self, parent: &impl IsA<gtk::Window>) {
+        let parent = parent.clone().upcast::<gtk::Window>();
+        let attachments = Rc::clone(&self.attachments);
+        let strip = self.attachments_box.clone();
+        self.attach_button.connect_clicked(move |_| {
+            let dialog = gtk::FileDialog::builder().title("Attach Files").build();
+            let attachments = Rc::clone(&attachments);
+            let strip = strip.clone();
+            dialog.open_multiple(Some(&parent), gtk::gio::Cancellable::NONE, move |result| {
+                match result {
+                    Ok(files) => {
+                        let paths: Vec<std::path::PathBuf> = (0..files.n_items())
+                            .filter_map(|i| files.item(i))
+                            .filter_map(|o| o.downcast::<gtk::gio::File>().ok())
+                            .filter_map(|f| f.path())
+                            .collect();
+                        add_paths(&attachments, &strip, &paths);
+                    }
+                    Err(e) => tracing::debug!(error = %e, "attach dialog dismissed"),
+                }
+            });
+        });
+    }
+
+    /// Take the pending attachments, clearing the strip.
+    pub fn take_attachments(&self) -> Vec<crate::attachment::Attachment> {
+        let taken = std::mem::take(&mut *self.attachments.borrow_mut());
+        refresh_strip(&self.attachments, &self.attachments_box);
+        taken
+    }
+
+    /// Pending attachments, without consuming them.
+    pub fn attachment_count(&self) -> usize {
+        self.attachments.borrow().len()
+    }
+
+    /// Attach files directly, used by the self-test driver.
+    pub fn attach_paths(&self, paths: &[std::path::PathBuf]) {
+        add_paths(&self.attachments, &self.attachments_box, paths);
     }
 
     /// Current composer text, trimmed. `None` when empty.
@@ -253,6 +408,78 @@ impl ChatView {
 impl Default for ChatView {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+type Attachments = Rc<RefCell<Vec<crate::attachment::Attachment>>>;
+
+/// Load and stage files, reporting any that cannot be attached.
+fn add_paths(attachments: &Attachments, strip: &gtk::Box, paths: &[std::path::PathBuf]) {
+    for path in paths {
+        match crate::attachment::Attachment::load(path) {
+            Ok(a) => {
+                tracing::debug!(path = %path.display(), kind = ?a.kind, "attached");
+                attachments.borrow_mut().push(a);
+            }
+            // Never a silent swallow: a file the user picked that cannot be
+            // attached has to say why.
+            Err(e) => tracing::error!(error = %e, path = %path.display(), "cannot attach"),
+        }
+    }
+    refresh_strip(attachments, strip);
+}
+
+/// Rebuild the chip row from the staged attachments.
+fn refresh_strip(attachments: &Attachments, strip: &gtk::Box) {
+    while let Some(child) = strip.first_child() {
+        strip.remove(&child);
+    }
+
+    let staged = attachments.borrow();
+    strip.set_visible(!staged.is_empty());
+
+    for (index, attachment) in staged.iter().enumerate() {
+        let chip = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .css_classes(["card"])
+            .build();
+
+        let icon = if attachment.is_image() {
+            "image-x-generic-symbolic"
+        } else {
+            "text-x-generic-symbolic"
+        };
+        let image = gtk::Image::from_icon_name(icon);
+        image.set_margin_start(6);
+        chip.append(&image);
+
+        chip.append(
+            &gtk::Label::builder()
+                .label(glib::markup_escape_text(&attachment.display_name()))
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .max_width_chars(24)
+                .tooltip_text(attachment.path.to_string_lossy())
+                .build(),
+        );
+
+        let remove = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Remove")
+            .css_classes(["flat", "circular"])
+            .build();
+        let attachments = Rc::clone(attachments);
+        let strip_ref = strip.clone();
+        remove.connect_clicked(move |_| {
+            // Index stays valid because the strip is rebuilt after every edit.
+            if index < attachments.borrow().len() {
+                attachments.borrow_mut().remove(index);
+            }
+            refresh_strip(&attachments, &strip_ref);
+        });
+        chip.append(&remove);
+
+        strip.append(&chip);
     }
 }
 

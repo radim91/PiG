@@ -4,6 +4,7 @@
 //! and renders real Pi sessions.
 
 mod app_state;
+mod attachment;
 mod chat_list;
 mod conversation;
 mod logging;
@@ -517,15 +518,45 @@ impl Ui {
             let Some(session) = weak.upgrade() else {
                 return;
             };
-            let Some(text) = session.view.take_input() else {
+            let text = session.view.take_input().unwrap_or_default();
+            let attachments = session.view.take_attachments();
+
+            // An attachment on its own is a valid prompt; nothing at all is not.
+            if text.is_empty() && attachments.is_empty() {
                 return;
-            };
+            }
+
+            // A text-only model silently accepts and ignores images, so PiG
+            // checks the declared capability itself rather than letting an
+            // attachment disappear without feedback.
+            let accepts_images = ui
+                .picker
+                .borrow()
+                .current_model()
+                .map(|m| m.input.iter().any(|i| i == "image"))
+                // Capability unknown: send and let the provider decide, rather
+                // than silently withholding what the user attached.
+                .unwrap_or(true);
+
+            let (prompt, dropped) = attachment::compose(&text, &attachments, accepts_images);
+            if !dropped.is_empty() {
+                ui.window.present(&Presentation::Toast {
+                    message: format!(
+                        "This model cannot read images; {} sent as a note instead",
+                        dropped.join(", ")
+                    ),
+                });
+            }
 
             // A bare `prompt` during streaming is rejected by Pi, so submitting
             // mid-run steers instead.
-            let command = ProjectCommand::submit(text.clone(), session.is_running());
+            let command = ProjectCommand::submit_with_images(
+                prompt.message.clone(),
+                prompt.images,
+                session.is_running(),
+            );
             if ui.host.borrow().send(&id, command) {
-                session.echo_user(text);
+                session.echo_user(prompt.message);
             } else {
                 ui.window.present(&Presentation::Toast {
                     message: "Not connected to Pi".into(),
@@ -538,6 +569,8 @@ impl Ui {
         session.view.connect_stop(move || {
             ui.host.borrow().send(&id, ProjectCommand::Abort);
         });
+
+        session.view.connect_attach(&self.window.window);
     }
 }
 
@@ -1011,6 +1044,20 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
         let prompt = std::env::var("PIG_SELFTEST_PROMPT")
             .unwrap_or_else(|_| "Reply with exactly: PIG-SELFTEST-OK".to_string());
         session.view.set_input(&prompt);
+
+        // Attach files as a picker or drop would.
+        if let Ok(list) = std::env::var("PIG_SELFTEST_ATTACH") {
+            let paths: Vec<std::path::PathBuf> = list
+                .split(':')
+                .filter(|s| !s.is_empty())
+                .map(Into::into)
+                .collect();
+            session.view.attach_paths(&paths);
+            eprintln!(
+                "SELFTEST: attached {} file(s)",
+                session.view.attachment_count()
+            );
+        }
         eprintln!("SELFTEST: submitting prompt");
         session.view.emit_submit();
 
