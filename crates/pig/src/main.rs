@@ -5,6 +5,7 @@
 
 mod app_state;
 mod attachment;
+mod branching;
 mod chat_list;
 mod conversation;
 mod logging;
@@ -168,6 +169,96 @@ impl Ui {
         if let Some(project) = self.project(project_id) {
             self.open_project(&project);
         }
+    }
+
+    /// Ask which message to fork from, then open the picker.
+    ///
+    /// Both fork and clone act on the chat the child is *currently* on, so
+    /// there is nothing to switch first — but equally they must only be
+    /// offered for the open chat.
+    fn begin_fork(&self, project_id: &str) {
+        if !self
+            .host
+            .borrow()
+            .send_tracked(project_id, ProjectCommand::GetForkMessages)
+        {
+            self.window.present(&Presentation::Toast {
+                message: "Not connected to Pi".into(),
+            });
+        }
+    }
+
+    /// Show the picker once the fork points have arrived.
+    fn show_fork_picker(&self, project_id: &str, points: Vec<branching::ForkPoint>) {
+        // The self-test picks a fork point without a user; see run_selftest.
+        let scripted = std::env::var("PIG_SELFTEST_FORK_INDEX")
+            .ok()
+            .and_then(|i| i.parse::<usize>().ok())
+            .and_then(|i| points.get(i).cloned());
+        if let Some(point) = scripted {
+            eprintln!("SELFTEST: fork picker chose {:?}", point.label());
+            self.host.borrow().send_tracked(
+                project_id,
+                ProjectCommand::Fork {
+                    entry_id: point.entry_id,
+                },
+            );
+            return;
+        }
+
+        let ui = self.clone();
+        let id = project_id.to_string();
+        ui::fork_dialog::present(&self.window.window, &points, move |entry_id| {
+            tracing::info!(project_id = %id, entry_id, "forking chat");
+            ui.host
+                .borrow()
+                .send_tracked(&id, ProjectCommand::Fork { entry_id });
+        });
+    }
+
+    /// Duplicate the open chat's current branch into a new one.
+    fn clone_chat(&self, project_id: &str) {
+        tracing::info!(project_id, "cloning chat");
+        if !self
+            .host
+            .borrow()
+            .send_tracked(project_id, ProjectCommand::Clone)
+        {
+            self.window.present(&Presentation::Toast {
+                message: "Not connected to Pi".into(),
+            });
+        }
+    }
+
+    /// Point the UI at the new session a fork or clone created.
+    ///
+    /// The child has already moved; this makes the view follow it. The new
+    /// session file does not exist yet — Pi writes it on the first message —
+    /// so the chat list cannot be refreshed until the next run settles.
+    fn adopt_branched_session(&self, project_id: &str, forked_text: Option<String>) {
+        let session = self.sessions.get_or_create(project_id);
+
+        match forked_text {
+            // Fork: rewind the transcript to before the forked message and put
+            // its text back in the composer to edit and resend.
+            Some(text) => {
+                let kept = {
+                    let conversation = session.conversation.borrow();
+                    branching::truncate_at_fork(&conversation.messages(), &text)
+                };
+                session.load(kept);
+                session.view.set_input(&text);
+                self.window.set_content_title("Forked Chat", "");
+            }
+            // Clone: the branch carries over unchanged.
+            None => self.window.set_content_title("Cloned Chat", ""),
+        }
+
+        // Clear the remembered path: this is a different session now, and Pi
+        // has not told us its filename yet.
+        *session.session_path.borrow_mut() = None;
+        self.remember_chat(project_id, None);
+        self.show_chat(project_id);
     }
 
     /// Rename a chat.
@@ -1431,6 +1522,32 @@ fn activate(
     ));
     app.add_action(&new_chat);
 
+    let fork = gtk::gio::SimpleAction::new("fork-chat", None);
+    fork.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let Some(project_id) = ui.current.borrow().clone() else {
+                return;
+            };
+            ui.begin_fork(&project_id);
+        }
+    ));
+    app.add_action(&fork);
+
+    let clone_chat = gtk::gio::SimpleAction::new("clone-chat", None);
+    clone_chat.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let Some(project_id) = ui.current.borrow().clone() else {
+                return;
+            };
+            ui.clone_chat(&project_id);
+        }
+    ));
+    app.add_action(&clone_chat);
+
     let archived = gtk::gio::SimpleAction::new("archived-chats", None);
     archived.connect_activate(glib::clone!(
         #[strong]
@@ -1770,6 +1887,64 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             );
         }
 
+        // Fork or clone the open chat, then send a message so the new session
+        // is actually written (Pi creates it lazily).
+        if let Ok(mode) = std::env::var("PIG_SELFTEST_BRANCH") {
+            let session = ui.sessions.get_or_create(&project.id);
+            let before: Vec<String> = session
+                .conversation
+                .borrow()
+                .turns()
+                .iter()
+                .map(|t| t.text())
+                .collect();
+            eprintln!("SELFTEST: before {mode}: {before:?}");
+
+            if mode == "clone" {
+                ui.clone_chat(&project.id);
+            } else {
+                ui.begin_fork(&project.id);
+            }
+
+            // The picker opens on the fork-messages reply; pick the first.
+            let mut waited = 0;
+            while waited < 80 && session.session_path.borrow().is_some() {
+                tick().await;
+                waited += 1;
+            }
+            eprintln!(
+                "SELFTEST: after {mode}: turns={:?} composer_restored={}",
+                session
+                    .conversation
+                    .borrow()
+                    .turns()
+                    .iter()
+                    .map(|t| t.text())
+                    .collect::<Vec<_>>(),
+                session.view.has_input()
+            );
+
+            session.view.set_input("Reply with exactly: BRANCHED");
+            session.view.emit_submit();
+            let mut waited = 0;
+            while waited < 200 && (waited < 5 || session.is_running()) {
+                tick().await;
+                waited += 1;
+            }
+            eprintln!(
+                "SELFTEST: branched chat now: {:?}",
+                session
+                    .conversation
+                    .borrow()
+                    .turns()
+                    .iter()
+                    .map(|t| t.text())
+                    .collect::<Vec<_>>()
+            );
+            app.quit();
+            return;
+        }
+
         // Rename the first chat through the real dialog.
         if std::env::var_os("PIG_SELFTEST_RENAME").is_some() {
             let Some(entry) = ui.chats.borrow().entries.first().cloned() else {
@@ -2077,6 +2252,35 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                     message: "Creating a chat was cancelled".into(),
                 });
             }
+            "get_fork_messages" => {
+                let points = branching::parse_fork_points(&data);
+                ui.show_fork_picker(&project_id, points);
+            }
+
+            // Both move the child onto a new session, so the UI must follow.
+            // A veto answers `success: true` with `cancelled`, so the flag is
+            // the only signal that nothing happened.
+            "fork" => {
+                if project_host::was_cancelled(&data) {
+                    tracing::warn!(project_id = %project_id, "fork was cancelled");
+                    ui.window.present(&Presentation::Toast {
+                        message: "Forking was cancelled".into(),
+                    });
+                } else if ui.is_current(&project_id) {
+                    ui.adopt_branched_session(&project_id, branching::forked_text(&data));
+                }
+            }
+            "clone" => {
+                if project_host::was_cancelled(&data) {
+                    tracing::warn!(project_id = %project_id, "clone was cancelled");
+                    ui.window.present(&Presentation::Toast {
+                        message: "Cloning was cancelled".into(),
+                    });
+                } else if ui.is_current(&project_id) {
+                    ui.adopt_branched_session(&project_id, None);
+                }
+            }
+
             "get_session_stats" => {
                 match serde_json::from_value::<pi_client::rpc::SessionStats>(data) {
                     Ok(stats) => {

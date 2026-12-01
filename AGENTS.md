@@ -265,6 +265,14 @@ Pi owns session storage. PiG is a reader and a commander, never a writer of sess
   (name, timestamps, model, token usage); full transcripts are loaded through `get_entries` /
   `get_messages` on the running child, or parsed from JSONL when no child is running.
 - Sessions created in the Pi TUI must appear in PiG and be resumable, and vice versa.
+- **Fork and clone create new session *files*, not in-file branches** (measured against
+  pi 1.6.1). Both write a new session whose header carries `parentSession`, and both
+  switch the child onto it, so the UI must follow. `fork` rewinds to just *before* the
+  chosen user message and returns its text, which PiG restores into the composer to edit
+  and resend; `clone` carries the current branch forward unchanged. Both are lazy — the
+  new file is not written until its first message — so the chat list cannot be refreshed
+  on success, only once a run settles. Either can be vetoed by a `session_before_fork`
+  handler answering `success: true` with `cancelled: true`.
 - **Deleting chats is deliberately not implemented.** The RPC protocol has no delete
   command (checked against pi 1.6.1), and upstream's only documented mechanism is
   removing the `.jsonl` file — which the convention below forbids. Rather than weaken

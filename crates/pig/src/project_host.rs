@@ -582,6 +582,14 @@ pub enum ProjectCommand {
     SetSessionName {
         name: String,
     },
+    /// List the user messages this chat can be forked from.
+    GetForkMessages,
+    /// Rewind to before `entry_id` and continue in a new session.
+    Fork {
+        entry_id: String,
+    },
+    /// Duplicate the current branch into a new session.
+    Clone,
 }
 
 /// Whether a `switch_session` / `new_session` / `fork` / `clone` response says
@@ -669,6 +677,9 @@ impl ProjectCommand {
             ProjectCommand::SetThinkingLevel { level } => Command::SetThinkingLevel { level },
             ProjectCommand::GetSessionStats => Command::GetSessionStats,
             ProjectCommand::SetSessionName { name } => Command::SetSessionName { name },
+            ProjectCommand::GetForkMessages => Command::GetForkMessages,
+            ProjectCommand::Fork { entry_id } => Command::Fork { entry_id },
+            ProjectCommand::Clone => Command::Clone,
         }
     }
 }
@@ -957,6 +968,20 @@ mod tests {
                 name: "My work".into()
             }
         );
+        assert_eq!(
+            ProjectCommand::GetForkMessages.into_command(),
+            Command::GetForkMessages
+        );
+        assert_eq!(
+            ProjectCommand::Fork {
+                entry_id: "abc123".into()
+            }
+            .into_command(),
+            Command::Fork {
+                entry_id: "abc123".into()
+            }
+        );
+        assert_eq!(ProjectCommand::Clone.into_command(), Command::Clone);
         assert_eq!(
             ProjectCommand::SetThinkingLevel {
                 level: "high".into()

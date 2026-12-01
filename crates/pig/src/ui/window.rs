@@ -174,8 +174,10 @@ impl MainWindow {
 
         // Primary menu: app-level actions that do not belong on the composer.
         let menu = gtk::gio::Menu::new();
-        menu.append(Some("MCP Servers…"), Some("app.mcp-servers"));
         menu.append(Some("New Chat"), Some("app.new-chat"));
+        menu.append(Some("Fork Chat…"), Some("app.fork-chat"));
+        menu.append(Some("Duplicate Chat"), Some("app.clone-chat"));
+        menu.append(Some("MCP Servers…"), Some("app.mcp-servers"));
         menu.append(Some("Quit"), Some("app.quit"));
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")

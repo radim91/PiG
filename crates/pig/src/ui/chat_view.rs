@@ -315,6 +315,13 @@ impl ChatView {
         self.entry.buffer().set_text(text);
     }
 
+    /// Whether the composer currently holds anything.
+    pub fn has_input(&self) -> bool {
+        let buffer = self.entry.buffer();
+        let (start, end) = buffer.bounds();
+        !buffer.text(&start, &end, false).trim().is_empty()
+    }
+
     /// Trigger submit as if the Send button were clicked.
     pub fn emit_submit(&self) {
         self.send_button.emit_clicked();

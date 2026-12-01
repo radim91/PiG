@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use pi_client::rpc::event::AssistantMessageEvent;
-use pi_client::rpc::{Content, ContentBlock, Event, Message, Usage};
+use pi_client::rpc::{Content, ContentBlock, Event, Message, StopReason, Usage};
 
 /// One rendered block inside a turn.
 #[derive(Debug, Clone, PartialEq)]
@@ -170,6 +170,55 @@ impl Conversation {
 
     pub fn is_empty(&self) -> bool {
         self.turns.is_empty()
+    }
+
+    /// The transcript as messages, for operations that reload it (forking
+    /// rewinds the history, so it needs the current one back out).
+    ///
+    /// Reconstructed from the displayed turns, so it carries what the user can
+    /// see rather than everything Pi holds; tool results travel with their
+    /// call, as they do in `load`.
+    pub fn messages(&self) -> Vec<Message> {
+        self.turns
+            .iter()
+            .filter_map(|turn| match turn.role {
+                Role::User => Some(Message::User {
+                    content: Content::Text(turn.text()),
+                    timestamp: 0,
+                }),
+                Role::Assistant => Some(Message::Assistant {
+                    content: Content::Blocks(
+                        turn.blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                Block::Text(t) => Some(ContentBlock::Text {
+                                    text: t.clone(),
+                                    text_signature: None,
+                                }),
+                                Block::ToolCall(tc) => Some(ContentBlock::ToolCall {
+                                    id: tc.id.clone(),
+                                    name: tc.name.clone(),
+                                    arguments: serde_json::from_str(&tc.arguments)
+                                        .unwrap_or(serde_json::Value::Null),
+                                    thought_signature: None,
+                                    namespace: None,
+                                }),
+                                _ => None,
+                            })
+                            .collect(),
+                    ),
+                    api: String::new(),
+                    provider: String::new(),
+                    model: String::new(),
+                    thinking_level: None,
+                    usage: turn.usage.clone().unwrap_or_default(),
+                    stop_reason: StopReason::Stop,
+                    error_message: turn.error.clone(),
+                    timestamp: 0,
+                }),
+                Role::System => None,
+            })
+            .collect()
     }
 
     /// Replace the whole transcript, e.g. after `get_entries` on chat switch.
@@ -1097,6 +1146,38 @@ mod tests {
         // Deltas with no message_start must not panic or invent a turn.
         assert_eq!(c.apply(&delta(0, "orphan")), Change::None);
         assert!(c.is_empty());
+    }
+
+    #[test]
+    fn messages_round_trip_back_through_load() {
+        let mut c = Conversation::new();
+        c.push_local_user("hello".into());
+        c.apply(&assistant_start());
+        c.apply(&delta(0, "hi there"));
+        c.apply(&ev(json!({"type":"message_end","message":{
+            "role":"assistant","content":[{"type":"text","text":"hi there"}],
+            "stopReason":"stop","timestamp":2}})));
+
+        let messages = c.messages();
+        assert_eq!(messages.len(), 2);
+
+        let mut reloaded = Conversation::new();
+        reloaded.load(messages);
+        assert_eq!(reloaded.turns().len(), 2);
+        assert_eq!(reloaded.turns()[0].text(), "hello");
+        assert_eq!(reloaded.turns()[1].text(), "hi there");
+    }
+
+    #[test]
+    fn messages_omit_system_turns() {
+        let mut c = Conversation::new();
+        c.load(vec![serde_json::from_value(json!({"role":"branchSummary",
+            "summary":"earlier work","fromId":null,"timestamp":1}))
+        .unwrap()]);
+        assert_eq!(c.turns().len(), 1);
+        assert_eq!(c.turns()[0].role, Role::System);
+        // System turns are presentation, not conversation.
+        assert!(c.messages().is_empty());
     }
 
     #[test]
