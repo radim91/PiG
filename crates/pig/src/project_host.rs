@@ -51,6 +51,15 @@ pub enum UiMessage {
         command: &'static str,
         error: String,
     },
+    /// A command the UI asked to be notified about succeeded.
+    ///
+    /// Only sent for commands submitted via [`ProjectHost::send_tracked`];
+    /// fire-and-forget sends stay silent to keep the channel quiet.
+    CommandDone {
+        project_id: String,
+        command: &'static str,
+        data: serde_json::Value,
+    },
 }
 
 /// A live child, shared between the UI thread (which sends commands) and the
@@ -99,6 +108,15 @@ impl std::fmt::Debug for UiMessage {
                 .field("command", command)
                 .field("error", error)
                 .finish(),
+            UiMessage::CommandDone {
+                project_id,
+                command,
+                ..
+            } => f
+                .debug_struct("CommandDone")
+                .field("project_id", project_id)
+                .field("command", command)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -229,6 +247,20 @@ impl ProjectHost {
     /// asynchronously as [`UiMessage::CommandFailed`] rather than being
     /// swallowed.
     pub fn send(&self, project_id: &str, command: ProjectCommand) -> bool {
+        self.dispatch(project_id, command, false)
+    }
+
+    /// Like [`Self::send`], but also reports success as
+    /// [`UiMessage::CommandDone`].
+    ///
+    /// Use this when the UI must react to the *outcome* — e.g. `switch_session`
+    /// can be vetoed by an extension (`data.cancelled`), and `new_session`
+    /// creates a file the chat list has to pick up.
+    pub fn send_tracked(&self, project_id: &str, command: ProjectCommand) -> bool {
+        self.dispatch(project_id, command, true)
+    }
+
+    fn dispatch(&self, project_id: &str, command: ProjectCommand, track: bool) -> bool {
         let Some(child) = self.children.get(project_id).cloned() else {
             tracing::warn!(project_id, ?command, "no live child for command");
             return false;
@@ -247,7 +279,18 @@ impl ProjectHost {
                     transport.call(&wire).await
                 };
                 match result {
-                    Ok(data) => tracing::debug!(?data, "command succeeded"),
+                    Ok(data) => {
+                        tracing::debug!(?data, "command succeeded");
+                        if track {
+                            let _ = tx
+                                .send(UiMessage::CommandDone {
+                                    project_id: id,
+                                    command: name,
+                                    data,
+                                })
+                                .await;
+                        }
+                    }
                     Err(err) => {
                         tracing::error!(error = %err, "command failed");
                         let _ = tx
@@ -366,6 +409,21 @@ pub enum ProjectCommand {
     GetEntries {
         since: Option<String>,
     },
+    /// Ask which session file the child is on. Used after a brand-new chat's
+    /// first run, when PiG does not yet know the path Pi chose for it.
+    GetState,
+}
+
+/// Whether a `switch_session` / `new_session` / `fork` / `clone` response says
+/// an extension vetoed the operation.
+///
+/// These commands answer `success: true` with `data.cancelled: true` when a
+/// `session_before_switch` / `session_before_fork` handler cancels, so a plain
+/// success check would wrongly conclude the session changed.
+pub fn was_cancelled(data: &serde_json::Value) -> bool {
+    data.get("cancelled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
 }
 
 impl ProjectCommand {
@@ -405,6 +463,7 @@ impl ProjectCommand {
                 parent_session: None,
             },
             ProjectCommand::GetEntries { since } => Command::GetEntries { since },
+            ProjectCommand::GetState => Command::GetState,
         }
     }
 }
@@ -474,6 +533,16 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn cancelled_sessions_are_detected() {
+        use serde_json::json;
+        assert!(was_cancelled(&json!({"cancelled": true})));
+        assert!(!was_cancelled(&json!({"cancelled": false})));
+        // A response without the field (or a null payload) is not a veto.
+        assert!(!was_cancelled(&json!({})));
+        assert!(!was_cancelled(&serde_json::Value::Null));
     }
 
     #[test]

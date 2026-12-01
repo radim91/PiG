@@ -41,6 +41,7 @@ struct Ui {
     chats: Rc<RefCell<chat_list::ChatList>>,
     /// Where Pi keeps its sessions. PiG only ever reads this.
     sessions_root: Rc<std::path::PathBuf>,
+    paths: Rc<Paths>,
 }
 
 #[derive(Clone)]
@@ -115,8 +116,9 @@ impl Ui {
         *session.session_path.borrow_mut() = Some(entry.path.clone());
 
         // Chats inside a project are switched on the same child, never by
-        // spawning another process.
-        self.host.borrow().send(
+        // spawning another process. Tracked, because an extension can veto the
+        // switch and we must not keep showing a chat the child is not on.
+        self.host.borrow().send_tracked(
             project_id,
             ProjectCommand::SwitchSession(entry.path.clone()),
         );
@@ -156,6 +158,66 @@ impl Ui {
 
         self.window.set_content_title(&entry.title, &entry.subtitle);
         self.show_chat(project_id);
+        self.remember_chat(project_id, Some(&entry.session_id));
+    }
+
+    /// Persist which chat a project was last viewing, keyed by project id so a
+    /// rename or move does not orphan the entry.
+    fn remember_chat(&self, project_id: &str, session_id: Option<&str>) {
+        let file = self.paths.state_file();
+        let mut state = State::load(&file).unwrap_or_default();
+        let entry = state.projects.entry(project_id.to_string()).or_default();
+        entry.last_chat_id = session_id.map(str::to_owned);
+        if let Err(e) = state.save(&file) {
+            tracing::error!(error = %e, "failed to persist last chat");
+        }
+    }
+
+    /// The chat this project was last viewing, if it still exists.
+    fn last_chat_index(&self, project_id: &str) -> Option<usize> {
+        let state = State::load(&self.paths.state_file()).ok()?;
+        let last = state.projects.get(project_id)?.last_chat_id.as_deref()?;
+        self.chats.borrow().position(last)
+    }
+
+    /// Rescan a project's chats, keeping the row for `showing` selected.
+    ///
+    /// Used after a run settles, when a new chat's file has finally appeared or
+    /// an existing one's summary changed. Selection is matched by path because
+    /// a newly created chat has no id the UI has seen yet.
+    fn refresh_chats_preserving(&self, project_id: &str, showing: Option<&std::path::Path>) {
+        let Some(project) = self.project(project_id).cloned() else {
+            return;
+        };
+        self.open_project(&project);
+
+        let Some(path) = showing else { return };
+        let idx = self
+            .chats
+            .borrow()
+            .entries
+            .iter()
+            .position(|e| e.path == path);
+        if let Some(idx) = idx {
+            if let Some(row) = self.window.chat_list.row_at_index(idx as i32) {
+                self.window.chat_list.select_row(Some(&row));
+            }
+        }
+    }
+
+    /// Rescan a project's chats and reselect the given session, if present.
+    fn refresh_chats(&self, project_id: &str, select: Option<&str>) {
+        let Some(project) = self.project(project_id).cloned() else {
+            return;
+        };
+        self.open_project(&project);
+        if let Some(id) = select {
+            if let Some(idx) = self.chats.borrow().position(id) {
+                if let Some(row) = self.window.chat_list.row_at_index(idx as i32) {
+                    self.window.chat_list.select_row(Some(&row));
+                }
+            }
+        }
     }
 
     fn connect_composer(&self, project_id: &str, session: &Rc<session_ui::ChatSession>) {
@@ -340,6 +402,7 @@ fn activate(
         current: Rc::new(RefCell::new(None)),
         chats: Rc::new(RefCell::new(chat_list::ChatList::default())),
         sessions_root: Rc::new(sessions_root),
+        paths: Rc::new(paths.clone()),
     };
 
     if registry.is_empty() {
@@ -361,6 +424,15 @@ fn activate(
             // so it renders before the connection is up.
             ui.open_project(&project);
 
+            // Highlight the chat this project was last viewing. Opening it has
+            // to wait for the child, so it happens when the connection reports
+            // Ready.
+            if let Some(idx) = ui.last_chat_index(&project.id) {
+                if let Some(row) = ui.window.chat_list.row_at_index(idx as i32) {
+                    ui.window.chat_list.select_row(Some(&row));
+                }
+            }
+
             if ui.state.borrow().should_spawn_on_open(&project.id) {
                 ui.host.borrow_mut().ensure_started_with(
                     &project.id,
@@ -375,6 +447,22 @@ fn activate(
             } else {
                 let view = ui.state.borrow().view(&project.id);
                 render(&ui, &view, &project.id);
+
+                // Already connected (switching back to this project): no
+                // Connection message will arrive, so restore here instead.
+                if view == ProjectView::Chat {
+                    let already = ui
+                        .sessions
+                        .get(&project.id)
+                        .map(|s| s.session_path.borrow().is_some())
+                        .unwrap_or(false);
+                    let restore = ui
+                        .last_chat_index(&project.id)
+                        .and_then(|idx| ui.chats.borrow().get(idx).cloned());
+                    if let (false, Some(entry)) = (already, restore) {
+                        ui.open_chat(&project.id, &entry);
+                    }
+                }
             }
         }
     ));
@@ -424,10 +512,11 @@ fn activate(
             let Some(project_id) = ui.current.borrow().clone() else {
                 return;
             };
+            // Tracked: the new session writes a file the chat list must pick up.
             if !ui
                 .host
                 .borrow()
-                .send(&project_id, ProjectCommand::NewSession)
+                .send_tracked(&project_id, ProjectCommand::NewSession)
             {
                 ui.window.present(&Presentation::Toast {
                     message: "Not connected to Pi".into(),
@@ -438,6 +527,7 @@ fn activate(
                 session.load(Vec::new());
                 *session.session_path.borrow_mut() = None;
             }
+            ui.remember_chat(&project_id, None);
             ui.window.set_content_title("New Chat", "");
             ui.show_chat(&project_id);
         }
@@ -548,40 +638,76 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             waited += 1;
         }
 
-        let conversation = session.conversation.borrow();
-        eprintln!(
-            "SELFTEST: settled={} turns={}",
-            !conversation.is_running(),
-            conversation.turns().len()
-        );
-        for (i, turn) in conversation.turns().iter().enumerate() {
-            let text = turn.text();
-            let preview: String = text.chars().take(80).collect();
+        // Scoped: a RefCell borrow must not be held across an await below.
+        {
+            let conversation = session.conversation.borrow();
             eprintln!(
-                "SELFTEST:   [{i}] {:?} blocks={} tools={} error={:?} {preview:?}",
-                turn.role,
-                turn.blocks.len(),
-                turn.tool_calls().count(),
-                turn.error
+                "SELFTEST: settled={} turns={}",
+                !conversation.is_running(),
+                conversation.turns().len()
             );
-            for tc in turn.tool_calls() {
-                let out: String = tc
-                    .output
-                    .as_deref()
-                    .unwrap_or("<none>")
-                    .chars()
-                    .take(60)
-                    .collect();
+            for (i, turn) in conversation.turns().iter().enumerate() {
+                let text = turn.text();
+                let preview: String = text.chars().take(80).collect();
                 eprintln!(
-                    "SELFTEST:        tool {} status={:?} args={:?} out={:?}",
-                    tc.name,
-                    tc.status,
-                    tc.arguments.chars().take(60).collect::<String>(),
-                    out
+                    "SELFTEST:   [{i}] {:?} blocks={} tools={} error={:?} {preview:?}",
+                    turn.role,
+                    turn.blocks.len(),
+                    turn.tool_calls().count(),
+                    turn.error
                 );
+                for tc in turn.tool_calls() {
+                    let out: String = tc
+                        .output
+                        .as_deref()
+                        .unwrap_or("<none>")
+                        .chars()
+                        .take(60)
+                        .collect();
+                    eprintln!(
+                        "SELFTEST:        tool {} status={:?} args={:?} out={:?}",
+                        tc.name,
+                        tc.status,
+                        tc.arguments.chars().take(60).collect::<String>(),
+                        out
+                    );
+                }
             }
         }
-        drop(conversation);
+
+        // Exercise New Chat: the list must grow without reopening the project.
+        if std::env::var_os("PIG_SELFTEST_NEW_CHAT").is_some() {
+            let before = ui.chats.borrow().len();
+            eprintln!("SELFTEST: creating a new chat (list has {before})");
+            app.activate_action("new-chat", None);
+            tick().await;
+
+            let session = ui.sessions.get_or_create(&project.id);
+            eprintln!(
+                "SELFTEST: new chat transcript has {} turn(s)",
+                session.conversation.borrow().turns().len()
+            );
+
+            // Pi writes a session file only on its first message, so the list
+            // can only grow after a run in the new chat.
+            session.view.set_input("Reply with exactly: NEWCHAT");
+            session.view.emit_submit();
+            let mut waited = 0;
+            while waited < 200 && (ui.chats.borrow().len() == before || session.is_running()) {
+                tick().await;
+                waited += 1;
+            }
+            eprintln!(
+                "SELFTEST: list now has {} chat(s); new chat turns={} path={:?}",
+                ui.chats.borrow().len(),
+                session.conversation.borrow().turns().len(),
+                session
+                    .session_path
+                    .borrow()
+                    .as_ref()
+                    .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+            );
+        }
 
         app.quit();
     });
@@ -634,6 +760,25 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             } else {
                 ui.window.clear_banner();
                 render(ui, &view, &project_id);
+
+                // The child is up: now a chat can actually be switched to.
+                // Restoring here rather than at click time means
+                // `switch_session` always has a live child to talk to.
+                if view == ProjectView::Chat {
+                    let restore = ui
+                        .last_chat_index(&project_id)
+                        .and_then(|idx| ui.chats.borrow().get(idx).cloned());
+                    if let Some(entry) = restore {
+                        let already = ui
+                            .sessions
+                            .get(&project_id)
+                            .map(|s| s.session_path.borrow().is_some())
+                            .unwrap_or(false);
+                        if !already {
+                            ui.open_chat(&project_id, &entry);
+                        }
+                    }
+                }
             }
         }
 
@@ -652,11 +797,81 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             if let Some(session) = ui.sessions.get(&project_id) {
                 session.apply(&event);
             }
+
+            // A settled run is when a brand-new chat finally exists on disk
+            // (Pi writes the session file lazily), and when an existing chat's
+            // summary has changed. Refresh only the focused project's list, so
+            // a background run does not repaint the sidebar.
+            if event.is_settled() && ui.is_current(&project_id) {
+                let showing = ui
+                    .sessions
+                    .get(&project_id)
+                    .and_then(|s| s.session_path.borrow().clone());
+                ui.refresh_chats_preserving(&project_id, showing.as_deref());
+
+                // A brand-new chat has no path yet: ask the child which file it
+                // ended up writing, so the row can be selected and remembered.
+                if showing.is_none() {
+                    ui.host
+                        .borrow()
+                        .send_tracked(&project_id, ProjectCommand::GetState);
+                }
+            }
         }
 
         UiMessage::Stderr { project_id, line } => {
             tracing::debug!(target: "pi::stderr", project_id = %project_id, "{line}");
         }
+
+        UiMessage::CommandDone {
+            project_id,
+            command,
+            data,
+        } => match command {
+            // An extension can veto a switch; if it did, the child is still on
+            // the previous chat, so the view must not claim otherwise.
+            "switch_session" if project_host::was_cancelled(&data) => {
+                tracing::warn!(project_id = %project_id, "session switch was cancelled");
+                ui.window.present(&Presentation::Toast {
+                    message: "Switching chats was cancelled".into(),
+                });
+                ui.refresh_chats(&project_id, None);
+            }
+            // `new_session` succeeding does not yet create a file: Pi writes a
+            // session lazily, on its first message. So there is nothing to
+            // list here — the refresh happens when the run settles instead.
+            "new_session" if !project_host::was_cancelled(&data) => {}
+            "new_session" => {
+                tracing::warn!(project_id = %project_id, "new session was cancelled");
+                ui.window.present(&Presentation::Toast {
+                    message: "Creating a chat was cancelled".into(),
+                });
+            }
+            // Learn the file a new chat became, then select and remember it.
+            "get_state" => {
+                let Some(file) = data.get("sessionFile").and_then(|v| v.as_str()) else {
+                    return;
+                };
+                let path = std::path::PathBuf::from(file);
+                if let Some(session) = ui.sessions.get(&project_id) {
+                    *session.session_path.borrow_mut() = Some(path.clone());
+                }
+                if ui.is_current(&project_id) {
+                    ui.refresh_chats_preserving(&project_id, Some(&path));
+                    let id = ui
+                        .chats
+                        .borrow()
+                        .entries
+                        .iter()
+                        .find(|e| e.path == path)
+                        .map(|e| e.session_id.clone());
+                    if let Some(id) = id {
+                        ui.remember_chat(&project_id, Some(&id));
+                    }
+                }
+            }
+            _ => {}
+        },
 
         UiMessage::CommandFailed {
             project_id,
