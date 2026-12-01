@@ -95,9 +95,103 @@ impl Ui {
         session.view.focus_input();
     }
 
+    /// The chats this project has archived, from `projects.toml`.
+    fn archived_ids(&self, project_id: &str) -> Vec<String> {
+        pi_client::project::ProjectRegistry::load(&self.paths.projects_file())
+            .ok()
+            .and_then(|r| r.get(project_id).map(|p| p.archived_chats.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Hide a chat from the sidebar, or bring it back.
+    ///
+    /// Never deletes: Pi has no delete command over RPC, and PiG must not write
+    /// to the session store. The file stays where Pi put it.
+    fn set_chat_archived(&self, project_id: &str, session_id: &str, archived: bool) {
+        let file = self.paths.projects_file();
+        let mut registry = match pi_client::project::ProjectRegistry::load(&file) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read project registry");
+                return;
+            }
+        };
+        let Some(project) = registry.get_mut(project_id) else {
+            tracing::error!(project_id, "no such project");
+            return;
+        };
+
+        if archived {
+            project.archive_chat(session_id);
+        } else {
+            project.unarchive_chat(session_id);
+        }
+
+        if let Err(e) = registry.save(&file) {
+            tracing::error!(error = %e, "failed to save the archive list");
+            self.window.present(&Presentation::Toast {
+                message: format!("Could not archive the chat: {e}"),
+            });
+            return;
+        }
+
+        tracing::info!(
+            project_id,
+            session_id,
+            archived,
+            "chat archive state changed"
+        );
+
+        // If the archived chat is the one on screen, stop showing it.
+        if archived {
+            let showing = self
+                .sessions
+                .get(project_id)
+                .and_then(|s| s.session_path.borrow().clone());
+            let is_open = self
+                .chats
+                .borrow()
+                .entries
+                .iter()
+                .any(|e| e.matches(session_id) && Some(&e.path) == showing.as_ref());
+            if is_open {
+                if let Some(session) = self.sessions.get(project_id) {
+                    session.load(Vec::new());
+                    *session.session_path.borrow_mut() = None;
+                }
+                self.remember_chat(project_id, None);
+                self.window.set_content_title("No Chat Selected", "");
+                self.window.show_placeholder();
+            }
+        }
+
+        if let Some(project) = self.project(project_id) {
+            self.open_project(&project);
+        }
+    }
+
+    /// Show the archived chats, with restore.
+    fn show_archive(&self, project_id: &str) {
+        let archived = self.chats.borrow().archived.clone();
+        let for_callback = archived.clone();
+        let ui = self.clone();
+        let id = project_id.to_string();
+        ui::archive_dialog::present(&self.window.window, &archived, move |index| {
+            let Some(entry) = for_callback.get(index) else {
+                return;
+            };
+            ui.set_chat_archived(&id, &entry.session_id, false);
+            ui.window.present(&Presentation::Toast {
+                message: format!("Restored {}", entry.title),
+            });
+        });
+    }
+
     /// Rescan a project's chats and show them in the sidebar.
     fn open_project(&self, project: &ProjectEntry) {
-        match chat_list::ChatList::scan(&self.sessions_root, &project.path) {
+        let archived = self.archived_ids(&project.id);
+        match chat_list::ChatList::scan_with_archive(&self.sessions_root, &project.path, &archived)
+        {
             Ok(list) => {
                 for (path, error) in &list.unreadable {
                     // A chat we cannot read is a real failure, not an empty list.
@@ -108,16 +202,37 @@ impl Ui {
                         message: format!("{} chat(s) could not be read", list.unreadable.len()),
                     });
                 }
-                self.window.populate_chats(&list.entries);
+                let ui = self.clone();
+                let project_id = project.id.clone();
+                self.window.populate_chats(&list.entries, move |index| {
+                    let Some(entry) = ui.chats.borrow().entries.get(index).cloned() else {
+                        return;
+                    };
+                    ui.set_chat_archived(&project_id, &entry.session_id, true);
+                    ui.window.present(&Presentation::Toast {
+                        message: format!("Archived {}", entry.title),
+                    });
+                });
+
                 // Project-wide totals come from the session files, because most
-                // chats have no child running to ask.
-                let subtitle = if list.is_empty() {
+                // chats have no child running to ask. Archived chats still
+                // count: their tokens were spent.
+                let subtitle = if list.is_empty() && list.archived.is_empty() {
                     "No chats yet".to_string()
                 } else {
-                    usage::ProjectUsage::from_summaries(list.entries.iter().map(|e| &e.usage))
-                        .label()
+                    let totals = usage::ProjectUsage::from_summaries(
+                        list.entries
+                            .iter()
+                            .chain(list.archived.iter())
+                            .map(|e| &e.usage),
+                    );
+                    match list.archived_count() {
+                        0 => totals.label(),
+                        n => format!("{} · {n} archived", totals.label()),
+                    }
                 };
                 self.window.show_chats(&project.name, &subtitle);
+                self.window.set_archive_visible(!list.archived.is_empty());
                 *self.chats.borrow_mut() = list;
             }
             Err(e) => {
@@ -1243,6 +1358,19 @@ fn activate(
     ));
     app.add_action(&new_chat);
 
+    let archived = gtk::gio::SimpleAction::new("archived-chats", None);
+    archived.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let Some(project_id) = ui.current.borrow().clone() else {
+                return;
+            };
+            ui.show_archive(&project_id);
+        }
+    ));
+    app.add_action(&archived);
+
     let mcp = gtk::gio::SimpleAction::new("mcp-servers", None);
     mcp.connect_activate(glib::clone!(
         #[strong]
@@ -1566,6 +1694,44 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     .borrow()
                     .as_ref()
                     .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+            );
+        }
+
+        // Archive the open chat, then restore it. The session file must
+        // survive both, since PiG never writes to the session store.
+        if std::env::var_os("PIG_SELFTEST_ARCHIVE").is_some()
+            || std::env::var_os("PIG_SELFTEST_ARCHIVE_ONLY").is_some()
+        {
+            let Some(entry) = ui.chats.borrow().entries.first().cloned() else {
+                eprintln!("SELFTEST: no chat to archive");
+                app.quit();
+                return;
+            };
+            let before = ui.chats.borrow().len();
+            eprintln!("SELFTEST: archiving {:?} (visible={before})", entry.title);
+
+            ui.set_chat_archived(&project.id, &entry.session_id, true);
+            tick().await;
+            eprintln!(
+                "SELFTEST: after archive visible={} archived={} file_exists={}",
+                ui.chats.borrow().len(),
+                ui.chats.borrow().archived_count(),
+                entry.path.exists()
+            );
+
+            if std::env::var_os("PIG_SELFTEST_ARCHIVE_ONLY").is_some() {
+                eprintln!("SELFTEST: leaving it archived to check persistence");
+                app.quit();
+                return;
+            }
+
+            ui.set_chat_archived(&project.id, &entry.session_id, false);
+            tick().await;
+            eprintln!(
+                "SELFTEST: after restore visible={} archived={} file_exists={}",
+                ui.chats.borrow().len(),
+                ui.chats.borrow().archived_count(),
+                entry.path.exists()
             );
         }
 

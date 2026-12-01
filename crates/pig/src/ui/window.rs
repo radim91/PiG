@@ -20,6 +20,7 @@ pub struct MainWindow {
     pub sidebar_nav: adw::NavigationView,
     chats_page: adw::NavigationPage,
     chats_title: adw::WindowTitle,
+    archive_button: gtk::Button,
     pub content: adw::Bin,
     pub content_title: adw::WindowTitle,
     pub model_button: gtk::MenuButton,
@@ -94,6 +95,16 @@ impl MainWindow {
                 .action_name("app.new-chat")
                 .build(),
         );
+
+        // Only shown once something has been archived; otherwise it is a
+        // control that always opens an empty list.
+        let archive_button = gtk::Button::builder()
+            .icon_name("view-conceal-symbolic")
+            .tooltip_text("Archived chats")
+            .action_name("app.archived-chats")
+            .visible(false)
+            .build();
+        chats_header.pack_start(&archive_button);
 
         let chats_toolbar = adw::ToolbarView::builder().content(&chat_scroll).build();
         chats_toolbar.add_top_bar(&chats_header);
@@ -203,6 +214,7 @@ impl MainWindow {
             sidebar_nav,
             chats_page,
             chats_title,
+            archive_button,
             content,
             content_title,
             model_button,
@@ -267,6 +279,11 @@ impl MainWindow {
         self.thinking_button.set_visible(false);
     }
 
+    /// Show the archived-chats button only when there is something archived.
+    pub fn set_archive_visible(&self, visible: bool) {
+        self.archive_button.set_visible(visible);
+    }
+
     /// Subtitle of the chat-list page, used for per-project usage totals.
     pub fn set_chats_subtitle(&self, subtitle: &str) {
         self.chats_title.set_subtitle(subtitle);
@@ -317,13 +334,33 @@ impl MainWindow {
     }
 
     /// Replace the chat list rows.
-    pub fn populate_chats(&self, entries: &[crate::chat_list::ChatEntry]) {
+    ///
+    /// `on_archive` receives the row index of a chat the user wants hidden.
+    pub fn populate_chats<F>(&self, entries: &[crate::chat_list::ChatEntry], on_archive: F)
+    where
+        F: Fn(usize) + Clone + 'static,
+    {
         while let Some(child) = self.chat_list.first_child() {
             self.chat_list.remove(&child);
         }
-        for entry in entries {
-            self.chat_list
-                .append(&chat_row(&entry.title, &entry.subtitle));
+        for (index, entry) in entries.iter().enumerate() {
+            let row = chat_row(&entry.title, &entry.subtitle);
+
+            // Archive, not delete: Pi exposes no delete command and PiG must
+            // never write to the session store. `view-conceal-symbolic` is in
+            // Adwaita (unlike `archive-symbolic`, which only ships in some
+            // third-party themes) and says "hide" rather than "destroy".
+            let archive = gtk::Button::builder()
+                .icon_name("view-conceal-symbolic")
+                .tooltip_text("Archive chat")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat", "circular"])
+                .build();
+            let handler = on_archive.clone();
+            archive.connect_clicked(move |_| handler(index));
+            row.add_suffix(&archive);
+
+            self.chat_list.append(&row);
         }
     }
 

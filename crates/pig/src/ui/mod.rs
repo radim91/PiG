@@ -3,6 +3,7 @@
 //! Policy decisions live in [`crate::app_state`] as plain Rust; this module
 //! only renders them.
 
+pub mod archive_dialog;
 pub mod chat_view;
 pub mod mcp_dialog;
 pub mod permission_dialog;

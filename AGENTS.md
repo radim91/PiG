@@ -265,6 +265,13 @@ Pi owns session storage. PiG is a reader and a commander, never a writer of sess
   (name, timestamps, model, token usage); full transcripts are loaded through `get_entries` /
   `get_messages` on the running child, or parsed from JSONL when no child is running.
 - Sessions created in the Pi TUI must appear in PiG and be resumable, and vice versa.
+- **Deleting chats is deliberately not implemented.** The RPC protocol has no delete
+  command (checked against pi 1.6.1), and upstream's only documented mechanism is
+  removing the `.jsonl` file — which the convention below forbids. Rather than weaken
+  that rule, PiG *archives*: a chat the user is done with is hidden from the sidebar via
+  `archived_chats` in `projects.toml`, while the session file stays exactly where Pi put
+  it and remains visible in the Pi TUI. Revisit if Pi gains a delete command.
+- Archived chats still count toward a project's token totals — those tokens were spent.
 
 ## Storage
 
@@ -517,7 +524,8 @@ sidebar_scroll = 0
 
 ## Conventions
 
-- Never write to `~/.pi/agent/sessions/` directly.
+- Never write to `~/.pi/agent/sessions/` directly — including deleting files there. See
+  Sessions for why chat deletion is archiving instead.
 - Never parse Pi stdout with a generic line reader.
 - Every long-running operation is cancellable from the UI.
 - Errors from Pi (`success: false`, process exit, malformed record) surface as user-visible,

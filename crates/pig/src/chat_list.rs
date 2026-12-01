@@ -29,6 +29,8 @@ pub struct ChatEntry {
     pub timestamp: String,
     /// Non-zero means the file had records PiG could not decode.
     pub malformed_records: usize,
+    /// Hidden from the sidebar by the user. The session file is untouched.
+    pub archived: bool,
     /// Token usage for this chat, summed from its session file. The only
     /// source for chats with no running child, which is most of them.
     pub usage: pi_client::rpc::Usage,
@@ -46,6 +48,7 @@ impl ChatEntry {
             timestamp: summary.timestamp,
             malformed_records: summary.malformed_records,
             usage: summary.usage,
+            archived: false,
         }
     }
 
@@ -68,9 +71,14 @@ fn subtitle_for(model: &Option<String>, entries: usize) -> String {
 }
 
 /// A project's chats, newest first.
+///
+/// `entries` holds only what the sidebar shows; archived chats are kept
+/// separately so they can be listed and restored, but never clutter the list.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChatList {
     pub entries: Vec<ChatEntry>,
+    /// Chats the user has archived, newest first.
+    pub archived: Vec<ChatEntry>,
     /// Files that could not be read at all, with the reason.
     pub unreadable: Vec<(PathBuf, String)>,
 }
@@ -82,14 +90,34 @@ impl ChatList {
     /// that fail to read are collected rather than dropped, so the caller can
     /// report them instead of silently showing a short list.
     pub fn scan(sessions_root: &Path, project_path: &Path) -> std::io::Result<Self> {
+        Self::scan_with_archive(sessions_root, project_path, &[])
+    }
+
+    /// Scan, hiding the chats whose session id appears in `archived`.
+    ///
+    /// Matching accepts either id a chat is known by, because a file renamed
+    /// outside Pi can make its header id and filename id diverge; an archived
+    /// chat must stay hidden either way.
+    pub fn scan_with_archive(
+        sessions_root: &Path,
+        project_path: &Path,
+        archived: &[String],
+    ) -> std::io::Result<Self> {
         let index = SessionIndex::scan(sessions_root, project_path)?;
 
         let mut entries = Vec::new();
+        let mut archived_entries = Vec::new();
         let mut unreadable = Vec::new();
         for file in &index.files {
             match file.read_summary() {
                 Ok(summary) => {
-                    entries.push(ChatEntry::from_summary(summary, file.session_id.clone()))
+                    let mut entry = ChatEntry::from_summary(summary, file.session_id.clone());
+                    entry.archived = archived.iter().any(|id| entry.matches(id));
+                    if entry.archived {
+                        archived_entries.push(entry);
+                    } else {
+                        entries.push(entry);
+                    }
                 }
                 Err(e) => unreadable.push((file.path.clone(), e.to_string())),
             }
@@ -98,8 +126,13 @@ impl ChatList {
         // SessionIndex already sorts newest first; keep that order.
         Ok(Self {
             entries,
+            archived: archived_entries,
             unreadable,
         })
+    }
+
+    pub fn archived_count(&self) -> usize {
+        self.archived.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -292,6 +325,87 @@ mod tests {
         let list = ChatList::scan(tmp.path(), p).unwrap();
         // The fixture's assistant message reports 2 total tokens.
         assert_eq!(list.entries[0].usage.total_tokens, 2);
+    }
+
+    #[test]
+    fn archived_chats_are_kept_out_of_the_sidebar_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Path::new(PROJECT);
+        write(
+            tmp.path(),
+            p,
+            "2026-01-01T00-00-00-000Z_keep.jsonl",
+            &session_body_with_id("keep", None, "keep me"),
+        );
+        write(
+            tmp.path(),
+            p,
+            "2026-02-01T00-00-00-000Z_hide.jsonl",
+            &session_body_with_id("hide", None, "hide me"),
+        );
+
+        let list = ChatList::scan_with_archive(tmp.path(), p, &["hide".to_string()]).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.entries[0].session_id, "keep");
+        assert_eq!(list.archived_count(), 1);
+        assert_eq!(list.archived[0].session_id, "hide");
+        assert!(list.archived[0].archived);
+        // The archived chat is still findable, just not listed.
+        assert!(
+            list.find("hide").is_none(),
+            "find() searches the visible list"
+        );
+    }
+
+    /// A file renamed outside Pi can make its header id and filename id
+    /// diverge; an archived chat must stay hidden under either.
+    #[test]
+    fn archiving_matches_either_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Path::new(PROJECT);
+        write(
+            tmp.path(),
+            p,
+            "2026-01-01T00-00-00-000Z_renamed.jsonl",
+            &session_body_with_id("original", None, "hi"),
+        );
+
+        for id in ["original", "renamed"] {
+            let list = ChatList::scan_with_archive(tmp.path(), p, &[id.to_string()]).unwrap();
+            assert_eq!(list.len(), 0, "archived by {id}");
+            assert_eq!(list.archived_count(), 1);
+        }
+    }
+
+    #[test]
+    fn archiving_an_unknown_id_hides_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Path::new(PROJECT);
+        write(
+            tmp.path(),
+            p,
+            "2026-01-01T00-00-00-000Z_s.jsonl",
+            &session_body(None, "hi"),
+        );
+        let list = ChatList::scan_with_archive(tmp.path(), p, &["nope".into()]).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.archived_count(), 0);
+    }
+
+    #[test]
+    fn scanning_without_an_archive_shows_everything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Path::new(PROJECT);
+        write(
+            tmp.path(),
+            p,
+            "2026-01-01T00-00-00-000Z_s.jsonl",
+            &session_body(None, "hi"),
+        );
+        let list = ChatList::scan(tmp.path(), p).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list.archived.is_empty());
+        assert!(!list.entries[0].archived);
     }
 
     #[test]

@@ -10,7 +10,8 @@ are resumable, and vice versa.
 - App ID: `dev.radim91.PiG`
 - Status: **early development**. Working today: projects, chat list, opening a
   chat, streaming responses, tool calls with output, abort, queueing while a run
-  is active, adding and removing projects, reconnecting after a child dies,
+  is active, adding and removing projects, archiving chats, reconnecting after a
+  child dies,
   tool-permission approval, per-project model / reasoning-effort
   switching, token-usage statistics, attachments (file picker, drag-and-drop,
   clipboard paste), and MCP server surfacing. See `docs/mcp-feasibility.md` for

@@ -52,6 +52,17 @@ pub struct Project {
     /// Absent inherits `config.toml`'s `[defaults] permission_policy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_policy: Option<PermissionPolicy>,
+    /// Chats hidden from the sidebar, by session id.
+    ///
+    /// Archiving is PiG's answer to clutter: Pi exposes no delete command, and
+    /// PiG must never write to `~/.pi/agent/sessions/`, so a chat the user is
+    /// done with is hidden rather than removed. The session file is untouched
+    /// and still visible in the Pi TUI.
+    ///
+    /// Stored here rather than in `state.toml` because it is a deliberate user
+    /// choice that must survive, not volatile UI state.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub archived_chats: Vec<String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -75,7 +86,26 @@ impl Project {
             model: None,
             thinking_level: None,
             permission_policy: None,
+            archived_chats: Vec::new(),
         }
+    }
+
+    pub fn is_archived(&self, session_id: &str) -> bool {
+        self.archived_chats.iter().any(|id| id == session_id)
+    }
+
+    /// Hide a chat. Idempotent, so repeated archiving cannot duplicate an id.
+    pub fn archive_chat(&mut self, session_id: &str) {
+        if !self.is_archived(session_id) {
+            self.archived_chats.push(session_id.to_string());
+        }
+    }
+
+    /// Unhide a chat. Returns whether it had been archived.
+    pub fn unarchive_chat(&mut self, session_id: &str) -> bool {
+        let before = self.archived_chats.len();
+        self.archived_chats.retain(|id| id != session_id);
+        self.archived_chats.len() != before
     }
 
     pub fn with_display_name(mut self, name: impl Into<String>) -> Self {
@@ -281,6 +311,57 @@ verdict = "allow"
         assert_eq!(policy.default, Some(DefaultPolicy::Ask));
         assert_eq!(policy.rules.len(), 2);
         assert_eq!(policy.rules[1], Rule::allow_all());
+    }
+
+    #[test]
+    fn archiving_is_idempotent_and_reversible() {
+        let mut p = Project::new("/a/b");
+        assert!(!p.is_archived("sess-1"));
+
+        p.archive_chat("sess-1");
+        p.archive_chat("sess-1");
+        assert!(p.is_archived("sess-1"));
+        assert_eq!(p.archived_chats.len(), 1, "must not duplicate an id");
+
+        assert!(p.unarchive_chat("sess-1"));
+        assert!(!p.is_archived("sess-1"));
+        // Unarchiving something that was not archived is harmless.
+        assert!(!p.unarchive_chat("sess-1"));
+    }
+
+    #[test]
+    fn archiving_one_chat_does_not_affect_others() {
+        let mut p = Project::new("/a/b");
+        p.archive_chat("a");
+        p.archive_chat("b");
+        p.unarchive_chat("a");
+        assert!(!p.is_archived("a"));
+        assert!(p.is_archived("b"));
+    }
+
+    #[test]
+    fn archived_chats_round_trip_through_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("projects.toml");
+
+        let mut project = Project::new("/a/b");
+        project.archive_chat("sess-1");
+        project.archive_chat("sess-2");
+        let mut registry = ProjectRegistry::default();
+        registry.add(project).unwrap();
+        registry.save(&path).unwrap();
+
+        let loaded = ProjectRegistry::load(&path).unwrap();
+        assert_eq!(loaded, registry);
+        assert!(loaded.projects[0].is_archived("sess-2"));
+    }
+
+    #[test]
+    fn a_project_with_no_archived_chats_writes_no_key() {
+        let mut r = ProjectRegistry::default();
+        r.add(Project::new("/a/b")).unwrap();
+        let text = toml::to_string_pretty(&r).unwrap();
+        assert!(!text.contains("archived_chats"), "{text}");
     }
 
     #[test]
