@@ -18,6 +18,7 @@ pub struct ChatView {
     list: gtk::Box,
     scroller: gtk::ScrolledWindow,
     entry: gtk::TextView,
+    entry_scroller: gtk::ScrolledWindow,
     send_button: gtk::Button,
     stop_button: gtk::Button,
     attach_button: gtk::Button,
@@ -60,17 +61,22 @@ impl ChatView {
         let entry = gtk::TextView::builder()
             .wrap_mode(gtk::WrapMode::WordChar)
             .accepts_tab(false)
-            .top_margin(8)
-            .bottom_margin(8)
-            .left_margin(8)
-            .right_margin(8)
+            .hexpand(true)
+            .top_margin(10)
+            .bottom_margin(10)
+            .left_margin(10)
+            .right_margin(10)
             .build();
 
+        // `hexpand` is what makes the input take the leftover width. Without
+        // it a GtkBox gives the scroller only its minimum size and the buttons
+        // claim the rest, leaving a sliver that is hard even to click into.
         let entry_scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_height(44)
-            .max_content_height(180)
+            .min_content_height(56)
+            .max_content_height(220)
             .propagate_natural_height(true)
+            .hexpand(true)
             .child(&entry)
             .css_classes(["card"])
             .build();
@@ -156,8 +162,11 @@ impl ChatView {
         composer_toolbar.append(&status);
 
         // Full width: the composer is the primary input, and a narrow column
-        // wastes the window.
+        // wastes the window. Only the transcript is clamped, for readable
+        // line length; the composer spans the whole container.
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.set_hexpand(true);
+        root.set_vexpand(true);
         root.append(&scroller);
         root.append(&attachments_box);
         root.append(&composer);
@@ -168,6 +177,7 @@ impl ChatView {
             list,
             scroller,
             entry,
+            entry_scroller,
             send_button,
             stop_button,
             attach_button,
@@ -343,6 +353,16 @@ impl ChatView {
     pub fn hide_model_controls(&self) {
         self.model_button.set_visible(false);
         self.thinking_button.set_visible(false);
+    }
+
+    /// Allocated width of the composer row, for layout checks.
+    pub fn composer_width(&self) -> i32 {
+        self.entry_scroller.parent().map(|p| p.width()).unwrap_or(0)
+    }
+
+    /// Allocated width of the input itself.
+    pub fn input_width(&self) -> i32 {
+        self.entry_scroller.width()
     }
 
     /// Whether the composer currently holds anything.

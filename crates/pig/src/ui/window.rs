@@ -226,6 +226,18 @@ impl MainWindow {
             .max_sidebar_width(360.0)
             .build();
 
+        // Without a breakpoint the split view keeps both panes at any width,
+        // so on a narrow window the sidebar takes a third of it and the
+        // composer is squeezed. Below 700px it collapses to one pane at a
+        // time, which is also the adaptive behaviour the HIG expects.
+        let breakpoint = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
+            adw::BreakpointConditionLengthType::MaxWidth,
+            700.0,
+            adw::LengthUnit::Px,
+        ));
+        breakpoint.add_setter(&split_view, "collapsed", Some(&true.to_value()));
+        window.add_breakpoint(breakpoint);
+
         window.set_content(Some(&split_view));
 
         Self {

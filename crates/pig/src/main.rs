@@ -2010,6 +2010,17 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 session.view.thinking_button.is_visible(),
                 ui.window.details_button.is_visible()
             );
+            eprintln!(
+                "SELFTEST: widths window={} composer={} input={} input_share={:.0}%",
+                ui.window.window.width(),
+                session.view.composer_width(),
+                session.view.input_width(),
+                if session.view.composer_width() > 0 {
+                    session.view.input_width() as f64 * 100.0 / session.view.composer_width() as f64
+                } else {
+                    0.0
+                }
+            );
             ui.window.details_button.set_active(true);
             eprintln!(
                 "SELFTEST: details revealed={}",
