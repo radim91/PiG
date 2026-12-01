@@ -7,5 +7,8 @@
 pub mod discovery;
 pub mod entry;
 
-pub use discovery::{session_dir_name, sessions_dir_for_project, SessionFile, SessionIndex};
+pub use discovery::{
+    session_dir_name, sessions_dir_for_project, validate_session_name, NameError, SessionFile,
+    SessionIndex, MAX_SESSION_NAME_CHARS,
+};
 pub use entry::{Entry, EntryKind, SessionHeader, SessionTree, TreeNode};

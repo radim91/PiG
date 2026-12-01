@@ -188,6 +188,40 @@ impl SessionIndex {
     }
 }
 
+/// Longest session name PiG will submit.
+///
+/// Pi itself imposes no limit (a 300-character name was accepted and stored
+/// verbatim), but a name is a sidebar row title, so an unbounded one is a UI
+/// problem rather than a protocol one.
+pub const MAX_SESSION_NAME_CHARS: usize = 120;
+
+/// Why a proposed chat name cannot be used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NameError {
+    /// Pi rejects an empty or whitespace-only name with
+    /// `"Session name cannot be empty"`, so PiG catches it first rather than
+    /// surfacing a failed command.
+    #[error("A chat name cannot be empty")]
+    Empty,
+    #[error("A chat name cannot be longer than {MAX_SESSION_NAME_CHARS} characters")]
+    TooLong,
+}
+
+/// Validate and normalize a chat name for `set_session_name`.
+///
+/// Trims, matching what Pi does with a padded name (`"  Padded  "` is stored
+/// as `"Padded"`), so the name PiG shows is the name Pi keeps.
+pub fn validate_session_name(name: &str) -> Result<String, NameError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(NameError::Empty);
+    }
+    if trimmed.chars().count() > MAX_SESSION_NAME_CHARS {
+        return Err(NameError::TooLong);
+    }
+    Ok(trimmed.to_string())
+}
+
 fn first_line_truncated(text: &str, max_chars: usize) -> String {
     let line = text.lines().next().unwrap_or("").trim();
     if line.chars().count() <= max_chars {
@@ -326,6 +360,41 @@ mod tests {
         let title = SessionFile::title_from(&summary);
         assert_eq!(title.chars().count(), 61);
         assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn blank_names_are_rejected_before_reaching_pi() {
+        // Pi answers `success: false` for these; catching them here turns a
+        // failed command into an inline message.
+        assert_eq!(validate_session_name(""), Err(NameError::Empty));
+        assert_eq!(validate_session_name("   "), Err(NameError::Empty));
+        assert_eq!(validate_session_name("\t\n"), Err(NameError::Empty));
+    }
+
+    #[test]
+    fn names_are_trimmed_to_match_what_pi_stores() {
+        assert_eq!(validate_session_name("  Padded  ").unwrap(), "Padded");
+        assert_eq!(validate_session_name("Plain").unwrap(), "Plain");
+    }
+
+    #[test]
+    fn overlong_names_are_refused() {
+        let ok = "x".repeat(MAX_SESSION_NAME_CHARS);
+        assert_eq!(validate_session_name(&ok).unwrap(), ok);
+
+        let too_long = "x".repeat(MAX_SESSION_NAME_CHARS + 1);
+        assert_eq!(validate_session_name(&too_long), Err(NameError::TooLong));
+    }
+
+    #[test]
+    fn length_is_counted_in_characters_not_bytes() {
+        // Multi-byte names must not be refused early.
+        let name = "\u{e1}".repeat(MAX_SESSION_NAME_CHARS);
+        assert!(
+            name.len() > MAX_SESSION_NAME_CHARS,
+            "test needs multi-byte chars"
+        );
+        assert!(validate_session_name(&name).is_ok());
     }
 
     #[test]

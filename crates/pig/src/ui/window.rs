@@ -335,10 +335,15 @@ impl MainWindow {
 
     /// Replace the chat list rows.
     ///
-    /// `on_archive` receives the row index of a chat the user wants hidden.
-    pub fn populate_chats<F>(&self, entries: &[crate::chat_list::ChatEntry], on_archive: F)
-    where
-        F: Fn(usize) + Clone + 'static,
+    /// `on_archive` and `on_rename` receive the row index of the chat acted on.
+    pub fn populate_chats<A, R>(
+        &self,
+        entries: &[crate::chat_list::ChatEntry],
+        on_archive: A,
+        on_rename: R,
+    ) where
+        A: Fn(usize) + Clone + 'static,
+        R: Fn(usize) + Clone + 'static,
     {
         while let Some(child) = self.chat_list.first_child() {
             self.chat_list.remove(&child);
@@ -358,6 +363,19 @@ impl MainWindow {
                 .build();
             let handler = on_archive.clone();
             archive.connect_clicked(move |_| handler(index));
+
+            // A chat with no explicit name is titled by its first message,
+            // which goes stale as the conversation moves on.
+            let rename = gtk::Button::builder()
+                .icon_name("document-edit-symbolic")
+                .tooltip_text("Rename chat")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat", "circular"])
+                .build();
+            let handler = on_rename.clone();
+            rename.connect_clicked(move |_| handler(index));
+
+            row.add_suffix(&rename);
             row.add_suffix(&archive);
 
             self.chat_list.append(&row);

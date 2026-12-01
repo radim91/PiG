@@ -170,6 +170,66 @@ impl Ui {
         }
     }
 
+    /// Rename a chat.
+    ///
+    /// `set_session_name` applies to whatever session the child is *currently*
+    /// on, so renaming a chat that is not open would silently rename the open
+    /// one instead. The chat is therefore switched to first, and the two
+    /// commands are sequenced.
+    fn rename_chat(&self, project_id: &str, entry: &chat_list::ChatEntry) {
+        let ui = self.clone();
+        let id = project_id.to_string();
+        let entry = entry.clone();
+        let is_open = self
+            .sessions
+            .get(project_id)
+            .and_then(|s| s.session_path.borrow().clone())
+            .is_some_and(|p| p == entry.path);
+
+        let title = entry.title.clone();
+        let scripted = std::env::var("PIG_SELFTEST_RENAME").ok();
+        if scripted.is_some() {
+            eprintln!(
+                "SELFTEST: rename dialog for {title:?} -> {:?}",
+                scripted.as_deref().unwrap_or_default()
+            );
+        }
+
+        let dialog = ui::rename_dialog::present(&self.window.window, &title, move |name| {
+            let mut commands = Vec::new();
+            if !is_open {
+                commands.push(ProjectCommand::SwitchSession(entry.path.clone()));
+            }
+            commands.push(ProjectCommand::SetSessionName { name: name.clone() });
+
+            if !ui.host.borrow().send_sequence(&id, commands) {
+                ui.window.present(&Presentation::Toast {
+                    message: "Not connected to Pi".into(),
+                });
+                return;
+            }
+
+            if !is_open {
+                // The child moved to this chat, so the UI must follow it
+                // rather than keep showing the previous one.
+                ui.open_chat(&id, &entry);
+            }
+            tracing::info!(project_id = %id, name, "renamed chat");
+        });
+
+        if let Some(name) = scripted {
+            // Drive the real dialog: type into its entry, then emit the
+            // response a button press emits, so validation and wiring are
+            // exercised rather than bypassed.
+            ui::rename_dialog::set_text(&dialog, &name);
+            eprintln!(
+                "SELFTEST: rename enabled for {name:?} = {}",
+                dialog.is_response_enabled("rename")
+            );
+            dialog.emit_by_name::<()>("response", &[&"rename"]);
+        }
+    }
+
     /// Show the archived chats, with restore.
     fn show_archive(&self, project_id: &str) {
         let archived = self.chats.borrow().archived.clone();
@@ -202,17 +262,30 @@ impl Ui {
                         message: format!("{} chat(s) could not be read", list.unreadable.len()),
                     });
                 }
-                let ui = self.clone();
-                let project_id = project.id.clone();
-                self.window.populate_chats(&list.entries, move |index| {
-                    let Some(entry) = ui.chats.borrow().entries.get(index).cloned() else {
-                        return;
-                    };
-                    ui.set_chat_archived(&project_id, &entry.session_id, true);
-                    ui.window.present(&Presentation::Toast {
-                        message: format!("Archived {}", entry.title),
-                    });
-                });
+                let archive_ui = self.clone();
+                let archive_id = project.id.clone();
+                let rename_ui = self.clone();
+                let rename_id = project.id.clone();
+                self.window.populate_chats(
+                    &list.entries,
+                    move |index| {
+                        let Some(entry) = archive_ui.chats.borrow().entries.get(index).cloned()
+                        else {
+                            return;
+                        };
+                        archive_ui.set_chat_archived(&archive_id, &entry.session_id, true);
+                        archive_ui.window.present(&Presentation::Toast {
+                            message: format!("Archived {}", entry.title),
+                        });
+                    },
+                    move |index| {
+                        let Some(entry) = rename_ui.chats.borrow().entries.get(index).cloned()
+                        else {
+                            return;
+                        };
+                        rename_ui.rename_chat(&rename_id, &entry);
+                    },
+                );
 
                 // Project-wide totals come from the session files, because most
                 // chats have no child running to ask. Archived chats still
@@ -1697,6 +1770,30 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             );
         }
 
+        // Rename the first chat through the real dialog.
+        if std::env::var_os("PIG_SELFTEST_RENAME").is_some() {
+            let Some(entry) = ui.chats.borrow().entries.first().cloned() else {
+                eprintln!("SELFTEST: no chat to rename");
+                app.quit();
+                return;
+            };
+            ui.rename_chat(&project.id, &entry);
+            let mut waited = 0;
+            while waited < 60
+                && ui.chats.borrow().entries.first().map(|e| e.title.clone())
+                    == Some(entry.title.clone())
+            {
+                tick().await;
+                waited += 1;
+            }
+            eprintln!(
+                "SELFTEST: chat title now {:?}",
+                ui.chats.borrow().entries.first().map(|e| e.title.clone())
+            );
+            app.quit();
+            return;
+        }
+
         // Archive the open chat, then restore it. The session file must
         // survive both, since PiG never writes to the session store.
         if std::env::var_os("PIG_SELFTEST_ARCHIVE").is_some()
@@ -1901,6 +1998,20 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                 ui.state.borrow_mut().set_running(&project_id, false);
             } else if matches!(*event, pi_client::rpc::Event::AgentStart) {
                 ui.state.borrow_mut().set_running(&project_id, true);
+            }
+
+            // Pi reports a rename through this event, so the sidebar and title
+            // update without polling. It also fires for a rename done in the
+            // Pi TUI, which PiG should reflect too.
+            if let pi_client::rpc::Event::SessionInfoChanged { name } = &*event {
+                if ui.is_current(&project_id) {
+                    if let Some(name) = name {
+                        ui.window.set_content_title(name, "");
+                    }
+                    if let Some(project) = ui.project(&project_id) {
+                        ui.open_project(&project);
+                    }
+                }
             }
 
             // Fold into the project's own transcript whether or not it is the
