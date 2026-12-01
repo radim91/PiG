@@ -71,6 +71,12 @@ struct Ui {
     usage: Rc<RefCell<Option<usage::UsageSummary>>>,
     /// Latest MCP server state, parsed from `/mcp`'s notify output.
     mcp_status: Rc<RefCell<std::collections::BTreeMap<String, pi_client::project::ServerState>>>,
+    /// Slash commands the connected project offers, from `get_commands`.
+    ///
+    /// Per-project rather than global: extensions, skills and prompt templates
+    /// can all be project-scoped, so two projects need not offer the same set.
+    /// Empty means "not known yet", which `classify` treats as "let Pi decide".
+    commands: Rc<RefCell<std::collections::HashMap<String, Vec<pi_client::rpc::CommandInfo>>>>,
 }
 
 #[derive(Clone)]
@@ -995,6 +1001,23 @@ impl Ui {
         );
     }
 
+    /// Ask a connected project which slash commands it offers.
+    ///
+    /// Per project and re-read on each connect, because extensions, skills and
+    /// prompt templates can be project-scoped and change between spawns.
+    fn refresh_commands(&self, project_id: &str) {
+        self.host
+            .borrow()
+            .send_tracked(project_id, ProjectCommand::GetCommands);
+    }
+
+    /// How Pi will treat `input` for this project.
+    fn classify_input(&self, project_id: &str, input: &str) -> pi_client::rpc::Submission {
+        let commands = self.commands.borrow();
+        let known = commands.get(project_id).map(Vec::as_slice).unwrap_or(&[]);
+        pi_client::rpc::classify(input, known)
+    }
+
     /// Switch model, then re-read what the new model supports.
     ///
     /// The level list belongs to the model, so it is re-fetched **after** the
@@ -1350,6 +1373,29 @@ impl Ui {
                 return;
             }
 
+            // What Pi will do with this text decides how it must be sent, and
+            // whether it can be sent at all. Classified before the image
+            // handling below because an extension command never reaches a
+            // model, so model capabilities are irrelevant to it.
+            let kind = ui.classify_input(&id, &text);
+
+            // Pi does not reject an unrecognised command: it forwards the
+            // literal text to the model, so `/compact` becomes a billed turn
+            // in which the model improvises instead of compaction happening
+            // (measured, pi 1.6.1). Refuse rather than let that through
+            // silently, and keep the text so it can be corrected.
+            if let pi_client::rpc::Submission::Unknown { name, builtin } = &kind {
+                let message = if *builtin {
+                    format!("/{name} only works in the Pi terminal UI, not from PiG")
+                } else {
+                    format!("No command /{name}")
+                };
+                ui.window.present(&Presentation::Toast { message });
+                session.view.set_input(&text);
+                session.view.restore_attachments(attachments);
+                return;
+            }
+
             // A text-only model silently accepts and ignores images, so PiG
             // checks the declared capability itself rather than letting an
             // attachment disappear without feedback.
@@ -1373,13 +1419,22 @@ impl Ui {
             }
 
             // A bare `prompt` during streaming is rejected by Pi, so submitting
-            // mid-run steers instead.
-            let command = ProjectCommand::submit_with_images(
+            // mid-run steers instead — except for extension commands, which Pi
+            // refuses to queue and which this routes back onto `prompt`.
+            let command = ProjectCommand::submit_classified_with_images(
                 prompt.message.clone(),
                 prompt.images,
+                &kind,
                 session.is_running(),
             );
             if ui.host.borrow().send(&id, command) {
+                // An extension command starts no run and produces no
+                // transcript entry; its output arrives as a notify. Echoing it
+                // as a user message would leave a turn that never gets a
+                // reply.
+                if kind.requires_prompt() {
+                    return;
+                }
                 session.echo_user(prompt.message);
             } else {
                 ui.window.present(&Presentation::Toast {
@@ -1565,6 +1620,7 @@ fn activate(
         picker: Rc::new(RefCell::new(model_picker::ModelPicker::new())),
         usage: Rc::new(RefCell::new(None)),
         mcp_status: Rc::new(RefCell::new(Default::default())),
+        commands: Rc::new(RefCell::new(Default::default())),
     };
 
     if registry.is_empty() {
@@ -2551,6 +2607,7 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                 if view == ProjectView::Chat {
                     ui.refresh_models(&project_id);
                     ui.refresh_mcp_status(&project_id);
+                    ui.refresh_commands(&project_id);
                     let restore = ui
                         .last_chat_index(&project_id)
                         .and_then(|idx| ui.chats.borrow().get(idx).cloned());
@@ -2758,6 +2815,20 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                         ui.refresh_model_controls(&project_id);
                     }
                     Err(e) => tracing::error!(error = %e, "cannot decode the model list"),
+                }
+            }
+
+            "get_commands" => {
+                match serde_json::from_value::<Vec<pi_client::rpc::CommandInfo>>(
+                    data.get("commands").cloned().unwrap_or_default(),
+                ) {
+                    Ok(commands) => {
+                        tracing::debug!(count = commands.len(), "slash commands available");
+                        ui.commands
+                            .borrow_mut()
+                            .insert(project_id.clone(), commands);
+                    }
+                    Err(e) => tracing::error!(error = %e, "cannot decode the command list"),
                 }
             }
 

@@ -4,6 +4,7 @@
 //! testable headlessly with fixture JSONL in and decoded values out.
 
 pub mod command;
+pub mod commands;
 pub mod event;
 pub mod extension_ui;
 pub mod framing;
@@ -14,6 +15,7 @@ pub use command::{
     Command, CommandInfo, ContextUsage, Disposition, PromptAccepted, QueueMode, Response,
     SessionState, SessionStats, StreamingBehavior, TokenTotals,
 };
+pub use commands::{classify, Submission};
 pub use event::{AssistantMessageEvent, Event};
 pub use extension_ui::{ExtensionUiRequest, ExtensionUiResponse, NotifyType};
 pub use framing::{encode_record, FramingError, JsonlDecoder};

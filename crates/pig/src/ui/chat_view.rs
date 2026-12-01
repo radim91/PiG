@@ -350,6 +350,16 @@ impl ChatView {
         taken
     }
 
+    /// Put attachments back on the strip.
+    ///
+    /// The counterpart to [`Self::take_attachments`], for a submission that
+    /// was taken apart and then refused: the user's attachments must not
+    /// disappear just because the message was not sent.
+    pub fn restore_attachments(&self, attachments: Vec<crate::attachment::Attachment>) {
+        *self.attachments.borrow_mut() = attachments;
+        refresh_strip(&self.attachments, &self.attachments_box);
+    }
+
     /// Pending attachments, without consuming them.
     pub fn attachment_count(&self) -> usize {
         self.attachments.borrow().len()

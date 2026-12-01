@@ -464,6 +464,26 @@ sidebar_scroll = 0
   fresh response supplies usage, and `contextUsage` is omitted entirely when no model or
   window is known. Both are rendered as *unknown* — never as `0%`, which would claim an
   empty context when the opposite just happened.
+- **Slash commands**: composer input starting with `/` is classified against the project's
+  `get_commands` registry before being sent (`pi-client`'s `rpc/commands.rs`).
+
+  **Measured constraint (pi 1.6.1)** — see `docs/slash-commands.md` for the probe. Pi
+  accepts three different things on the one `prompt` channel and gives the client no
+  signal telling them apart afterwards:
+  - **Extension commands** (`/mcp`) answer `disposition: "handled"`, start no run, and
+    report through a fire-and-forget `notify`. They are the one class Pi **refuses to
+    queue**: `steer` and `follow_up` both answer `Extension command "/x" cannot be
+    queued`, so run-state routing alone breaks them mid-run. They go out as `prompt` with
+    `streamingBehavior: steer`, which is accepted while idle too — one path, both states.
+  - **Skills and prompt templates** are expanded server-side into a normal run, so they
+    follow ordinary prompt/steer routing.
+  - **Anything else is not rejected.** Pi forwards the literal text to the model, so
+    `/compact` becomes a billed turn in which the model improvises instead of compaction
+    happening. PiG refuses unknown commands itself and keeps the text for correction;
+    forwarding one unchanged is the one behaviour that is silently wrong.
+
+  Command names may contain spaces (`/remote-pi daemon start`), so matching takes the
+  longest registered name.
 - **Attachments**: any file type the user picks. Drag-and-drop onto the chat, clipboard paste,
   and a file picker.
 

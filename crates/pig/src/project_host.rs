@@ -14,7 +14,9 @@ use std::sync::Arc;
 
 use pi_client::project::{ConnectionState, DeadReason};
 use pi_client::rpc::transport::{SpawnConfig, Transport, TransportEvent};
-use pi_client::rpc::{Command, Event, ExtensionUiResponse, ImageAttachment};
+use pi_client::rpc::{
+    Command, Event, ExtensionUiResponse, ImageAttachment, StreamingBehavior, Submission,
+};
 use tokio::sync::Mutex;
 use tracing::Instrument;
 
@@ -545,6 +547,14 @@ pub enum ProjectCommand {
     /// Start a run. Rejected by Pi if the agent is already streaming — use
     /// [`ProjectCommand::Steer`] or [`ProjectCommand::FollowUp`] instead.
     Prompt(String),
+    /// An extension command (`/mcp`, `/remote-pi status`).
+    ///
+    /// Sent as `prompt` with `streamingBehavior: steer` whatever the run
+    /// state, because this is the one class Pi refuses to queue: both `steer`
+    /// and `follow_up` answer `Extension command "/x" cannot be queued`
+    /// (measured, pi 1.6.1). The behaviour is accepted while idle too,
+    /// answering `disposition: "handled"`, so one path covers both states.
+    ExtensionCommand(String),
     /// A prompt carrying image attachments.
     PromptWithImages {
         message: String,
@@ -579,6 +589,9 @@ pub enum ProjectCommand {
         level: String,
     },
     GetSessionStats,
+    /// Ask which slash commands this child offers (extension commands, prompt
+    /// templates, skills). Needed before composer input can be classified.
+    GetCommands,
     SetSessionName {
         name: String,
     },
@@ -648,6 +661,30 @@ impl ProjectCommand {
         }
     }
 
+    /// As [`Self::submit_with_images`], but routed by what Pi will actually do
+    /// with the text rather than by run state alone.
+    ///
+    /// Extension commands bypass the queueing choice entirely: Pi rejects them
+    /// on `steer`/`follow_up`, so steering one mid-run — which run-state
+    /// routing alone would do — fails outright.
+    ///
+    /// Such a command also carries no attachments: it never reaches a model,
+    /// so images would be silently discarded. The caller is responsible for
+    /// not offering that combination; here the command wins and the images are
+    /// dropped rather than being sent somewhere they cannot be read.
+    pub fn submit_classified_with_images(
+        message: String,
+        images: Vec<ImageAttachment>,
+        kind: &Submission,
+        running: bool,
+    ) -> Self {
+        if kind.requires_prompt() {
+            ProjectCommand::ExtensionCommand(message)
+        } else {
+            Self::submit_with_images(message, images, running)
+        }
+    }
+
     /// Translate into the wire command.
     pub fn into_command(self) -> Command {
         match self {
@@ -655,6 +692,13 @@ impl ProjectCommand {
                 message,
                 images: Vec::new(),
                 streaming_behavior: None,
+            },
+            ProjectCommand::ExtensionCommand(message) => Command::Prompt {
+                message,
+                images: Vec::new(),
+                // Explicit even though the agent may be idle: without it, a
+                // command submitted mid-run is rejected outright.
+                streaming_behavior: Some(StreamingBehavior::Steer),
             },
             ProjectCommand::PromptWithImages { message, images } => Command::Prompt {
                 message,
@@ -688,6 +732,7 @@ impl ProjectCommand {
             ProjectCommand::GetAvailableThinkingLevels => Command::GetAvailableThinkingLevels,
             ProjectCommand::SetThinkingLevel { level } => Command::SetThinkingLevel { level },
             ProjectCommand::GetSessionStats => Command::GetSessionStats,
+            ProjectCommand::GetCommands => Command::GetCommands,
             ProjectCommand::SetSessionName { name } => Command::SetSessionName { name },
             ProjectCommand::GetForkMessages => Command::GetForkMessages,
             ProjectCommand::Fork { entry_id } => Command::Fork { entry_id },
@@ -883,6 +928,78 @@ mod tests {
             ProjectCommand::submit("x".into(), true),
             ProjectCommand::Steer(_)
         ));
+    }
+
+    #[test]
+    fn extension_commands_never_steer() {
+        // Measured against pi 1.6.1: `steer` and `follow_up` both reject an
+        // extension command with `Extension command "/mcp" cannot be queued`.
+        // Routing by run state alone therefore breaks `/mcp` mid-run, which is
+        // exactly the defect this guards.
+        let kind = Submission::ExtensionCommand { name: "mcp".into() };
+        for running in [false, true] {
+            match ProjectCommand::submit_classified_with_images(
+                "/mcp".into(),
+                vec![],
+                &kind,
+                running,
+            )
+            .into_command()
+            {
+                Command::Prompt {
+                    message,
+                    streaming_behavior,
+                    ..
+                } => {
+                    assert_eq!(message, "/mcp");
+                    // Explicit even when idle: pi accepts it either way and
+                    // answers `handled`, so one path covers both states.
+                    assert_eq!(streaming_behavior, Some(StreamingBehavior::Steer));
+                }
+                other => panic!("running={running}: unexpected {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_and_chat_submissions_keep_run_state_routing() {
+        // Skills and prompt templates are expanded into a normal run, so they
+        // queue like any other message.
+        let kind = Submission::Expanded {
+            name: "fix-tests".into(),
+        };
+        assert!(matches!(
+            ProjectCommand::submit_classified_with_images("/fix-tests".into(), vec![], &kind, true),
+            ProjectCommand::Steer(_)
+        ));
+        assert!(matches!(
+            ProjectCommand::submit_classified_with_images(
+                "hi".into(),
+                vec![],
+                &Submission::Chat,
+                false
+            ),
+            ProjectCommand::Prompt(_)
+        ));
+    }
+
+    #[test]
+    fn an_extension_command_drops_images_rather_than_sending_them_nowhere() {
+        // An extension command never reaches a model, so images cannot be
+        // read; they must not be smuggled onto a command that ignores them.
+        let kind = Submission::ExtensionCommand { name: "mcp".into() };
+        let image = ImageAttachment::new("Zm9v", "image/png");
+        match ProjectCommand::submit_classified_with_images(
+            "/mcp".into(),
+            vec![image],
+            &kind,
+            false,
+        )
+        .into_command()
+        {
+            Command::Prompt { images, .. } => assert!(images.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use pi_client::rpc::transport::{SpawnConfig, Transport, TransportEvent};
-use pi_client::rpc::{Command, SessionState};
+use pi_client::rpc::{Command, CommandInfo, SessionState, StreamingBehavior};
 
 /// Resolve `pi`, or return `None` so the test can skip rather than fail on a
 /// machine without it.
@@ -293,6 +293,125 @@ async fn prompt_runs_until_agent_settled() {
 
         assert!(settled, "run must reach agent_settled");
         assert!(agent_ends >= 1, "a real run emits at least one agent_end");
+        transport
+    })
+    .await;
+}
+
+/// The protocol facts the composer's command routing depends on.
+///
+/// Both are invisible to fixture replay and neither is stated in
+/// `docs/pi-rpc/`, so they are pinned against a real child: if a future `pi`
+/// changes either, PiG's routing silently becomes wrong rather than failing
+/// loudly. See `docs/slash-commands.md`.
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_commands_cannot_be_queued_but_prompt_accepts_them() {
+    require_pi!();
+    let sandbox = Sandbox::new();
+
+    with_pi(sandbox.config(), |mut transport, mut events| async move {
+        // Drain events: an extension command reports through a notify, and a
+        // consumer that never reads stops the reader (see
+        // `dropping_the_event_receiver_disconnects_waiters_instead_of_hanging`).
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+        // Pick a real extension command from this machine's registry rather
+        // than hardcoding one: the set depends on installed extensions.
+        let data = transport
+            .call(&Command::GetCommands)
+            .await
+            .expect("get_commands");
+        let commands: Vec<CommandInfo> =
+            serde_json::from_value(data["commands"].clone()).expect("decodes CommandInfo");
+        let Some(extension) = commands
+            .iter()
+            .find(|c| c.source.as_deref() == Some("extension"))
+        else {
+            eprintln!("skipping: no extension commands registered on this machine");
+            return transport;
+        };
+        let invocation = format!("/{}", extension.name);
+
+        // 1. Queueing an extension command is refused, so routing by run state
+        //    alone breaks every such command submitted mid-run.
+        for queued in [
+            Command::Steer {
+                message: invocation.clone(),
+                images: vec![],
+            },
+            Command::FollowUp {
+                message: invocation.clone(),
+                images: vec![],
+            },
+        ] {
+            let err = transport
+                .call(&queued)
+                .await
+                .expect_err("pi must refuse to queue an extension command");
+            assert!(
+                err.to_string().contains("cannot be queued"),
+                "unexpected rejection: {err}"
+            );
+        }
+
+        // 2. `prompt` with an explicit steer behaviour is accepted even while
+        //    idle, which is what lets one code path serve both run states.
+        //
+        //    Executing one means running whatever that extension does, so this
+        //    half is limited to `/mcp`: it is pi's own, it only reports state,
+        //    and it answers immediately. A bare `/remote-pi`, for instance,
+        //    joins a mesh and does not return promptly.
+        let Some(safe) = commands.iter().find(|c| c.name == "mcp") else {
+            eprintln!("skipping execution half: /mcp is not registered");
+            return transport;
+        };
+
+        let data = transport
+            .call(&Command::Prompt {
+                message: format!("/{}", safe.name),
+                images: vec![],
+                streaming_behavior: Some(StreamingBehavior::Steer),
+            })
+            .await
+            .expect("prompt+steer accepts an extension command while idle");
+        assert_eq!(
+            data["disposition"].as_str(),
+            Some("handled"),
+            "an extension command must be handled without starting a run"
+        );
+
+        transport
+    })
+    .await;
+}
+
+/// An unregistered command is **not** rejected: pi forwards the literal text to
+/// the model. This is why PiG classifies input before sending instead of
+/// relying on an error that never comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_slash_command_is_sent_to_the_model_as_prose() {
+    require_pi!();
+    let sandbox = Sandbox::new();
+
+    with_pi(sandbox.config(), |mut transport, mut events| async move {
+        // A real run streams events; see the sibling test for why a consumer
+        // that stops reading strands later requests.
+        tokio::spawn(async move { while events.recv().await.is_some() {} });
+
+        let data = transport
+            .call(&Command::Prompt {
+                message: "/definitely-not-a-command-xyz".into(),
+                images: vec![],
+                streaming_behavior: None,
+            })
+            .await
+            .expect("pi accepts an unknown command instead of rejecting it");
+        assert_eq!(
+            data["disposition"].as_str(),
+            Some("started"),
+            "an unknown command starts a real run rather than failing"
+        );
+
+        let _ = transport.call(&Command::Abort).await;
         transport
     })
     .await;
