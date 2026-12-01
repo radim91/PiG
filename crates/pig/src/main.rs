@@ -9,6 +9,7 @@ mod branching;
 mod chat_list;
 mod compaction;
 mod conversation;
+mod export;
 mod logging;
 mod model_picker;
 mod permissions;
@@ -32,6 +33,16 @@ use crate::project_host::{ProjectCommand, ProjectHost, UiMessage};
 use crate::runtime::RuntimeHandle;
 use crate::session_ui::SessionRegistry;
 use crate::ui::MainWindow;
+
+/// Print a line the self-test driver can assert on.
+///
+/// Silent in normal runs; the driver has no other way to observe an outcome
+/// that only ever becomes a transient toast.
+fn eprintln_selftest(message: &str) {
+    if std::env::var_os("PIG_SELFTEST").is_some() {
+        eprintln!("SELFTEST: {message}");
+    }
+}
 
 /// Everything the UI thread shares between callbacks.
 #[derive(Clone)]
@@ -172,6 +183,106 @@ impl Ui {
         }
     }
 
+    /// Export the open chat to HTML, asking where to put it.
+    ///
+    /// The path is always chosen by the user: `export_html` without one writes
+    /// into the child's cwd, which is the user's project directory, and PiG
+    /// writes no files there (AGENTS.md § Storage).
+    fn export_chat(&self, project_id: &str) {
+        let title = self
+            .chats
+            .borrow()
+            .entries
+            .iter()
+            .find(|e| {
+                Some(&e.path)
+                    == self
+                        .sessions
+                        .get(project_id)
+                        .and_then(|s| s.session_path.borrow().clone())
+                        .as_ref()
+            })
+            .map(|e| e.title.clone())
+            .unwrap_or_else(|| "chat".to_string());
+
+        let ui = self.clone();
+        let id = project_id.to_string();
+
+        // The self-test writes to a fixed path rather than driving a native
+        // file chooser, which cannot be scripted.
+        if let Ok(path) = std::env::var("PIG_SELFTEST_EXPORT") {
+            eprintln!("SELFTEST: exporting to {path}");
+            ui.host.borrow().send_tracked(
+                &id,
+                ProjectCommand::ExportHtml {
+                    output_path: path.into(),
+                },
+            );
+            return;
+        }
+
+        let dialog = gtk::FileDialog::builder()
+            .title("Export Chat")
+            .initial_name(export::suggested_filename(&title))
+            .modal(true)
+            .build();
+
+        dialog.save(
+            Some(&self.window.window),
+            gtk::gio::Cancellable::NONE,
+            move |result| match result {
+                Ok(file) => {
+                    let Some(path) = file.path() else { return };
+                    if !ui
+                        .host
+                        .borrow()
+                        .send_tracked(&id, ProjectCommand::ExportHtml { output_path: path })
+                    {
+                        ui.window.present(&Presentation::Toast {
+                            message: "Not connected to Pi".into(),
+                        });
+                    }
+                }
+                Err(e) => tracing::debug!(error = %e, "export dialog dismissed"),
+            },
+        );
+    }
+
+    /// Report what an export did.
+    fn report_export(&self, outcome: export::ExportOutcome) {
+        use export::ExportOutcome;
+        match outcome {
+            ExportOutcome::Written(path) => {
+                tracing::info!(path = %path.display(), "exported chat");
+                eprintln_selftest(&format!("export outcome = Written({})", path.display()));
+                self.window.present(&Presentation::Toast {
+                    message: format!(
+                        "Exported to {}",
+                        path.file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.to_string_lossy().into_owned())
+                    ),
+                });
+            }
+            // Like compaction's refusal, an ordinary situation Pi reports as
+            // a command error.
+            ExportOutcome::NothingToExport => {
+                tracing::info!("nothing to export yet");
+                eprintln_selftest("export outcome = NothingToExport");
+                self.window.present(&Presentation::Toast {
+                    message: "Nothing to export yet — send a message first".into(),
+                });
+            }
+            ExportOutcome::Failed(message) => {
+                tracing::error!(message, "export failed");
+                eprintln_selftest(&format!("export outcome = Failed({message})"));
+                self.window.present(&Presentation::Toast {
+                    message: format!("Export failed: {message}"),
+                });
+            }
+        }
+    }
+
     /// Compact the open chat's context, then refresh the usage display.
     fn compact_chat(&self, project_id: &str) {
         tracing::info!(project_id, "compacting context");
@@ -194,7 +305,7 @@ impl Ui {
         use compaction::CompactionOutcome;
         match outcome {
             CompactionOutcome::Compacted(result) => {
-                eprintln!("SELFTEST: compaction outcome = {}", result.label());
+                eprintln_selftest(&format!("compaction outcome = {}", result.label()));
                 tracing::info!(
                     saved = ?result.tokens_saved(),
                     "compacted context"
@@ -204,14 +315,14 @@ impl Ui {
                 });
             }
             CompactionOutcome::NothingToCompact => {
-                eprintln!("SELFTEST: compaction outcome = NothingToCompact");
+                eprintln_selftest("compaction outcome = NothingToCompact");
                 tracing::info!("nothing to compact yet");
                 self.window.present(&Presentation::Toast {
                     message: "Nothing to compact yet — this chat is still small".into(),
                 });
             }
             CompactionOutcome::Failed(message) => {
-                eprintln!("SELFTEST: compaction outcome = Failed({message})");
+                eprintln_selftest(&format!("compaction outcome = Failed({message})"));
                 tracing::error!(message, "compaction failed");
                 self.window.present(&Presentation::Toast {
                     message: format!("Compaction failed: {message}"),
@@ -1571,6 +1682,19 @@ fn activate(
     ));
     app.add_action(&new_chat);
 
+    let export = gtk::gio::SimpleAction::new("export-chat", None);
+    export.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let Some(project_id) = ui.current.borrow().clone() else {
+                return;
+            };
+            ui.export_chat(&project_id);
+        }
+    ));
+    app.add_action(&export);
+
     let compact = gtk::gio::SimpleAction::new("compact", None);
     compact.connect_activate(glib::clone!(
         #[strong]
@@ -1971,6 +2095,30 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     .as_ref()
                     .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
             );
+        }
+
+        if let Ok(path) = std::env::var("PIG_SELFTEST_EXPORT") {
+            // Exporting before any prompt exercises Pi's "nothing to export"
+            // refusal; the driver normally prompts first.
+            if std::env::var_os("PIG_SELFTEST_EXPORT_EMPTY").is_some() {
+                ui.host
+                    .borrow()
+                    .send_tracked(&project.id, ProjectCommand::NewSession);
+                for _ in 0..20 {
+                    tick().await;
+                }
+            }
+            ui.export_chat(&project.id);
+            for _ in 0..60 {
+                tick().await;
+            }
+            eprintln!(
+                "SELFTEST: export file exists={} size={}",
+                std::path::Path::new(&path).exists(),
+                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            );
+            app.quit();
+            return;
         }
 
         if std::env::var_os("PIG_SELFTEST_COMPACT").is_some() {
@@ -2394,6 +2542,11 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                 ));
             }
 
+            "export_html" => match export::parse_path(&data) {
+                Some(path) => ui.report_export(export::ExportOutcome::Written(path)),
+                None => tracing::warn!("export response carried no path"),
+            },
+
             "get_fork_messages" => {
                 let points = branching::parse_fork_points(&data);
                 ui.show_fork_picker(&project_id, points);
@@ -2518,6 +2671,20 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
         // Pi reports "nothing to compact" as a failed command even though it
         // is an ordinary outcome, so it is classified rather than shown as an
         // error.
+        // Pi reports "nothing to export" as a failed command even though it is
+        // an ordinary outcome, the same as compaction's refusal.
+        UiMessage::CommandFailed {
+            project_id,
+            command: "export_html",
+            error,
+        } => {
+            if ui.is_current(&project_id) {
+                ui.report_export(export::classify_error(&error));
+            } else {
+                tracing::info!(project_id = %project_id, error, "export result");
+            }
+        }
+
         UiMessage::CommandFailed {
             project_id,
             command: "compact",

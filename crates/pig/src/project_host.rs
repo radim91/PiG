@@ -595,6 +595,13 @@ pub enum ProjectCommand {
     SetAutoCompaction {
         enabled: bool,
     },
+    /// Export the open chat to HTML.
+    ///
+    /// The path is always explicit: without one, Pi writes into the child's
+    /// cwd, which is the user's project directory.
+    ExportHtml {
+        output_path: PathBuf,
+    },
 }
 
 /// Whether a `switch_session` / `new_session` / `fork` / `clone` response says
@@ -689,6 +696,9 @@ impl ProjectCommand {
                 custom_instructions: None,
             },
             ProjectCommand::SetAutoCompaction { enabled } => Command::SetAutoCompaction { enabled },
+            ProjectCommand::ExportHtml { output_path } => Command::ExportHtml {
+                output_path: Some(output_path.to_string_lossy().into_owned()),
+            },
         }
     }
 }
@@ -1000,6 +1010,16 @@ mod tests {
         assert_eq!(
             ProjectCommand::SetAutoCompaction { enabled: false }.into_command(),
             Command::SetAutoCompaction { enabled: false }
+        );
+        // Always explicit: an absent path makes Pi write into the project.
+        assert_eq!(
+            ProjectCommand::ExportHtml {
+                output_path: "/home/u/chat.html".into()
+            }
+            .into_command(),
+            Command::ExportHtml {
+                output_path: Some("/home/u/chat.html".into())
+            }
         );
         assert_eq!(
             ProjectCommand::SetThinkingLevel {

@@ -545,6 +545,10 @@ sidebar_scroll = 0
 
 - Never write to `~/.pi/agent/sessions/` directly — including deleting files there. See
   Sessions for why chat deletion is archiving instead.
+- `export_html` must always be sent with an explicit `outputPath`. Without one Pi writes
+  `pi-session-<timestamp>_<id>.html` into the child's cwd, which is the user's project
+  directory — measured against pi 1.6.1, and contrary to "PiG writes no files into the
+  project".
 - Never parse Pi stdout with a generic line reader.
 - Every long-running operation is cancellable from the UI.
 - Errors from Pi (`success: false`, process exit, malformed record) surface as user-visible,
