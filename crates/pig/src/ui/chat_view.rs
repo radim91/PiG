@@ -19,14 +19,26 @@ const COMPOSER_LINE_HEIGHT: i32 = 34;
 /// Lines the composer grows to before it starts scrolling.
 const COMPOSER_MAX_LINES: i32 = 8;
 
+/// How far from the bottom the transcript must be before the jump-to-bottom
+/// button appears, in pixels.
+///
+/// Not zero: after a layout pass the adjustment settles a fraction short of
+/// `upper - page_size`, so an equality test would leave the button showing
+/// even when already at the end.
+const SCROLL_BUTTON_THRESHOLD: f64 = 64.0;
+
 /// Transcript + composer for one chat.
 pub struct ChatView {
     pub root: gtk::Box,
     list: gtk::Box,
     scroller: gtk::ScrolledWindow,
+    /// Floating jump-to-bottom, visible only when scrolled away from the end.
+    scroll_down_button: gtk::Button,
     entry: gtk::TextView,
     send_button: gtk::Button,
     stop_button: gtk::Button,
+    /// Interrupts a running shell command, leaving the run itself alive.
+    stop_tool_button: gtk::Button,
     attach_button: gtk::Button,
     attachments_box: gtk::Box,
     /// Model and reasoning controls, under the composer.
@@ -126,6 +138,17 @@ impl ChatView {
             .css_classes(["destructive-action", "circular"])
             .build();
 
+        // Shown only while a shell command is executing. Flat rather than
+        // destructive: it interrupts one command and lets the agent carry on,
+        // which is the milder of the two stops sitting side by side.
+        let stop_tool_button = gtk::Button::builder()
+            .icon_name("edit-delete-symbolic")
+            .tooltip_text("Stop the running command")
+            .valign(gtk::Align::Center)
+            .visible(false)
+            .css_classes(["circular", "flat"])
+            .build();
+
         let attach_button = gtk::Button::builder()
             .icon_name("mail-attachment-symbolic")
             .tooltip_text("Attach files")
@@ -182,6 +205,7 @@ impl ChatView {
         controls.append(&controls_spacer);
         controls.append(&model_button);
         controls.append(&thinking_button);
+        controls.append(&stop_tool_button);
         controls.append(&stop_button);
         controls.append(&send_button);
 
@@ -239,13 +263,60 @@ impl ChatView {
             .visible(false)
             .build();
 
+        // Jump-to-bottom, floating over the transcript's lower edge.
+        //
+        // Shown only when scrolled away from the bottom: a button that is
+        // always there would cover content to say nothing. Overlaid rather
+        // than packed into the column so appearing and disappearing never
+        // reflows the transcript under the pointer.
+        let scroll_down_button = gtk::Button::builder()
+            .icon_name("go-bottom-symbolic")
+            .tooltip_text("Scroll to latest")
+            .halign(gtk::Align::Center)
+            .valign(gtk::Align::End)
+            .margin_bottom(12)
+            .visible(false)
+            .css_classes(["circular", "osd"])
+            .build();
+
+        let transcript = gtk::Overlay::builder().child(&scroller).build();
+        transcript.add_overlay(&scroll_down_button);
+
+        // Track how far the transcript is from its end, and reveal the button
+        // only when there is somewhere to jump to.
+        {
+            let adj = scroller.vadjustment();
+            let button = scroll_down_button.clone();
+            let update = move |adj: &gtk::Adjustment| {
+                // A tolerance, not equality: the adjustment lands a fraction
+                // short of `upper` after a layout pass, which would leave the
+                // button up permanently at the true bottom.
+                let distance = adj.upper() - adj.page_size() - adj.value();
+                button.set_visible(distance > SCROLL_BUTTON_THRESHOLD);
+            };
+            adj.connect_value_changed({
+                let update = update.clone();
+                move |adj| update(adj)
+            });
+            // Also on content growth: a streaming reply moves the bottom away
+            // from a user who is reading history, without them scrolling.
+            adj.connect_changed(move |adj| update(adj));
+        }
+
+        {
+            let adj = scroller.vadjustment();
+            scroll_down_button.connect_clicked(move |_| {
+                adj.set_value(adj.upper() - adj.page_size());
+            });
+        }
+
         // Full width: the composer is the primary input, and a narrow column
         // wastes the window. Only the transcript is clamped, for readable
         // line length; the composer spans the whole container.
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.set_hexpand(true);
         root.set_vexpand(true);
-        root.append(&scroller);
+        root.append(&transcript);
         root.append(&attachments_box);
         root.append(&composer);
 
@@ -253,9 +324,11 @@ impl ChatView {
             root,
             list,
             scroller,
+            scroll_down_button,
             entry,
             send_button,
             stop_button,
+            stop_tool_button,
             attach_button,
             attachments_box,
             model_button,
@@ -662,6 +735,16 @@ impl ChatView {
         self.stop_button.connect_clicked(move |_| f());
     }
 
+    /// Run `f` when the user asks to interrupt the running shell command.
+    pub fn connect_stop_tool<F: Fn() + 'static>(&self, f: F) {
+        self.stop_tool_button.connect_clicked(move |_| f());
+    }
+
+    /// Whether the interrupt-command button is offered.
+    pub fn stop_tool_visible(&self) -> bool {
+        self.stop_tool_button.is_visible()
+    }
+
     pub fn focus_input(&self) {
         self.entry.grab_focus();
     }
@@ -718,6 +801,12 @@ impl ChatView {
     fn update_run_state(&self, conversation: &Conversation) {
         let running = conversation.is_running();
         self.stop_button.set_visible(running);
+        // A separate control, not a mode of Stop: aborting the run and
+        // interrupting one shell command are different outcomes, and a button
+        // that silently changed meaning would make the destructive one
+        // reachable by muscle memory.
+        self.stop_tool_button
+            .set_visible(conversation.running_bash());
         self.send_button
             .set_tooltip_text(Some(if running { "Steer" } else { "Send" }));
 
@@ -734,12 +823,46 @@ impl ChatView {
         }
     }
 
+    /// Whether the jump-to-bottom button is currently offered.
+    pub fn scroll_button_visible(&self) -> bool {
+        self.scroll_down_button.is_visible()
+    }
+
+    /// Scroll the transcript, for the self-test (no pointer to drag with).
+    pub fn scroll_to(&self, value: f64) {
+        self.scroller.vadjustment().set_value(value);
+    }
+
+    /// The transcript's scroll extent, as `(value, upper - page_size)`.
+    pub fn scroll_position(&self) -> (f64, f64) {
+        let adj = self.scroller.vadjustment();
+        (adj.value(), adj.upper() - adj.page_size())
+    }
+
     fn scroll_to_bottom(&self) {
         // Defer: the new row has no allocation until the next layout pass, so
         // scrolling now would land short of the true bottom.
+        //
+        // One pass is not always enough. A row whose height depends on its own
+        // content — a wrapped label, an expander — is measured after the first
+        // allocation, which raises `upper` again; a single deferred scroll then
+        // lands short. Measured on a long transcript: 84px short, enough to
+        // leave the jump-to-bottom button showing when already at the end.
+        //
+        // So re-assert until the value stops moving, bounded so a transcript
+        // that keeps growing cannot spin here.
         let adj = self.scroller.vadjustment();
-        glib::idle_add_local_once(move || {
-            adj.set_value(adj.upper() - adj.page_size());
+        let attempts = std::cell::Cell::new(0u8);
+        glib::idle_add_local(move || {
+            let target = adj.upper() - adj.page_size();
+            let settled = (adj.value() - target).abs() < 1.0;
+            adj.set_value(target);
+            attempts.set(attempts.get() + 1);
+            if settled || attempts.get() >= 4 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
         });
     }
 }

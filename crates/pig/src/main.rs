@@ -1519,6 +1519,15 @@ impl Ui {
             ui.host.borrow().send(&id, ProjectCommand::Abort);
         });
 
+        // Interrupting a shell command leaves the run alive, so the agent can
+        // react to the interruption instead of the whole turn disappearing.
+        let ui = self.clone();
+        let id = project_id.to_string();
+        session.view.connect_stop_tool(move || {
+            tracing::info!(project_id = %id, "aborting the running command");
+            ui.host.borrow().send(&id, ProjectCommand::AbortBash);
+        });
+
         session.view.connect_attach(&self.window.window);
     }
 }
@@ -2200,6 +2209,44 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            // Jump-to-bottom: offered only when there is somewhere to jump to.
+            {
+                // Let the deferred scroll settle before measuring; the
+                // transcript's height is still being resolved right after a
+                // rebuild.
+                for _ in 0..30 {
+                    tick().await;
+                }
+                // Scroll explicitly to the end first: the self-test runs
+                // against a live session, so a streaming reply keeps moving
+                // the bottom away on its own.
+                let (_, max) = session.view.scroll_position();
+                session.view.scroll_to(max);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                let (value, max) = session.view.scroll_position();
+                eprintln!(
+                    "SELFTEST: scroll at_bottom value={value:.0} max={max:.0} button={}",
+                    session.view.scroll_button_visible()
+                );
+                session.view.scroll_to(0.0);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: scroll at_top button={}",
+                    session.view.scroll_button_visible()
+                );
+                session.view.scroll_to(max);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: scroll back_to_bottom button={}",
+                    session.view.scroll_button_visible()
+                );
+            }
             // Every slash command PiG claims to handle must map to an action
             // the app really registered: `activate_action` on an unknown name
             // does nothing at all, so a rename would silently turn the command
@@ -2418,6 +2465,86 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 std::path::Path::new(&path).exists(),
                 std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
             );
+            app.quit();
+            return;
+        }
+
+        // The interrupt-command button must track a running shell command.
+        //
+        // Whether abort_bash actually stops it is proved against a real child
+        // in `live_pi.rs`; what cannot be tested there is the UI predicate, so
+        // that is what this drives, using the conversation events directly
+        // rather than hoping a model decides to call the tool.
+        if std::env::var_os("PIG_SELFTEST_STOP_TOOL").is_some() {
+            use pi_client::rpc::Event;
+
+            let session = ui.sessions.get_or_create(&project.id);
+            eprintln!(
+                "SELFTEST: stop_tool idle visible={}",
+                session.view.stop_tool_visible()
+            );
+
+            let start = |name: &str| Event::ToolExecutionStart {
+                tool_call_id: "c-selftest".into(),
+                tool_name: name.into(),
+                args: serde_json::json!({"command": "sleep 30"}),
+            };
+
+            // A tool call must exist before its execution status can attach
+            // to anything, exactly as it does in a real stream.
+            let declare = |name: &str| Event::MessageUpdate {
+                usage: Default::default(),
+                assistant_message_event: serde_json::from_value(serde_json::json!({
+                    "type": "toolcall_end",
+                    "contentIndex": 0,
+                    "toolCall": {"id": "c-selftest", "name": name, "arguments": {}}
+                }))
+                .expect("toolcall_end decodes"),
+            };
+
+            session.apply(&Event::AgentStart);
+            session.apply(&Event::MessageStart {
+                message: serde_json::from_value(serde_json::json!({
+                    "role": "assistant", "content": []
+                }))
+                .expect("assistant message decodes"),
+            });
+            session.apply(&declare("bash"));
+            session.apply(&start("bash"));
+            for _ in 0..5 {
+                tick().await;
+            }
+            eprintln!(
+                "SELFTEST: stop_tool bash_running visible={}",
+                session.view.stop_tool_visible()
+            );
+
+            session.apply(&Event::ToolExecutionEnd {
+                tool_call_id: "c-selftest".into(),
+                tool_name: "bash".into(),
+                result: serde_json::json!({"content": [{"type": "text", "text": "x"}]}),
+                is_error: false,
+                duration_ms: Some(1),
+            });
+            for _ in 0..5 {
+                tick().await;
+            }
+            eprintln!(
+                "SELFTEST: stop_tool bash_finished visible={}",
+                session.view.stop_tool_visible()
+            );
+
+            // A non-bash tool has no separate abort, so it must not offer one.
+            session.apply(&declare("read"));
+            session.apply(&start("read"));
+            for _ in 0..5 {
+                tick().await;
+            }
+            eprintln!(
+                "SELFTEST: stop_tool read_running visible={}",
+                session.view.stop_tool_visible()
+            );
+
             app.quit();
             return;
         }

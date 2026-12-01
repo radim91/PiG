@@ -529,6 +529,9 @@ sidebar_scroll = 0
     machine-readable server state RPC exposes.
   - `login`, `logout` and `reconnect` are reachable as `/mcp <verb> <server>`.
     Enable/disable and exposure changes are **TUI-only** and cannot be offered.
+    Re-measured against pi 1.6.1: `/mcp enable|disable|toggle|on <server>` all answer
+    with the same usage string listing only `login`, `logout` and `reconnect`, so a
+    toggle in the sidebar is not implementable — it could only lie.
   - MCP *tools*, unlike servers, are fully structured via `pi.getAllTools()`, including
     real `annotations` (built-ins declare none). Server identity is recoverable from the
     `mcp__<server>__<tool>` naming rule.
@@ -592,7 +595,15 @@ sidebar_scroll = 0
   directory — measured against pi 1.6.1, and contrary to "PiG writes no files into the
   project".
 - Never parse Pi stdout with a generic line reader.
-- Every long-running operation is cancellable from the UI.
+- Every long-running operation is cancellable from the UI. `abort` ends the whole run;
+  `abort_bash` interrupts just the running shell command and is the only per-tool
+  interrupt pi exposes, so the two are separate controls rather than one button that
+  changes meaning.
+- A command must be able to reach the child while another is still in flight. The
+  transport serializes only its own stdin write and correlates responses by id;
+  wrapping it in an outer mutex reintroduces head-of-line blocking and makes
+  `abort_bash` unreachable, since the lock holder is the `bash` it exists to interrupt
+  (measured: the abort waited out the command's full 20s).
 - Errors from Pi (`success: false`, process exit, malformed record) surface as user-visible,
   actionable messages — never a silent swallow. See Error handling & logging for the
   mechanism (event bus, severity mapping).

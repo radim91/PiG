@@ -164,6 +164,28 @@ impl Conversation {
         self.running
     }
 
+    /// Name of a tool currently executing, if any.
+    ///
+    /// Searched from the end: a long-running tool is in the newest turn, and
+    /// an older `Running` status can only be a call whose end event never
+    /// arrived.
+    pub fn running_tool(&self) -> Option<&str> {
+        self.turns.iter().rev().find_map(|turn| {
+            turn.tool_calls()
+                .find(|tc| tc.status == ToolStatus::Running)
+                .map(|tc| tc.name.as_str())
+        })
+    }
+
+    /// Whether a running tool is one `abort_bash` can interrupt.
+    ///
+    /// `abort` ends the agent's whole turn; `abort_bash` targets the shell
+    /// command specifically, which is the only tool pi exposes a separate
+    /// abort for.
+    pub fn running_bash(&self) -> bool {
+        self.running_tool() == Some("bash")
+    }
+
     pub fn queued(&self) -> &[String] {
         &self.queued
     }
@@ -887,6 +909,51 @@ mod tests {
         assert_eq!(blocks[1], Block::Text("answer".into()));
         // Thinking must not leak into the visible text.
         assert_eq!(c.turns()[0].text(), "answer");
+    }
+
+    #[test]
+    fn a_running_bash_is_reported_until_it_ends() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"toolcall_start","contentIndex":0,"id":"c1","toolName":"bash"}})));
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"toolcall_end","contentIndex":0,
+             "toolCall":{"id":"c1","name":"bash","arguments":{"command":"sleep 30"}}}})));
+
+        // Streaming the call is not running it: nothing to abort yet.
+        assert!(!c.running_bash());
+
+        c.apply(&ev(
+            json!({"type":"tool_execution_start","toolCallId":"c1","toolName":"bash"}),
+        ));
+        assert_eq!(c.running_tool(), Some("bash"));
+        assert!(c.running_bash());
+
+        c.apply(&ev(
+            json!({"type":"tool_execution_end","toolCallId":"c1","toolName":"bash",
+            "result":{"content":[{"type":"text","text":"out"}]},"isError":false}),
+        ));
+        assert!(!c.running_bash(), "a finished command is not abortable");
+    }
+
+    #[test]
+    fn a_running_non_bash_tool_is_not_bash_abortable() {
+        // `abort_bash` targets the shell specifically; other tools have no
+        // separate abort, so offering one would promise what pi cannot do.
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"toolcall_start","contentIndex":0,"id":"c1","toolName":"read"}})));
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"toolcall_end","contentIndex":0,
+             "toolCall":{"id":"c1","name":"read","arguments":{}}}})));
+        c.apply(&ev(
+            json!({"type":"tool_execution_start","toolCallId":"c1","toolName":"read"}),
+        ));
+
+        assert_eq!(c.running_tool(), Some("read"));
+        assert!(!c.running_bash());
     }
 
     #[test]
