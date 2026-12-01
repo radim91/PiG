@@ -370,10 +370,17 @@ impl MainWindow {
                 .iter()
                 .find(|c| c.starts_with("pig-accent-"))
             {
+                let at = |w: Option<gtk::Widget>| {
+                    w.and_then(|w| w.compute_bounds(&self.sidebar_list))
+                        .map(|b| b.x())
+                        .unwrap_or(-1.0)
+                };
                 return format!(
-                    "{class} width={} height={}",
+                    "{class} width={} height={} bar_x={:.0} icon_x={:.0}",
                     widget.width(),
-                    widget.height()
+                    widget.height(),
+                    at(Some(widget.clone())),
+                    at(widget.next_sibling())
                 );
             }
             let mut child = widget.first_child();
@@ -608,16 +615,26 @@ pub fn project_row(
 
     // A colour bar down the leading edge: several projects are often checkouts
     // of the same tree, where name and path look alike at a glance.
-    // An explicit height: a prefix widget in an AdwActionRow is centred, not
-    // filled, so `valign(Fill)` leaves it zero-height and invisible.
+    //
+    // An explicit height, because a prefix widget in an AdwActionRow is
+    // centred rather than filled, so `valign(Fill)` leaves it zero-height.
     let bar = gtk::Box::builder()
         .width_request(4)
         .height_request(28)
         .valign(gtk::Align::Center)
         .css_classes([accent_css_class(accent)])
         .build();
-    row.add_prefix(&bar);
-    row.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));
+
+    // Both go in one prefix box rather than two `add_prefix` calls: successive
+    // prefixes are prepended, which put the icon to the left of the bar. A
+    // single container makes the order explicit.
+    let prefix = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .build();
+    prefix.append(&bar);
+    prefix.append(&gtk::Image::from_icon_name("folder-symbolic"));
+    row.add_prefix(&prefix);
     row
 }
 
