@@ -1,5 +1,6 @@
 //! Projects: the registry, permission policy, and per-project child lifecycle.
 
+pub mod accent;
 pub mod connection;
 pub mod mcp;
 pub mod permission_request;
@@ -7,6 +8,7 @@ pub mod policy;
 pub mod registry;
 pub mod trust;
 
+pub use accent::Accent;
 pub use connection::{ConnectionState, DeadReason, ErrorEvent, Severity};
 pub use mcp::{McpConfig, McpServer, ServerConfig, ServerState};
 pub use permission_request::{choice, PermissionDecision, PermissionRequest, PERMISSION_MARKER};

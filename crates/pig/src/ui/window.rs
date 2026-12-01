@@ -351,6 +351,40 @@ impl MainWindow {
         self.banner.emit_by_name::<()>("button-clicked", &[]);
     }
 
+    /// The accent bar's class and width on the first project row, for layout
+    /// checks (this session has no screenshot tooling).
+    pub fn accent_bar_report(&self) -> String {
+        let Some(row) = self.sidebar_list.row_at_index(0) else {
+            return "no project rows".into();
+        };
+        // Breadth-first, and skipping popovers: the colour picker's swatches
+        // carry the same classes but are never realized, so a depth-first walk
+        // finds one of those instead of the row's own bar.
+        let mut queue = std::collections::VecDeque::from([row.upcast::<gtk::Widget>()]);
+        while let Some(widget) = queue.pop_front() {
+            if widget.is::<gtk::Popover>() || widget.is::<gtk::MenuButton>() {
+                continue;
+            }
+            if let Some(class) = widget
+                .css_classes()
+                .iter()
+                .find(|c| c.starts_with("pig-accent-"))
+            {
+                return format!(
+                    "{class} width={} height={}",
+                    widget.width(),
+                    widget.height()
+                );
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                queue.push_back(c.clone());
+                child = c.next_sibling();
+            }
+        }
+        "no accent bar found".into()
+    }
+
     /// Show the archived-chats button only when there is something archived.
     pub fn set_archive_visible(&self, visible: bool) {
         self.archive_button.set_visible(visible);
@@ -381,15 +415,29 @@ impl MainWindow {
     ///
     /// `on_remove` receives the row index of a project the user asked to
     /// remove; the caller maps that back to a project.
-    pub fn populate_projects<F>(&self, names_and_paths: &[(String, String)], on_remove: F)
+    pub fn populate_projects<R, A>(&self, projects: &[ProjectRow], on_remove: R, on_accent: A)
     where
-        F: Fn(usize) + Clone + 'static,
+        R: Fn(usize) + Clone + 'static,
+        A: Fn(usize, pi_client::project::Accent) + Clone + 'static,
     {
         while let Some(child) = self.sidebar_list.first_child() {
             self.sidebar_list.remove(&child);
         }
-        for (index, (name, path)) in names_and_paths.iter().enumerate() {
-            let row = project_row(name, path);
+        for (index, project) in projects.iter().enumerate() {
+            let row = project_row(&project.name, &project.path, project.accent);
+
+            let accent_button = gtk::MenuButton::builder()
+                .icon_name("preferences-color-symbolic")
+                .tooltip_text("Project colour")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat", "circular"])
+                .build();
+            accent_button.set_popover(Some(&accent_popover(
+                project.accent,
+                index,
+                on_accent.clone(),
+            )));
+            row.add_suffix(&accent_button);
 
             let remove = gtk::Button::builder()
                 .icon_name("user-trash-symbolic")
@@ -547,14 +595,120 @@ fn details_section(title: &str, body: gtk::Widget) -> gtk::Widget {
 }
 
 /// A sidebar row for one project.
-pub fn project_row(display_name: &str, path: &str) -> adw::ActionRow {
+pub fn project_row(
+    display_name: &str,
+    path: &str,
+    accent: pi_client::project::Accent,
+) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
         .title(glib::markup_escape_text(display_name))
         .subtitle(glib::markup_escape_text(path))
         .activatable(true)
         .build();
+
+    // A colour bar down the leading edge: several projects are often checkouts
+    // of the same tree, where name and path look alike at a glance.
+    // An explicit height: a prefix widget in an AdwActionRow is centred, not
+    // filled, so `valign(Fill)` leaves it zero-height and invisible.
+    let bar = gtk::Box::builder()
+        .width_request(4)
+        .height_request(28)
+        .valign(gtk::Align::Center)
+        .css_classes([accent_css_class(accent)])
+        .build();
+    row.add_prefix(&bar);
     row.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));
     row
+}
+
+/// What the sidebar needs to draw one project row.
+#[derive(Debug, Clone)]
+pub struct ProjectRow {
+    pub name: String,
+    pub path: String,
+    pub accent: pi_client::project::Accent,
+}
+
+/// A grid of colour swatches, with the current one marked.
+fn accent_popover<F>(
+    current: pi_client::project::Accent,
+    index: usize,
+    on_accent: F,
+) -> gtk::Popover
+where
+    F: Fn(usize, pi_client::project::Accent) + Clone + 'static,
+{
+    let popover = gtk::Popover::new();
+    let grid = gtk::Grid::builder()
+        .row_spacing(6)
+        .column_spacing(6)
+        .margin_top(10)
+        .margin_bottom(10)
+        .margin_start(10)
+        .margin_end(10)
+        .build();
+
+    for (position, accent) in pi_client::project::Accent::ALL.iter().enumerate() {
+        let swatch = gtk::Box::builder()
+            .width_request(24)
+            .height_request(24)
+            .css_classes([accent_css_class(*accent)])
+            .build();
+
+        let button = gtk::Button::builder()
+            .child(&swatch)
+            .tooltip_text(accent.label())
+            .css_classes(if *accent == current {
+                vec!["flat", "suggested-action"]
+            } else {
+                vec!["flat"]
+            })
+            .build();
+
+        let handler = on_accent.clone();
+        let accent = *accent;
+        let popover_ref = popover.clone();
+        button.connect_clicked(move |_| {
+            handler(index, accent);
+            popover_ref.popdown();
+        });
+
+        grid.attach(&button, (position % 3) as i32, (position / 3) as i32, 1, 1);
+    }
+
+    popover.set_child(Some(&grid));
+    popover
+}
+
+/// CSS class name for an accent, matching the provider installed at startup.
+pub fn accent_css_class(accent: pi_client::project::Accent) -> String {
+    format!("pig-accent-{}", accent.as_str())
+}
+
+/// Install the accent colours as a stylesheet.
+///
+/// Generated from the palette rather than written by hand, so a new accent
+/// cannot be added without its colour appearing here too.
+pub fn install_accent_styles(display: &gtk::gdk::Display) {
+    use std::fmt::Write as _;
+
+    let mut css = String::new();
+    for accent in pi_client::project::Accent::ALL {
+        let _ = writeln!(
+            css,
+            ".pig-accent-{} {{ background: {}; border-radius: 3px; }}",
+            accent.as_str(),
+            accent.hex()
+        );
+    }
+
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(&css);
+    gtk::style_context_add_provider_for_display(
+        display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
 }
 
 /// A sidebar row for one chat (session) inside a project.

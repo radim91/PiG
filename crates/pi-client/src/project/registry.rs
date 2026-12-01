@@ -44,6 +44,10 @@ pub struct Project {
     pub created_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
+    /// Sidebar accent colour. Absent uses a stable default derived from `id`,
+    /// so a project has a colour without one being stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<crate::project::accent::Accent>,
     /// `provider/model-id`; absent inherits `config.toml`'s `[defaults]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -83,11 +87,18 @@ impl Project {
             display_name,
             created_at: Some(now_rfc3339()),
             icon: None,
+            accent: None,
             model: None,
             thinking_level: None,
             permission_policy: None,
             archived_chats: Vec::new(),
         }
+    }
+
+    /// The accent to draw, falling back to a stable per-id default.
+    pub fn accent(&self) -> crate::project::accent::Accent {
+        self.accent
+            .unwrap_or_else(|| crate::project::accent::Accent::default_for(&self.id))
     }
 
     pub fn is_archived(&self, session_id: &str) -> bool {

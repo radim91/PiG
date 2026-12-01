@@ -84,6 +84,8 @@ struct ProjectEntry {
     /// Where this project's effective permission policy is written for the
     /// bundled extension to read.
     policy_file: std::path::PathBuf,
+    /// Sidebar accent colour.
+    accent: pi_client::project::Accent,
 }
 
 impl Ui {
@@ -644,19 +646,44 @@ impl Ui {
         };
 
         let entries = build_project_entries(&registry, &self.paths, &self.permission_default);
-        let rows: Vec<(String, String)> = entries
+        let rows: Vec<ui::window::ProjectRow> = entries
             .iter()
-            .map(|p| (p.name.clone(), p.path.to_string_lossy().into_owned()))
+            .map(|p| ui::window::ProjectRow {
+                name: p.name.clone(),
+                path: p.path.to_string_lossy().into_owned(),
+                accent: p.accent,
+            })
             .collect();
         *self.projects.borrow_mut() = entries;
 
-        let ui = self.clone();
-        self.window.populate_projects(&rows, move |index| {
-            let Some(project) = ui.projects.borrow().get(index).cloned() else {
-                return;
-            };
-            ui.remove_project(&project);
-        });
+        let remove_ui = self.clone();
+        let accent_ui = self.clone();
+        self.window.populate_projects(
+            &rows,
+            move |index| {
+                let project = {
+                    let projects = remove_ui.projects.borrow();
+                    match projects.get(index) {
+                        Some(project) => project.clone(),
+                        None => return,
+                    }
+                };
+                remove_ui.remove_project(&project);
+            },
+            move |index, accent| {
+                // The borrow must end before set_project_accent, which
+                // reloads the list and takes a mutable borrow of the same
+                // RefCell.
+                let project_id = {
+                    let projects = accent_ui.projects.borrow();
+                    match projects.get(index) {
+                        Some(project) => project.id.clone(),
+                        None => return,
+                    }
+                };
+                accent_ui.set_project_accent(&project_id, accent);
+            },
+        );
 
         // The open project may have just been removed.
         let current = self.current.borrow().clone();
@@ -672,6 +699,17 @@ impl Ui {
                 self.window.clear_banner();
             }
         }
+    }
+
+    /// Change a project's sidebar accent colour.
+    fn set_project_accent(&self, project_id: &str, accent: pi_client::project::Accent) {
+        self.update_project(project_id, |p| p.accent = Some(accent));
+        tracing::info!(
+            project_id,
+            accent = accent.as_str(),
+            "project accent changed"
+        );
+        self.reload_projects();
     }
 
     /// Remove a project after confirming, stopping its child first.
@@ -1490,6 +1528,14 @@ fn activate(
         "resolved pi launch command"
     );
 
+    // Accent colours are a generated stylesheet; without it the sidebar bars
+    // render as unstyled empty boxes.
+    if let Some(display) = gtk::gdk::Display::default() {
+        ui::window::install_accent_styles(&display);
+    } else {
+        tracing::error!("no display; project accent colours will not render");
+    }
+
     let window = Rc::new(MainWindow::new(app, &state));
 
     // The child supervisor lives on the UI thread; every child it owns runs on
@@ -2027,6 +2073,28 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            // Accent: the bar must exist, be coloured, and the stored value
+            // must survive a change.
+            {
+                let before = ui.projects.borrow()[0].accent;
+                eprintln!(
+                    "SELFTEST: accent default={} bar={}",
+                    before.as_str(),
+                    ui.window.accent_bar_report()
+                );
+                let next = pi_client::project::Accent::ALL
+                    .iter()
+                    .copied()
+                    .find(|a| *a != before)
+                    .unwrap();
+                let id = ui.projects.borrow()[0].id.clone();
+                ui.set_project_accent(&id, next);
+                eprintln!(
+                    "SELFTEST: accent after={} bar={}",
+                    ui.projects.borrow()[0].accent.as_str(),
+                    ui.window.accent_bar_report()
+                );
+            }
             eprintln!(
                 "SELFTEST: user card padding {}",
                 session.view.user_card_padding()
@@ -3000,6 +3068,7 @@ fn build_project_entries(
                 path: p.path.clone(),
                 spawn_args,
                 policy_file,
+                accent: p.accent(),
             }
         })
         .collect()
