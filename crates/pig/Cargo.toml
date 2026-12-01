@@ -21,6 +21,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 async-channel.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
 # Feature gates track the GNOME platform PiG targets (GTK 4.12+, libadwaita 1.7+),
 # which is what the Flatpak `org.gnome.Platform` runtime and current Arch ship.
 # `adw::Spinner` needs 1.6, the `ToastOverlay` builder needs 1.7.

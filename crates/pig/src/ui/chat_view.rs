@@ -22,6 +22,9 @@ pub struct ChatView {
     stop_button: gtk::Button,
     attach_button: gtk::Button,
     attachments_box: gtk::Box,
+    /// Model and reasoning controls, under the composer.
+    pub model_button: gtk::MenuButton,
+    pub thinking_button: gtk::MenuButton,
     status: gtk::Label,
     /// Files staged for the next message.
     attachments: Rc<RefCell<Vec<crate::attachment::Attachment>>>,
@@ -99,7 +102,7 @@ impl ChatView {
             .orientation(gtk::Orientation::Horizontal)
             .spacing(8)
             .margin_top(6)
-            .margin_bottom(12)
+            .margin_bottom(6)
             .margin_start(12)
             .margin_end(12)
             .build();
@@ -119,27 +122,46 @@ impl ChatView {
             .build();
 
         let status = gtk::Label::builder()
-            .xalign(0.0)
+            .xalign(1.0)
+            .hexpand(true)
+            .halign(gtk::Align::End)
             .visible(false)
-            .margin_start(14)
             .css_classes(["dim-label", "caption"])
             .build();
 
-        let composer_clamp = adw::Clamp::builder()
-            .maximum_size(860)
-            .child(&composer)
+        // Model and reasoning controls sit under the composer rather than in
+        // the header: they describe what you are about to send.
+        let model_button = gtk::MenuButton::builder()
+            .label("Model")
+            .tooltip_text("Switch model")
+            .visible(false)
+            .css_classes(["flat"])
+            .build();
+        let thinking_button = gtk::MenuButton::builder()
+            .label("Thinking")
+            .tooltip_text("Reasoning effort")
+            .visible(false)
+            .css_classes(["flat"])
             .build();
 
-        let attachments_clamp = adw::Clamp::builder()
-            .maximum_size(860)
-            .child(&attachments_box)
+        let composer_toolbar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_bottom(8)
             .build();
+        composer_toolbar.append(&model_button);
+        composer_toolbar.append(&thinking_button);
+        composer_toolbar.append(&status);
 
+        // Full width: the composer is the primary input, and a narrow column
+        // wastes the window.
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&scroller);
-        root.append(&status);
-        root.append(&attachments_clamp);
-        root.append(&composer_clamp);
+        root.append(&attachments_box);
+        root.append(&composer);
+        root.append(&composer_toolbar);
 
         let view = Self {
             root,
@@ -150,6 +172,8 @@ impl ChatView {
             stop_button,
             attach_button,
             attachments_box,
+            model_button,
+            thinking_button,
             status,
             rows: std::cell::RefCell::new(Vec::new()),
             attachments: Rc::new(RefCell::new(Vec::new())),
@@ -313,6 +337,12 @@ impl ChatView {
     /// Replace the composer contents. Used by the self-test driver.
     pub fn set_input(&self, text: &str) {
         self.entry.buffer().set_text(text);
+    }
+
+    /// Hide the model controls, e.g. when no project is connected.
+    pub fn hide_model_controls(&self) {
+        self.model_button.set_visible(false);
+        self.thinking_button.set_visible(false);
     }
 
     /// Whether the composer currently holds anything.
@@ -581,14 +611,9 @@ fn turn_widget(turn: &Turn) -> gtk::Widget {
 
 fn block_widget(block: &Block) -> gtk::Widget {
     match block {
-        Block::Text(text) => gtk::Label::builder()
-            .label(text)
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk::pango::WrapMode::WordChar)
-            .selectable(true)
-            .build()
-            .upcast(),
+        // Assistant replies are markdown; rendering them raw makes code,
+        // lists and emphasis unreadable.
+        Block::Text(text) => markdown_widget(text),
 
         // Reasoning is collapsed by default: it is context, not the answer.
         Block::Thinking(text) => {
@@ -676,6 +701,160 @@ fn boxed_list(row: &impl IsA<gtk::Widget>) -> gtk::ListBox {
         .build();
     list.append(row);
     list
+}
+
+/// Render markdown as a stack of widgets.
+///
+/// GTK has no markdown widget: a `GtkLabel` takes Pango markup, which is
+/// inline styling only, so block elements need widgets of their own.
+fn markdown_widget(text: &str) -> gtk::Widget {
+    let blocks = crate::markdown::parse(text);
+
+    // The common case is one plain paragraph; skip the container entirely.
+    if let [crate::markdown::MdBlock::Paragraph(markup)] = blocks.as_slice() {
+        return markup_label(markup).upcast();
+    }
+    if blocks.is_empty() {
+        return markup_label(&crate::markdown::escape(text)).upcast();
+    }
+
+    let container = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(8)
+        .build();
+
+    for block in &blocks {
+        use crate::markdown::MdBlock;
+        match block {
+            MdBlock::Paragraph(markup) => container.append(&markup_label(markup)),
+
+            MdBlock::Heading { level, markup } => {
+                let label = markup_label(markup);
+                // Adwaita's title classes run 1..4; deeper headings reuse the
+                // smallest rather than losing their emphasis entirely.
+                label.add_css_class(match level {
+                    1 => "title-1",
+                    2 => "title-2",
+                    3 => "title-3",
+                    _ => "title-4",
+                });
+                label.set_margin_top(4);
+                container.append(&label);
+            }
+
+            MdBlock::Code { language, text } => {
+                container.append(&code_block(language.as_deref(), text))
+            }
+
+            MdBlock::ListItem {
+                marker,
+                markup,
+                depth,
+            } => {
+                let row = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(8)
+                    .margin_start((*depth as i32) * 20)
+                    .build();
+                row.append(
+                    &gtk::Label::builder()
+                        .label(marker)
+                        .xalign(1.0)
+                        .valign(gtk::Align::Start)
+                        .width_chars(2)
+                        .css_classes(["dim-label"])
+                        .build(),
+                );
+                let body = markup_label(markup);
+                body.set_hexpand(true);
+                row.append(&body);
+                container.append(&row);
+            }
+
+            MdBlock::Quote(markup) => {
+                let label = markup_label(markup);
+                label.add_css_class("dim-label");
+                label.set_margin_start(12);
+                let quote = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .build();
+                // A thin rule standing in for the quote bar.
+                quote.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+                quote.append(&label);
+                container.append(&quote);
+            }
+
+            MdBlock::Rule => {
+                let rule = gtk::Separator::new(gtk::Orientation::Horizontal);
+                rule.set_margin_top(4);
+                rule.set_margin_bottom(4);
+                container.append(&rule);
+            }
+        }
+    }
+
+    container.upcast()
+}
+
+/// A label displaying Pango markup.
+///
+/// Pango refuses malformed markup and renders the label empty, so everything
+/// reaching here is already escaped by the markdown layer.
+fn markup_label(markup: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label(markup)
+        .use_markup(true)
+        .xalign(0.0)
+        .wrap(true)
+        .wrap_mode(gtk::pango::WrapMode::WordChar)
+        .selectable(true)
+        .build()
+}
+
+/// A fenced code block, labelled with its language when one is given.
+fn code_block(language: Option<&str>, text: &str) -> gtk::Widget {
+    let container = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(0)
+        .css_classes(["card"])
+        .build();
+
+    if let Some(language) = language {
+        container.append(
+            &gtk::Label::builder()
+                .label(language)
+                .xalign(0.0)
+                .margin_top(4)
+                .margin_start(10)
+                .margin_end(10)
+                .css_classes(["dim-label", "caption"])
+                .build(),
+        );
+    }
+
+    // Code is verbatim, so it is set as plain text rather than markup, and
+    // scrolls horizontally instead of wrapping — wrapped code is unreadable.
+    let label = gtk::Label::builder()
+        .label(text)
+        .xalign(0.0)
+        .selectable(true)
+        .margin_top(if language.is_some() { 2 } else { 8 })
+        .margin_bottom(8)
+        .margin_start(10)
+        .margin_end(10)
+        .css_classes(["monospace"])
+        .build();
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .max_content_height(420)
+        .child(&label)
+        .build();
+    container.append(&scroller);
+
+    container.upcast()
 }
 
 fn monospace_block(text: &str) -> gtk::Widget {

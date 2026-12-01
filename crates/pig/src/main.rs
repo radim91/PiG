@@ -11,6 +11,7 @@ mod compaction;
 mod conversation;
 mod export;
 mod logging;
+mod markdown;
 mod model_picker;
 mod permissions;
 mod project_host;
@@ -66,6 +67,8 @@ struct Ui {
     permission_default: Rc<str>,
     /// Model and reasoning state for the project on screen.
     picker: Rc<RefCell<model_picker::ModelPicker>>,
+    /// Latest token usage for the open chat, shown in the details panel.
+    usage: Rc<RefCell<Option<usage::UsageSummary>>>,
     /// Latest MCP server state, parsed from `/mcp`'s notify output.
     mcp_status: Rc<RefCell<std::collections::BTreeMap<String, pi_client::project::ServerState>>>,
 }
@@ -661,8 +664,11 @@ impl Ui {
             if self.project(&id).is_none() {
                 *self.current.borrow_mut() = None;
                 self.window.show_placeholder();
-                self.window.hide_model_controls();
-                self.window.hide_usage();
+                if let Some(session) = self.sessions.get(&id) {
+                    session.view.hide_model_controls();
+                }
+                *self.usage.borrow_mut() = None;
+                self.window.set_details(None, &[]);
                 self.window.clear_banner();
             }
         }
@@ -899,32 +905,7 @@ impl Ui {
     /// The list comes from the `mcp.json` files, which need no running child;
     /// live state is overlaid when the `/mcp` reply arrives.
     fn show_mcp(&self, project_id: &str) {
-        let Some(project) = self.project(project_id) else {
-            return;
-        };
-
-        let user = pi_client::project::mcp::user_config_path()
-            .map(|p| pi_client::project::mcp::read_config(&p))
-            .transpose()
-            .unwrap_or_else(|e| {
-                tracing::error!(error = %e, "cannot read user mcp.json");
-                None
-            })
-            .unwrap_or_default();
-
-        // A project's own mcp.json is ignored by Pi until the project is
-        // trusted, so show it but do not promise it is active.
-        let project_config = pi_client::project::mcp::read_config(
-            &pi_client::project::mcp::project_config_path(&project.path),
-        )
-        .unwrap_or_else(|e| {
-            tracing::error!(error = %e, "cannot read project mcp.json");
-            Default::default()
-        });
-
-        let mut servers = pi_client::project::mcp::merge(&user, &project_config);
-        pi_client::project::mcp::apply_status(&mut servers, &self.mcp_status.borrow());
-
+        let servers = self.mcp_servers(project_id);
         let ui = self.clone();
         let id = project_id.to_string();
         ui::mcp_dialog::present(&self.window.window, &servers, move |action| {
@@ -1057,6 +1038,33 @@ impl Ui {
         }
     }
 
+    /// Rebuild the details panel from the latest usage and MCP state.
+    fn refresh_details(&self, project_id: &str) {
+        if !self.is_current(project_id) {
+            return;
+        }
+        let servers = self.mcp_servers(project_id);
+        self.window
+            .set_details(self.usage.borrow().as_ref(), &servers);
+    }
+
+    /// Configured MCP servers with whatever live state is known.
+    fn mcp_servers(&self, project_id: &str) -> Vec<pi_client::project::McpServer> {
+        let Some(project) = self.project(project_id) else {
+            return Vec::new();
+        };
+        let user = pi_client::project::mcp::user_config_path()
+            .and_then(|p| pi_client::project::mcp::read_config(&p).ok())
+            .unwrap_or_default();
+        let project_config = pi_client::project::mcp::read_config(
+            &pi_client::project::mcp::project_config_path(&project.path),
+        )
+        .unwrap_or_default();
+        let mut servers = pi_client::project::mcp::merge(&user, &project_config);
+        pi_client::project::mcp::apply_status(&mut servers, &self.mcp_status.borrow());
+        servers
+    }
+
     /// Rebuild the header controls from the current picker state.
     fn refresh_model_controls(&self, project_id: &str) {
         if !self.is_current(project_id) {
@@ -1073,21 +1081,26 @@ impl Ui {
             )
         };
 
-        self.window.model_button.set_label(&label);
-        self.window.model_button.set_visible(!empty);
+        // The controls live under the composer, so they belong to the open
+        // chat's view rather than the window.
+        let session = self.sessions.get_or_create(project_id);
+
+        session.view.model_button.set_label(&label);
+        session.view.model_button.set_visible(!empty);
         if !empty {
             let menu = self.model_menu(project_id);
-            self.window.model_button.set_popover(Some(&menu));
+            session.view.model_button.set_popover(Some(&menu));
         }
 
         // A model with only `off` has no reasoning to configure.
-        self.window.thinking_button.set_visible(show_thinking);
+        session.view.thinking_button.set_visible(show_thinking);
         if show_thinking {
-            self.window
+            session
+                .view
                 .thinking_button
                 .set_label(model_picker::ModelPicker::level_label(&level));
             let menu = self.thinking_menu(project_id);
-            self.window.thinking_button.set_popover(Some(&menu));
+            session.view.thinking_button.set_popover(Some(&menu));
         }
     }
 
@@ -1504,6 +1517,7 @@ fn activate(
         paths: Rc::new(paths.clone()),
         permission_default: config.defaults.permission_policy.as_str().into(),
         picker: Rc::new(RefCell::new(model_picker::ModelPicker::new())),
+        usage: Rc::new(RefCell::new(None)),
         mcp_status: Rc::new(RefCell::new(Default::default())),
     };
 
@@ -1529,8 +1543,11 @@ fn activate(
             // The picker holds one project's models; drop the previous
             // project's rather than briefly showing its model as this one's.
             *ui.picker.borrow_mut() = model_picker::ModelPicker::new();
-            ui.window.hide_model_controls();
-            ui.window.hide_usage();
+            if let Some(session) = ui.sessions.get(&project.id) {
+                session.view.hide_model_controls();
+            }
+            *ui.usage.borrow_mut() = None;
+            ui.window.set_details(None, &[]);
 
             // The chat list comes from the session store and needs no child,
             // so it renders before the connection is up.
@@ -1984,6 +2001,22 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             waited += 1;
         }
 
+        // Report the new layout so it can be checked without a screenshot.
+        {
+            let session = ui.sessions.get_or_create(&project.id);
+            eprintln!(
+                "SELFTEST: layout model_under_composer={} thinking_under_composer={} details_toggle={}",
+                session.view.model_button.is_visible(),
+                session.view.thinking_button.is_visible(),
+                ui.window.details_button.is_visible()
+            );
+            ui.window.details_button.set_active(true);
+            eprintln!(
+                "SELFTEST: details revealed={}",
+                ui.window.details_button.is_active()
+            );
+        }
+
         // Check the widget tree, not just the model: unit tests cover the
         // conversation, but nothing else proves it reached a widget.
         {
@@ -2057,14 +2090,14 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
 
         // Usage lands asynchronously after the run settles.
         let mut waited = 0;
-        while waited < 40 && !ui.window.usage_button.is_visible() {
+        while waited < 40 && ui.usage.borrow().is_none() {
             tick().await;
             waited += 1;
         }
         eprintln!(
             "SELFTEST: usage visible={} label={:?}",
-            ui.window.usage_button.is_visible(),
-            ui.window.usage_button.label().map(|s| s.to_string())
+            ui.usage.borrow().is_some(),
+            ui.usage.borrow().as_ref().map(|u| u.label())
         );
         eprintln!(
             "SELFTEST: project usage = {}",
@@ -2139,7 +2172,7 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             }
             eprintln!(
                 "SELFTEST: usage after compaction = {:?}",
-                ui.window.usage_button.label().map(|s| s.to_string())
+                ui.usage.borrow().as_ref().map(|u| u.label())
             );
             app.quit();
             return;
@@ -2595,7 +2628,8 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                             "session stats"
                         );
                         if ui.is_current(&project_id) {
-                            ui.window.set_usage(&summary);
+                            *ui.usage.borrow_mut() = Some(summary);
+                            ui.refresh_details(&project_id);
                         }
                     }
                     Err(e) => tracing::error!(error = %e, "cannot decode session stats"),
@@ -2760,6 +2794,9 @@ fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiReq
             if !parsed.is_empty() {
                 tracing::debug!(servers = parsed.len(), "parsed mcp status");
                 *ui.mcp_status.borrow_mut() = parsed;
+                if let Some(id) = ui.current.borrow().clone() {
+                    ui.refresh_details(&id);
+                }
                 return;
             }
 

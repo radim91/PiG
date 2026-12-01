@@ -23,9 +23,9 @@ pub struct MainWindow {
     archive_button: gtk::Button,
     pub content: adw::Bin,
     pub content_title: adw::WindowTitle,
-    pub model_button: gtk::MenuButton,
-    pub thinking_button: gtk::MenuButton,
-    pub usage_button: gtk::MenuButton,
+    /// Contents of the details panel, rebuilt as statistics change.
+    details_content: gtk::Box,
+    pub details_button: gtk::ToggleButton,
     pub split_view: adw::NavigationSplitView,
 }
 
@@ -148,28 +148,12 @@ impl MainWindow {
             .title_widget(&content_title)
             .build();
 
-        // Model and reasoning controls. Hidden until a connected project
-        // reports what it actually supports, so they never offer a choice that
-        // would fail.
-        let model_button = gtk::MenuButton::builder()
-            .label("Model")
-            .tooltip_text("Switch model")
-            .visible(false)
-            .build();
-        // A label rather than an icon: Adwaita ships no "reasoning" glyph, and
-        // the current level is worth showing at a glance anyway.
-        let thinking_button = gtk::MenuButton::builder()
-            .label("Thinking")
-            .tooltip_text("Reasoning effort")
-            .visible(false)
-            .build();
-        // Token usage for the open chat. A MenuButton so the breakdown is one
-        // click away without crowding the header.
-        let usage_button = gtk::MenuButton::builder()
-            .label("")
-            .tooltip_text("Token usage")
-            .visible(false)
-            .css_classes(["flat"])
+        // Toggles the details panel. Model and reasoning controls now live
+        // under the composer, and statistics in the panel, so the header
+        // carries only navigation.
+        let details_button = gtk::ToggleButton::builder()
+            .icon_name("sidebar-show-right-symbolic")
+            .tooltip_text("Show details")
             .build();
 
         // Primary menu: app-level actions that do not belong on the composer.
@@ -189,11 +173,45 @@ impl MainWindow {
             .build();
 
         content_header.pack_end(&menu_button);
-        content_header.pack_end(&model_button);
-        content_header.pack_end(&thinking_button);
-        content_header.pack_start(&usage_button);
+        content_header.pack_end(&details_button);
 
-        let content_toolbar = adw::ToolbarView::builder().content(&toasts).build();
+        // ---- details panel: statistics and anything that is context rather
+        // than conversation. Collapsed by default so the chat gets the width.
+        let details_content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(18)
+            .margin_top(12)
+            .margin_bottom(12)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+
+        let details_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vexpand(true)
+            .width_request(280)
+            .child(&details_content)
+            .build();
+
+        let details_revealer = gtk::Revealer::builder()
+            .transition_type(gtk::RevealerTransitionType::SlideLeft)
+            .reveal_child(false)
+            .child(&details_scroller)
+            .build();
+
+        details_button
+            .bind_property("active", &details_revealer, "reveal-child")
+            .bidirectional()
+            .sync_create()
+            .build();
+
+        let content_split = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        toasts.set_hexpand(true);
+        content_split.append(&toasts);
+        content_split.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        content_split.append(&details_revealer);
+
+        let content_toolbar = adw::ToolbarView::builder().content(&content_split).build();
         content_toolbar.add_top_bar(&content_header);
 
         let content_page = adw::NavigationPage::builder()
@@ -222,47 +240,90 @@ impl MainWindow {
             archive_button,
             content,
             content_title,
-            model_button,
-            thinking_button,
-            usage_button,
+            details_content,
+            details_button,
             split_view,
         }
     }
 
     /// Show token usage for the open chat, or hide it when there is none yet.
-    pub fn set_usage(&self, summary: &crate::usage::UsageSummary) {
-        if summary.is_empty() {
-            self.usage_button.set_visible(false);
-            return;
+    /// Replace the details panel contents.
+    ///
+    /// Everything here is context rather than conversation: token usage now,
+    /// and MCP servers or plugin state as those grow.
+    pub fn set_details(
+        &self,
+        usage: Option<&crate::usage::UsageSummary>,
+        mcp: &[pi_client::project::McpServer],
+    ) {
+        while let Some(child) = self.details_content.first_child() {
+            self.details_content.remove(&child);
         }
 
-        self.usage_button.set_label(&summary.label());
-        self.usage_button.set_visible(true);
-
-        // A nearly-full context is worth flagging; Pi compacts automatically,
-        // so this is informational rather than an error.
-        let high = summary.context.is_some_and(|c| c.is_high());
-        if high {
-            self.usage_button.add_css_class("warning");
-        } else {
-            self.usage_button.remove_css_class("warning");
+        match usage.filter(|u| !u.is_empty()) {
+            Some(summary) => {
+                self.details_content.append(&details_section("Usage", {
+                    let body = gtk::Box::builder()
+                        .orientation(gtk::Orientation::Vertical)
+                        .spacing(4)
+                        .build();
+                    body.append(
+                        &gtk::Label::builder()
+                            .label(summary.detail())
+                            .xalign(0.0)
+                            .wrap(true)
+                            .selectable(true)
+                            .css_classes(["caption"])
+                            .build(),
+                    );
+                    // A nearly-full context is worth flagging; Pi compacts
+                    // automatically, so this is informational, not an error.
+                    if summary.context.is_some_and(|c| c.is_high()) {
+                        body.append(
+                            &gtk::Label::builder()
+                                .label("Context is nearly full; Pi will compact soon.")
+                                .xalign(0.0)
+                                .wrap(true)
+                                .css_classes(["warning", "caption"])
+                                .build(),
+                        );
+                    }
+                    body.upcast()
+                }));
+            }
+            None => self.details_content.append(
+                &gtk::Label::builder()
+                    .label("No usage yet \u{2014} send a message first.")
+                    .xalign(0.0)
+                    .wrap(true)
+                    .css_classes(["dim-label", "caption"])
+                    .build(),
+            ),
         }
 
-        let detail = gtk::Label::builder()
-            .label(summary.detail())
-            .xalign(0.0)
-            .selectable(true)
-            .margin_top(10)
-            .margin_bottom(10)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
-        self.usage_button
-            .set_popover(Some(&gtk::Popover::builder().child(&detail).build()));
-    }
+        if !mcp.is_empty() {
+            let list = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .css_classes(["boxed-list"])
+                .build();
+            for server in mcp {
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(&server.name))
+                    .subtitle(glib::markup_escape_text(&server.state.label()))
+                    .build();
+                list.append(&row);
+            }
+            self.details_content
+                .append(&details_section("MCP Servers", list.upcast()));
 
-    pub fn hide_usage(&self) {
-        self.usage_button.set_visible(false);
+            self.details_content.append(
+                &gtk::Button::builder()
+                    .label("Manage servers\u{2026}")
+                    .action_name("app.mcp-servers")
+                    .css_classes(["flat"])
+                    .build(),
+            );
+        }
     }
 
     /// Run `f` when the banner's Reconnect button is pressed.
@@ -276,12 +337,6 @@ impl MainWindow {
     /// Trigger Reconnect as a button press would. Used by the self-test.
     pub fn emit_reconnect(&self) {
         self.banner.emit_by_name::<()>("button-clicked", &[]);
-    }
-
-    /// Hide the model controls, e.g. when no project is connected.
-    pub fn hide_model_controls(&self) {
-        self.model_button.set_visible(false);
-        self.thinking_button.set_visible(false);
     }
 
     /// Show the archived-chats button only when there is something archived.
@@ -460,6 +515,23 @@ fn placeholder() -> adw::StatusPage {
         .title("No Chat Selected")
         .description("Choose a project in the sidebar, or add one to get started.")
         .build()
+}
+
+/// A titled section of the details panel.
+fn details_section(title: &str, body: gtk::Widget) -> gtk::Widget {
+    let section = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .build();
+    section.append(
+        &gtk::Label::builder()
+            .label(title)
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build(),
+    );
+    section.append(&body);
+    section.upcast()
 }
 
 /// A sidebar row for one project.
