@@ -477,6 +477,15 @@ async fn read_stderr(
 /// sandbox. Checked once and cached by callers; `pi` runs on the host via
 /// `flatpak-spawn --host --`.
 pub fn in_flatpak_sandbox() -> bool {
+    // `PIG_FORCE_FLATPAK` exists so the sandbox code path can be exercised
+    // outside a sandbox: `/.flatpak-info` cannot be created on a normal
+    // system, which would otherwise leave the Flatpak branch — host spawning
+    // and extension staging — untested until a real build.
+    match std::env::var_os("PIG_FORCE_FLATPAK") {
+        Some(v) if v == "1" => return true,
+        Some(v) if v == "0" => return false,
+        _ => {}
+    }
     Path::new("/.flatpak-info").exists()
 }
 
@@ -509,6 +518,32 @@ mod tests {
                 "--no-session"
             ]
         );
+    }
+
+    /// The override must drive both branches, so the Flatpak path is testable
+    /// outside a sandbox. Not run in parallel-safe isolation, hence one test.
+    #[test]
+    fn sandbox_detection_can_be_forced_for_testing() {
+        // SAFETY: single-threaded within this test; no other test reads these.
+        unsafe {
+            std::env::set_var("PIG_FORCE_FLATPAK", "1");
+        }
+        assert!(in_flatpak_sandbox());
+        assert_eq!(
+            host_argv_prefix(),
+            vec!["flatpak-spawn", "--host", "--"],
+            "inside a sandbox pi must be launched on the host"
+        );
+
+        unsafe {
+            std::env::set_var("PIG_FORCE_FLATPAK", "0");
+        }
+        assert!(!in_flatpak_sandbox());
+        assert!(host_argv_prefix().is_empty());
+
+        unsafe {
+            std::env::remove_var("PIG_FORCE_FLATPAK");
+        }
     }
 
     #[test]

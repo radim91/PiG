@@ -24,13 +24,22 @@ finish-args:
   # running `pi` in a terminal. The sandbox scopes the GTK client only.
   - --talk-name=org.freedesktop.Flatpak
 
-  # Reading Pi's session store for the chat list when no child is running.
-  - --filesystem=~/.pi:ro
+  # Pi's own directory. Read for the chat list when no child is running, and
+  # written for exactly one file: ~/.pi/agent/trust.json, so a "remember this
+  # decision" in PiG is honoured by the Pi TUI too. Session files are never
+  # written by PiG — Pi owns those — but Flatpak has no finer granularity than
+  # a directory, so this is read-write rather than :ro.
+  - --filesystem=~/.pi
 
-  # The permission policy PiG writes for its bundled extension. `pi` runs on
-  # the host and must be able to read it, so it lives in the host-visible
-  # XDG state directory rather than inside the sandbox.
+  # The permission policy PiG writes for its bundled extension, and the staged
+  # copy of the extension itself. `pi` runs on the host and must be able to
+  # read both, so they live in the host-visible XDG state directory rather
+  # than inside the sandbox (/app does not exist on the host).
   - --filesystem=xdg-state/pig:create
+
+  # Projects the user registers live anywhere; `pi` is spawned with the project
+  # as its cwd, and PiG reads each project's .pi/mcp.json to list MCP servers.
+  - --filesystem=home
 
 modules:
   - name: pig
@@ -50,6 +59,9 @@ modules:
       # readable from outside the sandbox — see --filesystem below.
       - install -Dm0644 extension/pig-permissions.ts
         /app/share/pig/pig-permissions.ts
+      # Without this the .desktop file's Icon= resolves to nothing.
+      - install -Dm0644 data/icons/dev.radim91.PiG.svg
+        /app/share/icons/hicolor/scalable/apps/dev.radim91.PiG.svg
     sources:
       - type: dir
         path: ../..

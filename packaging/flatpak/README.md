@@ -22,18 +22,43 @@ empty argv prefix.
 
 ## Building
 
-Vendored Cargo sources must be generated before an offline build:
+`cargo-sources.json` is checked in, so an offline build works straight away.
+Regenerate it in the same commit that changes `Cargo.lock`:
 
 ```bash
-# once: fetch the generator
 curl -LO https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/master/cargo/flatpak-cargo-generator.py
-pip install --user aiohttp toml
+python3 -m venv /tmp/fcg
+/tmp/fcg/bin/pip install 'aiohttp>=3.9.5' 'PyYAML>=6.0.2' 'tomlkit>=0.13.3'
+/tmp/fcg/bin/python flatpak-cargo-generator.py ../../Cargo.lock -o cargo-sources.json
+```
 
-python3 flatpak-cargo-generator.py ../../Cargo.lock -o cargo-sources.json
+The generator needs **`tomlkit`**, not `toml`; its inline script metadata is
+authoritative if these pins drift.
+
+Then build:
+
+```bash
 flatpak-builder --user --install --force-clean build dev.radim91.PiG.yml
 ```
 
-Regenerate `cargo-sources.json` in the same commit that changes `Cargo.lock`.
+## Validating without flatpak-builder
+
+A full `flatpak-builder` run needs `org.gnome.Sdk` and the Rust SDK extension
+(several GB). The parts most likely to break can be checked without them:
+
+- **Offline vendoring.** Materialize `cargo-sources.json` into a scratch tree
+  the way flatpak-builder would (each `archive` at its `dest`, each `inline`
+  written out), set `CARGO_HOME` to that tree's `cargo/`, and run
+  `cargo --offline build --release --package pig`. This is what proves the
+  generated sources are complete; it was verified for this manifest.
+- **The sandbox code path.** `PIG_FORCE_FLATPAK=1` makes PiG take the Flatpak
+  branch outside a sandbox, since `/.flatpak-info` cannot be created on a
+  normal system. Use it to confirm the extension is staged into the
+  host-visible state directory and that the spawn command gains the
+  `flatpak-spawn --host --` prefix.
+- **Install layout.** Run the manifest's `install` commands into a scratch
+  prefix and launch the resulting binary; it should resolve its bundled
+  extension from `<prefix>/share/pig/`.
 
 ## Runtime version
 

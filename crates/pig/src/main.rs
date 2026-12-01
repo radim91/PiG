@@ -306,7 +306,13 @@ impl Ui {
         });
         store.set(path, decision);
         if let Err(e) = store.save(&store_path) {
+            // Worth surfacing: the user explicitly asked to remember this, and
+            // a sandbox that cannot write ~/.pi would otherwise fail silently
+            // and re-prompt forever.
             tracing::error!(error = %e, "failed to persist the trust decision");
+            self.window.present(&Presentation::Toast {
+                message: format!("Could not remember this decision: {e}"),
+            });
         }
     }
 

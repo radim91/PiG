@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- PiG application icon: the Greek letter pi in a rounded GNOME-style tile. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#62a0ea"/>
+      <stop offset="1" stop-color="#1c71d8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
+  <path d="M34 48 H94" stroke="#ffffff" stroke-width="11" stroke-linecap="round"/>
+  <path d="M52 48 V92" stroke="#ffffff" stroke-width="11" stroke-linecap="round"/>
+  <path d="M80 48 V84 a8 8 0 0 0 8 8 h4" fill="none" stroke="#ffffff"
+        stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

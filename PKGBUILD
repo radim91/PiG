@@ -7,7 +7,10 @@ arch=('x86_64' 'aarch64')
 url="https://github.com/radim91/PiG"
 license=('GPL-3.0-or-later')
 # pi is resolved from PATH at runtime; PiG does not bundle Node or Pi.
-depends=('gtk4' 'libadwaita' 'glibc' 'gcc-libs')
+# Every package here owns a library the binary links directly (checked with
+# `readelf -d`); glib2 and pango arrive transitively through gtk4 but are
+# declared because they are direct NEEDED entries.
+depends=('gtk4' 'libadwaita' 'glib2' 'pango' 'glibc' 'gcc-libs')
 makedepends=('cargo')
 optdepends=('pi: the coding agent PiG drives (required to do anything useful)')
 options=('!lto')
@@ -44,5 +47,8 @@ package() {
         "$pkgdir/usr/share/applications/dev.radim91.PiG.desktop"
     install -Dm0644 "data/dev.radim91.PiG.metainfo.xml" \
         "$pkgdir/usr/share/metainfo/dev.radim91.PiG.metainfo.xml"
+    # Without this the .desktop file's Icon= resolves to nothing.
+    install -Dm0644 "data/icons/dev.radim91.PiG.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.radim91.PiG.svg"
     install -Dm0644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
 }
