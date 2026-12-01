@@ -38,7 +38,9 @@ struct Ui {
     host: Rc<RefCell<ProjectHost>>,
     state: Rc<RefCell<AppState>>,
     sessions: Rc<SessionRegistry>,
-    projects: Rc<Vec<ProjectEntry>>,
+    /// Sidebar contents. Mutable because projects are added and removed at
+    /// runtime, and the row index maps into this list.
+    projects: Rc<RefCell<Vec<ProjectEntry>>>,
     /// Project whose chat is currently displayed.
     current: Rc<RefCell<Option<String>>>,
     /// Chats of the project currently drilled into.
@@ -69,13 +71,13 @@ struct ProjectEntry {
 }
 
 impl Ui {
-    fn project(&self, id: &str) -> Option<&ProjectEntry> {
-        self.projects.iter().find(|p| p.id == id)
+    fn project(&self, id: &str) -> Option<ProjectEntry> {
+        self.projects.borrow().iter().find(|p| p.id == id).cloned()
     }
 
     fn name_of(&self, id: &str) -> String {
         self.project(id)
-            .map(|p| p.name.clone())
+            .map(|p| p.name)
             .unwrap_or_else(|| id.to_string())
     }
 
@@ -180,6 +182,143 @@ impl Ui {
         self.window.set_content_title(&entry.title, &entry.subtitle);
         self.show_chat(project_id);
         self.remember_chat(project_id, Some(&entry.session_id));
+    }
+
+    /// Reload the registry and rebuild the sidebar.
+    ///
+    /// Called after a project is added or removed, so the list reflects the
+    /// change without restarting.
+    fn reload_projects(&self) {
+        let registry = match pi_client::project::ProjectRegistry::load(&self.paths.projects_file())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot reload project registry");
+                self.window.present(&Presentation::Toast {
+                    message: format!("Could not read the project list: {e}"),
+                });
+                return;
+            }
+        };
+
+        let entries = build_project_entries(&registry, &self.paths, &self.permission_default);
+        let rows: Vec<(String, String)> = entries
+            .iter()
+            .map(|p| (p.name.clone(), p.path.to_string_lossy().into_owned()))
+            .collect();
+        *self.projects.borrow_mut() = entries;
+
+        let ui = self.clone();
+        self.window.populate_projects(&rows, move |index| {
+            let Some(project) = ui.projects.borrow().get(index).cloned() else {
+                return;
+            };
+            ui.remove_project(&project);
+        });
+
+        // The open project may have just been removed.
+        let current = self.current.borrow().clone();
+        if let Some(id) = current {
+            if self.project(&id).is_none() {
+                *self.current.borrow_mut() = None;
+                self.window.show_placeholder();
+                self.window.hide_model_controls();
+                self.window.hide_usage();
+                self.window.clear_banner();
+            }
+        }
+    }
+
+    /// Remove a project after confirming, stopping its child first.
+    ///
+    /// Only PiG's own registry entry is removed: the directory and its Pi
+    /// sessions are untouched, since PiG never owns either.
+    fn remove_project(&self, project: &ProjectEntry) {
+        let ui = self.clone();
+        let project = project.clone();
+
+        let dialog = adw::AlertDialog::new(
+            Some("Remove project?"),
+            Some(&format!(
+                "{} will be removed from PiG. The folder and its chats are left \
+                 untouched, and you can add it again later.",
+                project.name
+            )),
+        );
+        dialog.add_response("cancel", "_Cancel");
+        dialog.add_response("remove", "_Remove");
+        dialog.set_response_appearance("remove", adw::ResponseAppearance::Destructive);
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+
+        dialog.connect_response(None, move |_, response| {
+            if response != "remove" {
+                return;
+            }
+
+            // Stop the child before forgetting the project, or it would run on
+            // with nothing able to reach or kill it until quit.
+            ui.host.borrow_mut().stop(&project.id);
+
+            let file = ui.paths.projects_file();
+            let mut registry = match pi_client::project::ProjectRegistry::load(&file) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot read project registry");
+                    return;
+                }
+            };
+            match registry.remove(&project.id) {
+                Ok(removed) => {
+                    if let Err(e) = registry.save(&file) {
+                        tracing::error!(error = %e, "failed to save project registry");
+                        ui.window.present(&Presentation::Toast {
+                            message: format!("Could not remove the project: {e}"),
+                        });
+                        return;
+                    }
+                    tracing::info!(project = %removed.display_name, "removed project");
+                    ui.reload_projects();
+                    ui.window.present(&Presentation::Toast {
+                        message: format!("Removed {}", removed.display_name),
+                    });
+                }
+                Err(e) => tracing::error!(error = %e, "project not removed"),
+            }
+        });
+
+        dialog.present(Some(&self.window.window));
+    }
+
+    /// Respawn the current project's child after it died.
+    ///
+    /// Explicit by design: a crashed child is never restarted automatically,
+    /// because that would mask the failure.
+    fn reconnect_current(&self) {
+        let Some(project_id) = self.current.borrow().clone() else {
+            return;
+        };
+        let Some(project) = self.project(&project_id) else {
+            return;
+        };
+
+        if !self.state.borrow_mut().reset_for_reconnect(&project_id) {
+            // Not dead: nothing to recover from, and respawning would orphan a
+            // live child.
+            tracing::debug!(project_id = %project_id, "reconnect ignored; not dead");
+            return;
+        }
+        self.host.borrow_mut().reset_for_reconnect(&project_id);
+
+        tracing::info!(project = %project.name, "reconnecting");
+        self.window.clear_banner();
+        self.start_project(&project);
+
+        let view = self
+            .state
+            .borrow_mut()
+            .set_connection(&project_id, ConnectionState::Connecting);
+        render(self, &view, &project_id);
     }
 
     /// Spawn a project's child, resolving project trust first.
@@ -321,7 +460,7 @@ impl Ui {
     /// The list comes from the `mcp.json` files, which need no running child;
     /// live state is overlaid when the `/mcp` reply arrives.
     fn show_mcp(&self, project_id: &str) {
-        let Some(project) = self.project(project_id).cloned() else {
+        let Some(project) = self.project(project_id) else {
             return;
         };
 
@@ -671,7 +810,7 @@ impl Ui {
     /// an existing one's summary changed. Selection is matched by path because
     /// a newly created chat has no id the UI has seen yet.
     fn refresh_chats_preserving(&self, project_id: &str, showing: Option<&std::path::Path>) {
-        let Some(project) = self.project(project_id).cloned() else {
+        let Some(project) = self.project(project_id) else {
             return;
         };
         self.open_project(&project);
@@ -692,7 +831,7 @@ impl Ui {
 
     /// Rescan a project's chats and reselect the given session, if present.
     fn refresh_chats(&self, project_id: &str, select: Option<&str>) {
-        let Some(project) = self.project(project_id).cloned() else {
+        let Some(project) = self.project(project_id) else {
             return;
         };
         self.open_project(&project);
@@ -897,50 +1036,7 @@ fn activate(
     let (host, rx) = ProjectHost::new(runtime.clone(), spawn_template);
 
     // Sidebar rows, in registry order. Row index maps to project index.
-    let projects: Vec<ProjectEntry> = registry
-        .iter()
-        .map(|p| {
-            // `--model` accepts `provider/id[:thinking]`, so a project's
-            // reasoning override rides along with its model. A thinking level
-            // without a model has nothing to attach to, and is applied after
-            // connecting instead.
-            let mut spawn_args = Vec::new();
-            if let Some(model) = &p.model {
-                let arg = match &p.thinking_level {
-                    Some(level) => format!("{model}:{level}"),
-                    None => model.clone(),
-                };
-                spawn_args.push("--model".into());
-                spawn_args.push(arg);
-            }
-            // The extension enforces policy out of process, so the file must
-            // exist before its child starts.
-            let inherited = permissions::inherited_default(&config.defaults.permission_policy);
-            let policy_file = match permissions::write_policy(paths, p, inherited) {
-                Ok(path) => path,
-                Err(e) => {
-                    tracing::error!(
-                        error = %e, project = %p.display_name,
-                        "failed to write permission policy; the extension will fail safe to ask"
-                    );
-                    permissions::policy_file(paths, &p.id)
-                }
-            };
-
-            ProjectEntry {
-                id: p.id.clone(),
-                name: p.display_name.clone(),
-                path: p.path.clone(),
-                spawn_args,
-                policy_file,
-            }
-        })
-        .collect();
-
-    for project in &projects {
-        let row = ui::window::project_row(&project.name, &project.path.to_string_lossy());
-        window.sidebar_list.append(&row);
-    }
+    let projects = build_project_entries(&registry, paths, &config.defaults.permission_policy);
     tracing::info!(projects = registry.len(), "loaded project registry");
 
     let sessions_root = pi_client::config::pi_sessions_dir().unwrap_or_else(|| {
@@ -953,7 +1049,7 @@ fn activate(
         host: Rc::new(RefCell::new(host)),
         state: Rc::new(RefCell::new(AppState::new())),
         sessions: Rc::new(SessionRegistry::new()),
-        projects: Rc::new(projects),
+        projects: Rc::new(RefCell::new(projects)),
         current: Rc::new(RefCell::new(None)),
         chats: Rc::new(RefCell::new(chat_list::ChatList::default())),
         sessions_root: Rc::new(sessions_root),
@@ -967,12 +1063,16 @@ fn activate(
         window.show_placeholder();
     }
 
+    // Build the sidebar through the same path used after add/remove, so rows
+    // always carry their remove button.
+    ui.reload_projects();
+
     // Opening a project lazily starts its child (never eagerly at launch).
     window.sidebar_list.connect_row_activated(glib::clone!(
         #[strong]
         ui,
         move |_, row| {
-            let Some(project) = ui.projects.get(row.index() as usize).cloned() else {
+            let Some(project) = ui.projects.borrow().get(row.index() as usize).cloned() else {
                 return;
             };
             ui.window.clear_banner();
@@ -1065,7 +1165,52 @@ fn activate(
         });
     }
 
-    install_actions(app, paths, &window);
+    // The banner's Reconnect button is the only way back from a dead child.
+    window.connect_reconnect(glib::clone!(
+        #[strong]
+        ui,
+        move || ui.reconnect_current()
+    ));
+
+    install_actions(app);
+
+    // Adding a project must show up immediately; previously it only appeared
+    // after a restart.
+    let add_project = gtk::gio::SimpleAction::new("add-project", None);
+    add_project.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let dialog = gtk::FileDialog::builder()
+                .title("Add Project")
+                .modal(true)
+                .build();
+            let ui = ui.clone();
+            dialog.select_folder(
+                Some(&ui.window.window.clone()),
+                gtk::gio::Cancellable::NONE,
+                move |result| match result {
+                    Ok(file) => {
+                        if let Some(path) = file.path() {
+                            match register_project(&ui.paths, &path) {
+                                Ok(name) => {
+                                    ui.reload_projects();
+                                    ui.window.present(&Presentation::Toast {
+                                        message: format!("Added {name}"),
+                                    });
+                                }
+                                Err(message) => {
+                                    ui.window.present(&Presentation::Toast { message });
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => tracing::debug!(error = %e, "folder selection dismissed"),
+                },
+            );
+        }
+    ));
+    app.add_action(&add_project);
 
     // New Chat: `new_session` on the project's existing child, then rescan.
     let new_chat = gtk::gio::SimpleAction::new("new-chat", None);
@@ -1156,7 +1301,27 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
     glib::spawn_future_local(async move {
         let tick = || glib::timeout_future(std::time::Duration::from_millis(400));
 
-        let Some(project) = ui.projects.first().cloned() else {
+        // Exercise add + remove, which only ever worked across a restart.
+        if let Ok(dir) = std::env::var("PIG_SELFTEST_ADD_PROJECT") {
+            let before = ui.projects.borrow().len();
+            match register_project(&ui.paths, std::path::Path::new(&dir)) {
+                Ok(name) => {
+                    ui.reload_projects();
+                    eprintln!(
+                        "SELFTEST: added {name}: {before} -> {} project(s)",
+                        ui.projects.borrow().len()
+                    );
+                }
+                Err(e) => eprintln!("SELFTEST: add failed: {e}"),
+            }
+            // Adding the same path twice must be refused, not duplicated.
+            match register_project(&ui.paths, std::path::Path::new(&dir)) {
+                Ok(_) => eprintln!("SELFTEST: duplicate add WRONGLY succeeded"),
+                Err(e) => eprintln!("SELFTEST: duplicate add refused: {e}"),
+            }
+        }
+
+        let Some(project) = ui.projects.borrow().first().cloned() else {
             eprintln!("SELFTEST: no projects registered");
             app.quit();
             return;
@@ -1401,6 +1566,89 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     .borrow()
                     .as_ref()
                     .and_then(|p| p.file_name().map(|f| f.to_string_lossy().into_owned()))
+            );
+        }
+
+        // Kill the child behind PiG's back, then recover through the banner's
+        // Reconnect button — the path a crashed child actually takes.
+        if std::env::var_os("PIG_SELFTEST_RECONNECT").is_some() {
+            let killed = ui.host.borrow().kill_for_test(&project.id);
+            eprintln!("SELFTEST: killed child = {killed}");
+
+            let mut waited = 0;
+            while waited < 60 && !ui.state.borrow().view(&project.id).is_error() {
+                tick().await;
+                waited += 1;
+            }
+            eprintln!(
+                "SELFTEST: after kill, view = {:?}",
+                ui.state.borrow().view(&project.id)
+            );
+
+            eprintln!("SELFTEST: pressing Reconnect");
+            ui.window.emit_reconnect();
+
+            let mut waited = 0;
+            while waited < 120 && ui.state.borrow().view(&project.id) != ProjectView::Chat {
+                tick().await;
+                waited += 1;
+            }
+            eprintln!(
+                "SELFTEST: after reconnect, view = {:?}, connected = {}",
+                ui.state.borrow().view(&project.id),
+                ui.host.borrow().is_connected(&project.id)
+            );
+
+            // A reconnected child must actually work, not merely report Ready.
+            let session = ui.sessions.get_or_create(&project.id);
+            let before = session.conversation.borrow().turns().len();
+            session.view.set_input("Reply with exactly: RECOVERED");
+            session.view.emit_submit();
+            let mut waited = 0;
+            // Wait for the run to finish, not merely for turns to appear: the
+            // echoed user turn lands first and would be mistaken for a reply.
+            while waited < 200 && (waited < 5 || session.is_running()) {
+                tick().await;
+                waited += 1;
+            }
+            let reply = session
+                .conversation
+                .borrow()
+                .turns()
+                .iter()
+                .skip(before)
+                .filter(|t| t.role == conversation::Role::Assistant)
+                .map(|t| t.text())
+                .find(|t| !t.trim().is_empty())
+                .unwrap_or_default();
+            eprintln!("SELFTEST: post-reconnect assistant reply = {reply:?}");
+        }
+
+        // Removal runs last: it tears down the project just exercised.
+        if std::env::var_os("PIG_SELFTEST_REMOVE_PROJECT").is_some() {
+            let before = ui.projects.borrow().len();
+            let connected = ui.host.borrow().is_connected(&project.id);
+            eprintln!(
+                "SELFTEST: removing {} (connected={connected})",
+                project.name
+            );
+
+            // Drive the registry path the dialog's Remove response triggers.
+            ui.host.borrow_mut().stop(&project.id);
+            let file = ui.paths.projects_file();
+            let mut registry = pi_client::project::ProjectRegistry::load(&file).expect("registry");
+            registry.remove(&project.id).expect("remove");
+            registry.save(&file).expect("save");
+            ui.reload_projects();
+
+            eprintln!(
+                "SELFTEST: removed: {before} -> {} project(s); child stopped={}",
+                ui.projects.borrow().len(),
+                !ui.host.borrow().is_connected(&project.id)
+            );
+            eprintln!(
+                "SELFTEST: current project cleared = {}",
+                ui.current.borrow().is_none()
             );
         }
 
@@ -1800,33 +2048,11 @@ fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiReq
         .answer_extension_ui(project_id, ExtensionUiResponse::cancelled(&id));
 }
 
-fn install_actions(app: &adw::Application, paths: &Paths, window: &MainWindow) {
-    let add_project = gtk::gio::SimpleAction::new("add-project", None);
-    add_project.connect_activate(glib::clone!(
-        #[strong(rename_to = parent)]
-        window.window,
-        #[strong]
-        paths,
-        move |_, _| {
-            let dialog = gtk::FileDialog::builder()
-                .title("Add Project")
-                .modal(true)
-                .build();
-            let paths = paths.clone();
-            dialog.select_folder(Some(&parent), gtk::gio::Cancellable::NONE, move |result| {
-                match result {
-                    Ok(file) => {
-                        if let Some(path) = file.path() {
-                            register_project(&paths, &path);
-                        }
-                    }
-                    Err(e) => tracing::debug!(error = %e, "folder selection dismissed"),
-                }
-            });
-        }
-    ));
-    app.add_action(&add_project);
-
+/// Actions that need neither the project list nor the window.
+///
+/// `add-project` is installed alongside the UI instead, because it has to
+/// refresh the sidebar after registering.
+fn install_actions(app: &adw::Application) {
     let quit = gtk::gio::SimpleAction::new("quit", None);
     quit.connect_activate(glib::clone!(
         #[weak]
@@ -1837,25 +2063,77 @@ fn install_actions(app: &adw::Application, paths: &Paths, window: &MainWindow) {
     app.set_accels_for_action("app.quit", &["<primary>q"]);
 }
 
-fn register_project(paths: &Paths, path: &std::path::Path) {
-    let file = paths.projects_file();
-    let mut registry = match ProjectRegistry::load(&file) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!(error = %e, "cannot read project registry");
-            return;
-        }
-    };
-
-    match registry.add(pi_client::project::Project::new(path)) {
-        Ok(project) => {
-            let id = project.id.clone();
-            if let Err(e) = registry.save(&file) {
-                tracing::error!(error = %e, "failed to save project registry");
-            } else {
-                tracing::info!(project_id = %id, path = %path.display(), "registered project");
+/// Build sidebar entries from the registry, writing each project's permission
+/// policy so the enforcing extension can read it before its child starts.
+fn build_project_entries(
+    registry: &ProjectRegistry,
+    paths: &Paths,
+    permission_default: &str,
+) -> Vec<ProjectEntry> {
+    let inherited = permissions::inherited_default(permission_default);
+    registry
+        .iter()
+        .map(|p| {
+            // `--model` accepts `provider/id[:thinking]`, so a project's
+            // reasoning override rides along with its model. A thinking level
+            // without a model has nothing to attach to, and is applied after
+            // connecting instead.
+            let mut spawn_args = Vec::new();
+            if let Some(model) = &p.model {
+                let arg = match &p.thinking_level {
+                    Some(level) => format!("{model}:{level}"),
+                    None => model.clone(),
+                };
+                spawn_args.push("--model".into());
+                spawn_args.push(arg);
             }
-        }
-        Err(e) => tracing::warn!(error = %e, "project not added"),
-    }
+
+            let policy_file = match permissions::write_policy(paths, p, inherited) {
+                Ok(path) => path,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e, project = %p.display_name,
+                        "failed to write permission policy; the extension will fail safe to ask"
+                    );
+                    permissions::policy_file(paths, &p.id)
+                }
+            };
+
+            ProjectEntry {
+                id: p.id.clone(),
+                name: p.display_name.clone(),
+                path: p.path.clone(),
+                spawn_args,
+                policy_file,
+            }
+        })
+        .collect()
+}
+
+/// Register a directory as a project. Returns its display name, or a
+/// user-facing message explaining why it was not added.
+fn register_project(paths: &Paths, path: &std::path::Path) -> Result<String, String> {
+    let file = paths.projects_file();
+    let mut registry = ProjectRegistry::load(&file).map_err(|e| {
+        tracing::error!(error = %e, "cannot read project registry");
+        format!("Could not read the project list: {e}")
+    })?;
+
+    let project = registry
+        .add(pi_client::project::Project::new(path))
+        .map_err(|e| {
+            // A duplicate path is the common case and worth saying plainly
+            // rather than only logging.
+            tracing::warn!(error = %e, "project not added");
+            e.to_string()
+        })?;
+
+    let (id, name) = (project.id.clone(), project.display_name.clone());
+    registry.save(&file).map_err(|e| {
+        tracing::error!(error = %e, "failed to save project registry");
+        format!("Could not save the project list: {e}")
+    })?;
+
+    tracing::info!(project_id = %id, path = %path.display(), "registered project");
+    Ok(name)
 }

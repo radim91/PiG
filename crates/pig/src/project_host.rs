@@ -257,6 +257,17 @@ impl ProjectHost {
         self.states.insert(project_id.to_string(), state);
     }
 
+    /// Clear a dead project's state so it can be spawned again.
+    ///
+    /// A dead project is otherwise refused by `ensure_started`, which is what
+    /// keeps "no auto-restart on crash" true. Reconnecting is the explicit
+    /// user action that opts back in.
+    pub fn reset_for_reconnect(&mut self, project_id: &str) {
+        self.children.remove(project_id);
+        self.states
+            .insert(project_id.to_string(), ConnectionState::Idle);
+    }
+
     /// Register a freshly spawned child so commands can reach it.
     pub fn register_child(&mut self, project_id: &str, child: ChildHandle) {
         self.children.insert(project_id.to_string(), child);
@@ -408,6 +419,45 @@ impl ProjectHost {
             .instrument(span),
         );
         true
+    }
+
+    /// Kill a project's child abruptly, leaving its state untouched.
+    ///
+    /// Used by the self-test to simulate a crash: the event pump sees the exit
+    /// and reports it as a dead connection, exactly as a real crash would.
+    pub fn kill_for_test(&self, project_id: &str) -> bool {
+        let Some(child) = self.children.get(project_id).cloned() else {
+            return false;
+        };
+        self.runtime.spawn(async move {
+            let _ = child.lock().await.kill().await;
+        });
+        true
+    }
+
+    /// Stop one project's child, e.g. when the project is removed.
+    ///
+    /// Without this the child would keep running with nothing able to reach or
+    /// kill it until the app quits.
+    pub fn stop(&mut self, project_id: &str) {
+        self.states.remove(project_id);
+        let Some(child) = self.children.remove(project_id) else {
+            return;
+        };
+        tracing::info!(project_id, "stopping pi");
+        self.runtime.spawn(async move {
+            let mut transport = child.lock().await;
+            match tokio::time::timeout(std::time::Duration::from_secs(5), transport.shutdown())
+                .await
+            {
+                Ok(Ok(code)) => tracing::info!(?code, "pi exited"),
+                Ok(Err(e)) => tracing::warn!(error = %e, "error during shutdown"),
+                Err(_) => {
+                    tracing::warn!("pi did not exit in time; killing");
+                    let _ = transport.kill().await;
+                }
+            }
+        });
     }
 
     /// Kill every child. Called once, on app quit.
@@ -694,6 +744,49 @@ mod tests {
         // A response without the field (or a null payload) is not a veto.
         assert!(!was_cancelled(&json!({})));
         assert!(!was_cancelled(&serde_json::Value::Null));
+    }
+
+    #[test]
+    fn stopping_a_project_forgets_its_child_and_state() {
+        let rt = RuntimeHandle::new().unwrap();
+        let (mut host, _rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
+        let (transport, _events) = rt.handle().block_on(async {
+            let mut cfg = SpawnConfig::new(std::env::temp_dir());
+            cfg.binary = "sh".into();
+            cfg.extra_args = vec!["-c".into(), "sleep 2".into()];
+            Transport::spawn(&cfg).await.expect("spawn stub")
+        });
+        host.register_child("p1", Arc::new(Mutex::new(transport)));
+        host.set_state("p1", ConnectionState::Ready);
+
+        host.stop("p1");
+        assert!(!host.is_connected("p1"));
+        assert_eq!(host.state("p1"), ConnectionState::Idle);
+        // Commands must no longer reach a stopped project.
+        assert!(!host.send("p1", ProjectCommand::Abort));
+    }
+
+    #[test]
+    fn stopping_an_unknown_project_is_harmless() {
+        let (mut host, _rx) = host();
+        host.stop("nope");
+        assert_eq!(host.state("nope"), ConnectionState::Idle);
+    }
+
+    #[test]
+    fn reconnect_clears_dead_state_so_a_respawn_is_allowed() {
+        let (mut host, _rx) = host();
+        host.set_state(
+            "p1",
+            ConnectionState::Dead(DeadReason::Exited { code: Some(1) }),
+        );
+        assert!(host.state("p1").is_dead());
+        assert!(!host.state("p1").needs_spawn());
+
+        host.reset_for_reconnect("p1");
+        assert_eq!(host.state("p1"), ConnectionState::Idle);
+        assert!(host.state("p1").needs_spawn());
+        assert!(!host.is_connected("p1"));
     }
 
     #[test]

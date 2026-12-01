@@ -248,6 +248,19 @@ impl MainWindow {
         self.usage_button.set_visible(false);
     }
 
+    /// Run `f` when the banner's Reconnect button is pressed.
+    ///
+    /// Must be connected: the banner is shown for a dead child, and a button
+    /// that does nothing is worse than no button at all.
+    pub fn connect_reconnect<F: Fn() + 'static>(&self, f: F) {
+        self.banner.connect_button_clicked(move |_| f());
+    }
+
+    /// Trigger Reconnect as a button press would. Used by the self-test.
+    pub fn emit_reconnect(&self) {
+        self.banner.emit_by_name::<()>("button-clicked", &[]);
+    }
+
     /// Hide the model controls, e.g. when no project is connected.
     pub fn hide_model_controls(&self) {
         self.model_button.set_visible(false);
@@ -273,6 +286,34 @@ impl MainWindow {
     pub fn set_content_title(&self, title: &str, subtitle: &str) {
         self.content_title.set_title(title);
         self.content_title.set_subtitle(subtitle);
+    }
+
+    /// Replace the project list rows.
+    ///
+    /// `on_remove` receives the row index of a project the user asked to
+    /// remove; the caller maps that back to a project.
+    pub fn populate_projects<F>(&self, names_and_paths: &[(String, String)], on_remove: F)
+    where
+        F: Fn(usize) + Clone + 'static,
+    {
+        while let Some(child) = self.sidebar_list.first_child() {
+            self.sidebar_list.remove(&child);
+        }
+        for (index, (name, path)) in names_and_paths.iter().enumerate() {
+            let row = project_row(name, path);
+
+            let remove = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text("Remove project")
+                .valign(gtk::Align::Center)
+                .css_classes(["flat", "circular"])
+                .build();
+            let handler = on_remove.clone();
+            remove.connect_clicked(move |_| handler(index));
+            row.add_suffix(&remove);
+
+            self.sidebar_list.append(&row);
+        }
     }
 
     /// Replace the chat list rows.

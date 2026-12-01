@@ -64,6 +64,13 @@ pub enum ProjectView {
     Error { message: String, reconnect: bool },
 }
 
+impl ProjectView {
+    /// Whether this view is the error-banner state.
+    pub fn is_error(&self) -> bool {
+        matches!(self, ProjectView::Error { .. })
+    }
+}
+
 /// Per-project UI state derived from `pi-client` connection state.
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
@@ -126,6 +133,29 @@ impl AppState {
             None => true,
             Some(state) => state.needs_spawn(),
         }
+    }
+
+    /// Clear a dead project back to idle so it can be spawned again.
+    ///
+    /// Recovery from a dead child is always an explicit user action
+    /// ([`ConnectionState::needs_spawn`] deliberately refuses while dead), so
+    /// this is the one way back. Returns `false` when the project was not dead,
+    /// which means the caller raced the state and must not respawn.
+    pub fn reset_for_reconnect(&mut self, project_id: &str) -> bool {
+        let Some(entry) = self.projects.get_mut(project_id) else {
+            return false;
+        };
+        if !entry
+            .connection
+            .as_ref()
+            .is_some_and(ConnectionState::is_dead)
+        {
+            return false;
+        }
+        entry.connection = Some(ConnectionState::Idle);
+        entry.banner = None;
+        entry.running = false;
+        true
     }
 
     /// Mark a run started/finished. Idle is `agent_settled`, not `agent_end`.
@@ -249,6 +279,46 @@ mod tests {
         assert_eq!(state.connected_projects(), vec!["a", "b"]);
         assert!(state.is_running("a"));
         assert!(!state.is_running("b"));
+    }
+
+    #[test]
+    fn reconnect_returns_a_dead_project_to_idle() {
+        let mut state = AppState::new();
+        state.set_connection("p1", dead(DeadReason::Exited { code: Some(1) }));
+        assert!(!state.should_spawn_on_open("p1"));
+
+        assert!(state.reset_for_reconnect("p1"));
+        assert_eq!(state.view("p1"), ProjectView::Placeholder);
+        assert!(
+            state.should_spawn_on_open("p1"),
+            "after an explicit reconnect the project may spawn again"
+        );
+        assert!(state.banner("p1").is_none());
+    }
+
+    #[test]
+    fn reconnect_refuses_when_the_project_is_not_dead() {
+        let mut state = AppState::new();
+        // Unknown project.
+        assert!(!state.reset_for_reconnect("p1"));
+
+        // Live project: resetting would orphan a running child.
+        state.set_connection("p1", ConnectionState::Ready);
+        assert!(!state.reset_for_reconnect("p1"));
+        assert_eq!(state.view("p1"), ProjectView::Chat);
+
+        state.set_connection("p1", ConnectionState::Connecting);
+        assert!(!state.reset_for_reconnect("p1"));
+    }
+
+    #[test]
+    fn reconnect_clears_a_stale_running_flag() {
+        let mut state = AppState::new();
+        state.set_connection("p1", ConnectionState::Ready);
+        state.set_running("p1", true);
+        state.set_connection("p1", dead(DeadReason::TransportLost { detail: "x".into() }));
+        state.reset_for_reconnect("p1");
+        assert!(!state.is_running("p1"));
     }
 
     #[test]
