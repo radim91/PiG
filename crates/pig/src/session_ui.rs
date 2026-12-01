@@ -55,6 +55,19 @@ impl ChatSession {
         self.view.apply(&self.conversation.borrow(), &change);
     }
 
+    /// Show the result of a slash command the user invoked.
+    ///
+    /// Rendered as a system turn: it is presentation, not conversation — the
+    /// command never reached the model and is not part of the session, so it
+    /// must not look like a message either side sent.
+    pub fn echo_command_output(&self, command: &str, output: &str) {
+        let change = self
+            .conversation
+            .borrow_mut()
+            .push_command_output(command, output);
+        self.view.apply(&self.conversation.borrow(), &change);
+    }
+
     /// Replace the transcript, e.g. after switching chats.
     pub fn load(&self, messages: Vec<pi_client::rpc::Message>) {
         let change = self.conversation.borrow_mut().load(messages);

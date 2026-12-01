@@ -488,6 +488,20 @@ sidebar_scroll = 0
 
   Command names may contain spaces (`/remote-pi daemon start`), so matching takes the
   longest registered name.
+
+  An extension command's output is a `notify` whose id is unrelated to the `prompt`
+  request id, and which arrives *before* the response, so correlation is positional:
+  PiG marks a project as awaiting output at send time and attributes the next
+  notification to it (`command_output.rs`), rendering it as a system turn in the
+  transcript. The marker is deliberately not time-bounded — measured, a notify can
+  arrive minutes later when the UI thread is saturated, so any useful timeout also
+  discards real answers. Parsing `/mcp`'s text into the MCP panel must not consume the
+  notification: a command the user typed is owed a visible answer.
+
+  Typing `/` offers completions from the registry (substring, case-insensitive, so
+  multi-word names are reachable). A name matching nothing shows an explicit "no
+  matching command" rather than hiding the popover, since a silent popover looks exactly
+  like a valid command.
 - **Attachments**: any file type the user picks. Drag-and-drop onto the chat, clipboard paste,
   and a file picker.
 

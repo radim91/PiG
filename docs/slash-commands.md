@@ -85,6 +85,38 @@ So one code path serves both run states, which is what
 separately registered. A prefix match must therefore take the **longest**
 matching name, or arguments get parsed as a shorter command's arguments.
 
+### A command's output is a notify, correlated positionally
+
+An extension command writes nothing to the transcript. Its entire output is a
+fire-and-forget `notify` whose `id` is a fresh UUID unrelated to the `prompt`
+request id, so there is nothing to correlate on. Measured ordering:
+
+```
+523.44ms  EXT_UI notify  {"message":"gimp: disabled (codemode)\n…"}
+523.52ms  response for /mcp -> handled
+```
+
+The notify arrives **before** the response, so waiting for the response and
+then listening would miss it. PiG instead records "a command was submitted for
+this project" at send time and attributes the next notify to it
+(`command_output.rs`).
+
+That marker is deliberately **not** time-bounded. A 30s expiry was tried first
+and measured wrong: under a saturated UI thread the notify arrived ~3 minutes
+after submission, where an idle child answered in 523ms. Any timeout short
+enough to be useful is short enough to discard a real answer under load.
+Bounding comes from narrowness instead — armed only by a user-typed command,
+one per project, consumed by the first notification, cleared when the child
+dies.
+
+### Updating the MCP panel must not consume the notification
+
+`/mcp`'s notify is also the only source of live MCP server state, so PiG parses
+it into the MCP panel. The original code `return`ed after doing so, which meant
+a user who typed `/mcp` saw **nothing at all**: the answer vanished into a panel
+they may not have had open. Parsing now updates the panel and falls through to
+rendering, so the two uses do not compete.
+
 ### Executing an arbitrary extension command has side effects
 
 `/mcp` reports state and returns immediately. A bare `/remote-pi` joins a mesh

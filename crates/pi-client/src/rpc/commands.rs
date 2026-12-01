@@ -70,6 +70,52 @@ impl Submission {
     }
 }
 
+/// A command offered as a completion for what the user has typed so far.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion<'a> {
+    pub name: &'a str,
+    pub description: Option<&'a str>,
+    /// `extension`, `prompt`, `skill`, … as reported by `get_commands`.
+    pub source: Option<&'a str>,
+}
+
+/// Commands matching a partially typed `/`-prefixed line.
+///
+/// Returns `None` when `input` is not a command being typed, so the caller can
+/// distinguish "no popover" from "popover with no matches" — the latter is
+/// worth showing, because it tells the user the name is wrong *before* they
+/// submit and discover pi would have sent it to the model as prose.
+///
+/// Matching is a case-insensitive substring over the name, not a prefix:
+/// multi-word names like `remote-pi daemon start` are otherwise unreachable
+/// without typing the leading segment exactly.
+pub fn complete<'a>(input: &str, commands: &'a [CommandInfo]) -> Option<Vec<Completion<'a>>> {
+    let trimmed = input.trim_start();
+    let rest = trimmed.strip_prefix(PREFIX)?;
+
+    // Only while still on the command itself. Once the user has typed an
+    // argument the name is settled, and a popover would sit in the way.
+    if rest.contains('\n') {
+        return None;
+    }
+
+    let needle = rest.to_lowercase();
+    let mut matches: Vec<Completion<'a>> = commands
+        .iter()
+        .filter(|c| needle.is_empty() || c.name.to_lowercase().contains(&needle))
+        .map(|c| Completion {
+            name: c.name.as_str(),
+            description: c.description.as_deref(),
+            source: c.source.as_deref(),
+        })
+        .collect();
+
+    // Shortest first: `/mcp` should outrank `/mcp login` when both match, and
+    // an exact name should never be buried under its own subcommands.
+    matches.sort_by(|a, b| a.name.len().cmp(&b.name.len()).then(a.name.cmp(b.name)));
+    Some(matches)
+}
+
 /// The command name at the start of `input`, if it is shaped like one.
 ///
 /// Returns the longest registered name that matches, because extension command
@@ -283,6 +329,63 @@ mod tests {
         // Registry not fetched yet: let Pi arbitrate rather than refuse a
         // command that is probably valid.
         assert_eq!(classify("/mcp", &[]), Submission::Chat);
+    }
+
+    #[test]
+    fn completion_is_offered_only_while_typing_a_command() {
+        assert!(complete("hello", &registry()).is_none());
+        assert!(complete("look at src/main.rs", &registry()).is_none());
+        // A bare slash offers everything: that is the discovery case.
+        assert_eq!(complete("/", &registry()).unwrap().len(), registry().len());
+    }
+
+    #[test]
+    fn completion_matches_anywhere_in_a_multi_word_name() {
+        // Prefix-only matching would make `remote-pi daemon start`
+        // unreachable without typing the leading segment exactly.
+        let r = registry();
+        let found = complete("/daemon", &r).unwrap();
+        assert_eq!(
+            found.iter().map(|c| c.name).collect::<Vec<_>>(),
+            vec!["remote-pi daemon start"]
+        );
+    }
+
+    #[test]
+    fn completion_is_case_insensitive() {
+        let r = registry();
+        let found = complete("/MCP", &r).unwrap();
+        assert_eq!(
+            found.iter().map(|c| c.name).collect::<Vec<_>>(),
+            vec!["mcp"]
+        );
+    }
+
+    #[test]
+    fn an_exact_name_outranks_its_subcommands() {
+        let r = registry();
+        let found = complete("/remote-pi", &r).unwrap();
+        assert_eq!(found[0].name, "remote-pi");
+    }
+
+    #[test]
+    fn a_wrong_name_completes_to_an_empty_list_not_to_nothing() {
+        // Some(vec![]) means "show that nothing matches"; None would mean
+        // "this is not a command at all" and hide the popover, which is how a
+        // typo currently reaches submission unnoticed.
+        assert_eq!(complete("/nope-xyz", &registry()), Some(vec![]));
+    }
+
+    #[test]
+    fn completion_stops_once_the_line_is_multi_line() {
+        assert!(complete("/mcp\nmore text", &registry()).is_none());
+    }
+
+    #[test]
+    fn completion_carries_description_and_source() {
+        let r = registry();
+        let found = complete("/fix-tests", &r).unwrap();
+        assert_eq!(found[0].source, Some("prompt"));
     }
 
     #[test]

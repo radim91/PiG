@@ -33,6 +33,11 @@ pub struct ChatView {
     pub model_button: gtk::MenuButton,
     pub thinking_button: gtk::MenuButton,
     status: gtk::Label,
+    /// Slash-command completions, anchored under the composer.
+    command_popover: gtk::Popover,
+    command_list: gtk::ListBox,
+    /// Completions currently listed, so a click knows what it picked.
+    command_names: Rc<RefCell<Vec<String>>>,
     /// Files staged for the next message.
     attachments: Rc<RefCell<Vec<crate::attachment::Attachment>>>,
     /// Widgets currently rendered, parallel to `Conversation::turns()`, so an
@@ -180,6 +185,28 @@ impl ChatView {
         controls.append(&stop_button);
         controls.append(&send_button);
 
+        // Slash-command completions. Parented to the entry and explicitly
+        // non-focusable: the list is a hint, and stealing focus mid-typing
+        // would break the very input it is completing.
+        let command_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(["boxed-list"])
+            .build();
+        let command_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(260)
+            .propagate_natural_height(true)
+            .width_request(420)
+            .child(&command_list)
+            .build();
+        let command_popover = gtk::Popover::builder()
+            .autohide(false)
+            .has_arrow(false)
+            .position(gtk::PositionType::Top)
+            .child(&command_scroller)
+            .build();
+        command_popover.set_parent(&entry);
+
         // One card holding the text and its controls.
         let composer_card = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -234,6 +261,9 @@ impl ChatView {
             model_button,
             thinking_button,
             status,
+            command_popover,
+            command_list,
+            command_names: Rc::new(RefCell::new(Vec::new())),
             rows: std::cell::RefCell::new(Vec::new()),
             attachments: Rc::new(RefCell::new(Vec::new())),
         };
@@ -522,15 +552,110 @@ impl ChatView {
 
         // Enter sends; Shift+Enter inserts a newline.
         let keys = gtk::EventControllerKey::new();
+        let popover = self.command_popover.clone();
         keys.connect_key_pressed(move |_, key, _, modifier| {
+            // Escape dismisses the completion list without touching the text.
+            // The popover is `autohide(false)` — so it never steals focus —
+            // which also means it will not close itself.
+            if key == gtk::gdk::Key::Escape && popover.is_visible() {
+                popover.popdown();
+                return glib::Propagation::Stop;
+            }
             let is_enter = matches!(key, gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter);
             if is_enter && !modifier.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                popover.popdown();
                 f();
                 return glib::Propagation::Stop;
             }
             glib::Propagation::Proceed
         });
         self.entry.add_controller(keys);
+    }
+
+    /// The composer's current text, uninterpreted.
+    pub fn input_text(&self) -> String {
+        let buffer = self.entry.buffer();
+        let (start, end) = buffer.bounds();
+        buffer.text(&start, &end, false).to_string()
+    }
+
+    /// Show completions for what is being typed, or hide the popover.
+    ///
+    /// Takes already-resolved completions rather than the registry: deciding
+    /// *what* matches is `pi-client`'s job and is unit tested there, so this
+    /// is only rendering.
+    pub fn show_completions(&self, completions: Option<Vec<(String, Option<String>)>>) {
+        let Some(completions) = completions else {
+            self.command_popover.popdown();
+            return;
+        };
+
+        while let Some(child) = self.command_list.first_child() {
+            self.command_list.remove(&child);
+        }
+        self.command_names.borrow_mut().clear();
+
+        if completions.is_empty() {
+            // Say so rather than hiding: a silent popover looks the same as a
+            // valid command, which is how a typo reaches submission.
+            let row = adw::ActionRow::builder()
+                .title("No matching command")
+                .css_classes(["dim-label"])
+                .build();
+            self.command_list.append(&row);
+        } else {
+            for (name, description) in &completions {
+                let row = adw::ActionRow::builder()
+                    .title(glib::markup_escape_text(&format!("/{name}")))
+                    .activatable(true)
+                    .build();
+                if let Some(d) = description {
+                    row.set_subtitle(&glib::markup_escape_text(d));
+                }
+                self.command_list.append(&row);
+                self.command_names.borrow_mut().push(name.clone());
+            }
+        }
+
+        self.command_popover.popup();
+    }
+
+    /// True while the completion popover is on screen.
+    pub fn completions_visible(&self) -> bool {
+        self.command_popover.is_visible()
+    }
+
+    /// Completions currently offered, for the self-test.
+    pub fn completion_names(&self) -> Vec<String> {
+        self.command_names.borrow().clone()
+    }
+
+    pub fn hide_completions(&self) {
+        self.command_popover.popdown();
+    }
+
+    /// Replace the composer's text with `name`'s invocation, ready for args.
+    pub fn accept_completion(&self, name: &str) {
+        self.entry.buffer().set_text(&format!("/{name} "));
+        let buffer = self.entry.buffer();
+        buffer.place_cursor(&buffer.end_iter());
+        self.command_popover.popdown();
+        self.entry.grab_focus();
+    }
+
+    /// Run `f` when a completion row is activated.
+    pub fn connect_completion_picked<F: Fn(String) + 'static>(&self, f: F) {
+        let names = self.command_names.clone();
+        self.command_list.connect_row_activated(move |_, row| {
+            if let Some(name) = names.borrow().get(row.index() as usize) {
+                f(name.clone());
+            }
+        });
+    }
+
+    /// Run `f` whenever the composer's text changes.
+    pub fn connect_input_changed<F: Fn() + 'static>(&self, f: F) {
+        self.entry.buffer().connect_changed(move |_| f());
     }
 
     pub fn connect_stop<F: Fn() + 'static>(&self, f: F) {

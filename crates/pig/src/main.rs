@@ -7,6 +7,7 @@ mod app_state;
 mod attachment;
 mod branching;
 mod chat_list;
+mod command_output;
 mod compaction;
 mod conversation;
 mod export;
@@ -71,6 +72,8 @@ struct Ui {
     usage: Rc<RefCell<Option<usage::UsageSummary>>>,
     /// Latest MCP server state, parsed from `/mcp`'s notify output.
     mcp_status: Rc<RefCell<std::collections::BTreeMap<String, pi_client::project::ServerState>>>,
+    /// Commands the user submitted that are still expecting their output.
+    pending_commands: Rc<RefCell<command_output::PendingCommands>>,
     /// Slash commands the connected project offers, from `get_commands`.
     ///
     /// Per-project rather than global: extensions, skills and prompt templates
@@ -1461,8 +1464,10 @@ impl Ui {
                 // An extension command starts no run and produces no
                 // transcript entry; its output arrives as a notify. Echoing it
                 // as a user message would leave a turn that never gets a
-                // reply.
+                // reply — instead, claim the notify that follows so the output
+                // is rendered where the user asked for it.
                 if kind.requires_prompt() {
+                    ui.pending_commands.borrow_mut().expect(&id, text.trim());
                     return;
                 }
                 session.echo_user(prompt.message);
@@ -1470,6 +1475,41 @@ impl Ui {
                 ui.window.present(&Presentation::Toast {
                     message: "Not connected to Pi".into(),
                 });
+            }
+        });
+
+        // Slash-command discovery: the registry has dozens of entries and
+        // nothing in the UI previously revealed any of them, so a user had to
+        // know a name exactly to use it at all.
+        let ui = self.clone();
+        let id = project_id.to_string();
+        let weak = Rc::downgrade(session);
+        session.view.connect_input_changed(move || {
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            let text = session.view.input_text();
+            let commands = ui.commands.borrow();
+            let known = commands.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+            // Registry not fetched yet: nothing useful to offer, and guessing
+            // would be worse than staying quiet.
+            if known.is_empty() {
+                session.view.hide_completions();
+                return;
+            }
+            let completions = pi_client::rpc::complete(&text, known).map(|found| {
+                found
+                    .into_iter()
+                    .map(|c| (c.name.to_string(), c.description.map(str::to_owned)))
+                    .collect::<Vec<_>>()
+            });
+            session.view.show_completions(completions);
+        });
+
+        let weak = Rc::downgrade(session);
+        session.view.connect_completion_picked(move |name| {
+            if let Some(session) = weak.upgrade() {
+                session.view.accept_completion(&name);
             }
         });
 
@@ -1651,6 +1691,7 @@ fn activate(
         usage: Rc::new(RefCell::new(None)),
         mcp_status: Rc::new(RefCell::new(Default::default())),
         commands: Rc::new(RefCell::new(Default::default())),
+        pending_commands: Rc::new(RefCell::new(Default::default())),
     };
 
     if registry.is_empty() {
@@ -2381,6 +2422,38 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             return;
         }
 
+        // Completion: typing `/` must reveal the registry, and a wrong name
+        // must say so rather than silently looking valid.
+        if std::env::var_os("PIG_SELFTEST_COMPLETE").is_some() {
+            let session = ui.sessions.get_or_create(&project.id);
+            for probe in ["/", "/mc", "/daemon", "/nope-xyz", "hello"] {
+                session.view.set_input(probe);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                let names = session.view.completion_names();
+                eprintln!(
+                    "SELFTEST: complete {probe:?} visible={} n={} first={:?}",
+                    session.view.completions_visible(),
+                    names.len(),
+                    names.first()
+                );
+            }
+            // Picking a completion must leave the composer ready for args.
+            session.view.set_input("/mc");
+            for _ in 0..5 {
+                tick().await;
+            }
+            session.view.accept_completion("mcp");
+            eprintln!(
+                "SELFTEST: after accept input={:?} visible={}",
+                session.view.input_text(),
+                session.view.completions_visible()
+            );
+            app.quit();
+            return;
+        }
+
         // Drive a TUI-only slash command through the real composer, to prove
         // it reaches PiG's action rather than being sent to the model as prose.
         if let Ok(command) = std::env::var("PIG_SELFTEST_SLASH") {
@@ -2389,11 +2462,31 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             eprintln!("SELFTEST: submitting {command} (turns={before})");
             session.view.set_input(&command);
             session.view.emit_submit();
-            for _ in 0..60 {
+            // Long enough for an extension command to actually report: the
+            // probe measured `/remote-pi status` taking 4.5s before its
+            // notify arrived.
+            for _ in 0..600 {
                 tick().await;
             }
-            // A locally handled command must not appear in the transcript:
-            // no user turn echoed, and no run started.
+            // A locally handled command echoes no user turn and starts no
+            // run; an extension command appends exactly one system turn
+            // carrying its output.
+            // Look for the command's own turn rather than the last one: the
+            // self-test runs against a live session, so an unrelated run can
+            // append after it.
+            eprintln!(
+                "SELFTEST: command output turn for {command}: {:?}",
+                session
+                    .conversation
+                    .borrow()
+                    .turns()
+                    .iter()
+                    .find(|t| t.text().starts_with(&command))
+                    .map(|t| (
+                        format!("{:?}", t.role),
+                        t.text().chars().take(80).collect::<String>()
+                    ))
+            );
             eprintln!(
                 "SELFTEST: after {command}: turns={} input={:?}",
                 session.conversation.borrow().turns().len(),
@@ -2657,6 +2750,14 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                 .state
                 .borrow_mut()
                 .set_connection(&project_id, state.clone());
+
+            // A child that died owes no command output. Done before the
+            // focus check below, which returns early: a background project's
+            // stale expectation must be dropped too, or it would claim an
+            // unrelated notification after the user reconnects.
+            if state.reason().is_some() {
+                ui.pending_commands.borrow_mut().clear(&project_id);
+            }
 
             // Only the focused project may repaint the content area; a
             // background project's state change must not steal the view.
@@ -3043,8 +3144,12 @@ fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiReq
             }
 
             // `/mcp` answers through this channel — it is the only server
-            // status RPC exposes. A notify PiG cannot parse is just a
-            // notification, so this never swallows anything.
+            // status RPC exposes — so its text also feeds the MCP panel.
+            //
+            // Updating the panel must NOT consume the notification: when the
+            // user typed `/mcp` themselves they are owed a visible answer, and
+            // routing it silently into a panel they may not even have open
+            // looks exactly like the command doing nothing.
             let parsed = pi_client::project::mcp::parse_status(message);
             if !parsed.is_empty() {
                 tracing::debug!(servers = parsed.len(), "parsed mcp status");
@@ -3052,12 +3157,27 @@ fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiReq
                 if let Some(id) = ui.current.borrow().clone() {
                     ui.refresh_details(&id);
                 }
-                return;
             }
 
-            ui.window.present(&Presentation::Toast {
-                message: message.clone(),
-            });
+            // Output of a command the user invoked belongs in the transcript,
+            // where it persists next to the command; an unsolicited
+            // notification is transient and stays a toast.
+            let route = ui.pending_commands.borrow_mut().route(project_id, message);
+            match route {
+                command_output::NotifyRoute::CommandOutput { command, message } => {
+                    tracing::debug!(project_id, command, "rendering command output");
+                    if let Some(session) = ui.sessions.get(project_id) {
+                        session.echo_command_output(&command, &message);
+                    } else {
+                        // No open chat to render into: better a toast than
+                        // dropping the answer the user asked for.
+                        ui.window.present(&Presentation::Toast { message });
+                    }
+                }
+                command_output::NotifyRoute::Toast { message } => {
+                    ui.window.present(&Presentation::Toast { message });
+                }
+            }
         } else {
             tracing::debug!(
                 project_id,

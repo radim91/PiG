@@ -261,6 +261,21 @@ impl Conversation {
         Change::Appended(self.turns.len() - 1)
     }
 
+    /// Append the output of a locally invoked slash command.
+    ///
+    /// A system turn, because the command never reached the model: it is not
+    /// part of the conversation, and rendering it as a user or assistant
+    /// message would misrepresent the session. Pi's own transcript has no
+    /// record of it either, so this is local-only and disappears on reload —
+    /// correct, since it reflects a UI action rather than session state.
+    pub fn push_command_output(&mut self, command: &str, output: &str) -> Change {
+        let mut turn = Turn::new(Role::System);
+        turn.blocks
+            .push(Block::Text(format!("{command}\n\n{output}")));
+        self.turns.push(turn);
+        Change::Appended(self.turns.len() - 1)
+    }
+
     /// Fold one session event into the transcript.
     pub fn apply(&mut self, event: &Event) -> Change {
         match event {
