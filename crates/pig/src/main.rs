@@ -7,6 +7,7 @@ mod app_state;
 mod chat_list;
 mod conversation;
 mod logging;
+mod model_picker;
 mod permissions;
 mod project_host;
 mod runtime;
@@ -46,6 +47,8 @@ struct Ui {
     /// `config.toml`'s `[defaults] permission_policy`, inherited by projects
     /// that set none of their own.
     permission_default: Rc<str>,
+    /// Model and reasoning state for the project on screen.
+    picker: Rc<RefCell<model_picker::ModelPicker>>,
 }
 
 #[derive(Clone)]
@@ -166,6 +169,231 @@ impl Ui {
         self.window.set_content_title(&entry.title, &entry.subtitle);
         self.show_chat(project_id);
         self.remember_chat(project_id, Some(&entry.session_id));
+    }
+
+    /// Ask a connected project what models and levels it offers.
+    ///
+    /// Sequenced: `get_available_thinking_levels` answers for whatever model is
+    /// current when Pi handles it, so it must follow `get_state` rather than
+    /// race it.
+    fn refresh_models(&self, project_id: &str) {
+        self.host.borrow().send_sequence(
+            project_id,
+            vec![
+                ProjectCommand::GetAvailableModels,
+                ProjectCommand::GetState,
+                ProjectCommand::GetAvailableThinkingLevels,
+            ],
+        );
+    }
+
+    /// Switch model, then re-read what the new model supports.
+    ///
+    /// The level list belongs to the model, so it is re-fetched **after** the
+    /// switch has been handled; asking in parallel returns the old model's
+    /// levels.
+    fn choose_model(&self, project_id: &str, qualified_id: &str) {
+        let Some((provider, model_id)) = qualified_id.split_once('/') else {
+            tracing::error!(qualified_id, "malformed model id");
+            return;
+        };
+        self.host.borrow().send_sequence(
+            project_id,
+            vec![
+                ProjectCommand::SetModel {
+                    provider: provider.to_string(),
+                    model_id: model_id.to_string(),
+                },
+                ProjectCommand::GetState,
+                ProjectCommand::GetAvailableThinkingLevels,
+            ],
+        );
+        self.persist_model(project_id, Some(qualified_id));
+    }
+
+    /// Apply a thinking level, refusing any the current model does not offer.
+    ///
+    /// `set_thinking_level` answers `success: true` for an unknown level and
+    /// silently sets `off`, so an unchecked send would turn reasoning off while
+    /// reporting success.
+    fn choose_thinking_level(&self, project_id: &str, level: &str) {
+        if !self.picker.borrow().accepts_level(level) {
+            tracing::warn!(level, "refusing a level the current model does not offer");
+            self.window.present(&Presentation::Toast {
+                message: format!("This model does not support `{level}` reasoning"),
+            });
+            return;
+        }
+        self.host.borrow().send_sequence(
+            project_id,
+            vec![
+                ProjectCommand::SetThinkingLevel {
+                    level: level.to_string(),
+                },
+                ProjectCommand::GetState,
+            ],
+        );
+        self.persist_thinking_level(project_id, Some(level));
+    }
+
+    /// Remember a project's model so the next spawn starts with it.
+    fn persist_model(&self, project_id: &str, model: Option<&str>) {
+        self.update_project(project_id, |p| p.model = model.map(str::to_owned));
+    }
+
+    fn persist_thinking_level(&self, project_id: &str, level: Option<&str>) {
+        self.update_project(project_id, |p| p.thinking_level = level.map(str::to_owned));
+    }
+
+    fn update_project<F: FnOnce(&mut pi_client::project::Project)>(
+        &self,
+        project_id: &str,
+        edit: F,
+    ) {
+        let file = self.paths.projects_file();
+        let mut registry = match pi_client::project::ProjectRegistry::load(&file) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read project registry");
+                return;
+            }
+        };
+        let Some(project) = registry.get_mut(project_id) else {
+            tracing::error!(project_id, "no such project");
+            return;
+        };
+        edit(project);
+        if let Err(e) = registry.save(&file) {
+            tracing::error!(error = %e, "failed to persist project settings");
+        }
+    }
+
+    /// Rebuild the header controls from the current picker state.
+    fn refresh_model_controls(&self, project_id: &str) {
+        if !self.is_current(project_id) {
+            return;
+        }
+
+        let (label, empty, show_thinking, level) = {
+            let picker = self.picker.borrow();
+            (
+                picker.current_label(),
+                picker.is_empty(),
+                picker.supports_thinking(),
+                picker.current_level().unwrap_or("off").to_string(),
+            )
+        };
+
+        self.window.model_button.set_label(&label);
+        self.window.model_button.set_visible(!empty);
+        if !empty {
+            let menu = self.model_menu(project_id);
+            self.window.model_button.set_popover(Some(&menu));
+        }
+
+        // A model with only `off` has no reasoning to configure.
+        self.window.thinking_button.set_visible(show_thinking);
+        if show_thinking {
+            self.window
+                .thinking_button
+                .set_label(model_picker::ModelPicker::level_label(&level));
+            let menu = self.thinking_menu(project_id);
+            self.window.thinking_button.set_popover(Some(&menu));
+        }
+    }
+
+    fn model_menu(&self, project_id: &str) -> gtk::Popover {
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let picker = self.picker.borrow();
+        let current = picker.current().map(str::to_owned);
+
+        for (provider, models) in picker.by_provider() {
+            list.append(
+                &gtk::Label::builder()
+                    .label(glib::markup_escape_text(provider))
+                    .xalign(0.0)
+                    .margin_top(6)
+                    .margin_start(10)
+                    .margin_end(10)
+                    .css_classes(["heading", "dim-label", "caption"])
+                    .build(),
+            );
+
+            for model in models {
+                let qualified = model.qualified_id();
+                let selected = current.as_deref() == Some(qualified.as_str());
+                let button = gtk::Button::builder()
+                    .label(model.label())
+                    .halign(gtk::Align::Fill)
+                    .css_classes(if selected {
+                        vec!["flat", "suggested-action"]
+                    } else {
+                        vec!["flat"]
+                    })
+                    .build();
+                if let Some(child) = button.child().and_downcast::<gtk::Label>() {
+                    child.set_xalign(0.0);
+                }
+
+                let ui = self.clone();
+                let id = project_id.to_string();
+                button.connect_clicked(move |b| {
+                    if let Some(popover) = b.ancestor(gtk::Popover::static_type()) {
+                        if let Some(popover) = popover.downcast_ref::<gtk::Popover>() {
+                            popover.popdown();
+                        }
+                    }
+                    ui.choose_model(&id, &qualified);
+                });
+                list.append(&button);
+            }
+        }
+
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(420)
+            .propagate_natural_height(true)
+            .child(&list)
+            .build();
+
+        gtk::Popover::builder().child(&scroller).build()
+    }
+
+    fn thinking_menu(&self, project_id: &str) -> gtk::Popover {
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let picker = self.picker.borrow();
+        let current = picker.current_level().map(str::to_owned);
+
+        for level in picker.levels() {
+            let selected = current.as_deref() == Some(level.as_str());
+            let button = gtk::Button::builder()
+                .label(model_picker::ModelPicker::level_label(level))
+                .halign(gtk::Align::Fill)
+                .css_classes(if selected {
+                    vec!["flat", "suggested-action"]
+                } else {
+                    vec!["flat"]
+                })
+                .build();
+            if let Some(child) = button.child().and_downcast::<gtk::Label>() {
+                child.set_xalign(0.0);
+            }
+
+            let ui = self.clone();
+            let id = project_id.to_string();
+            let level = level.clone();
+            button.connect_clicked(move |b| {
+                if let Some(popover) = b.ancestor(gtk::Popover::static_type()) {
+                    if let Some(popover) = popover.downcast_ref::<gtk::Popover>() {
+                        popover.popdown();
+                    }
+                }
+                ui.choose_thinking_level(&id, &level);
+            });
+            list.append(&button);
+        }
+
+        gtk::Popover::builder().child(&list).build()
     }
 
     /// Persist a permission rule and re-sync it to the enforcing extension.
@@ -429,10 +657,18 @@ fn activate(
     let projects: Vec<ProjectEntry> = registry
         .iter()
         .map(|p| {
+            // `--model` accepts `provider/id[:thinking]`, so a project's
+            // reasoning override rides along with its model. A thinking level
+            // without a model has nothing to attach to, and is applied after
+            // connecting instead.
             let mut spawn_args = Vec::new();
             if let Some(model) = &p.model {
+                let arg = match &p.thinking_level {
+                    Some(level) => format!("{model}:{level}"),
+                    None => model.clone(),
+                };
                 spawn_args.push("--model".into());
-                spawn_args.push(model.clone());
+                spawn_args.push(arg);
             }
             // The extension enforces policy out of process, so the file must
             // exist before its child starts.
@@ -480,6 +716,7 @@ fn activate(
         sessions_root: Rc::new(sessions_root),
         paths: Rc::new(paths.clone()),
         permission_default: config.defaults.permission_policy.as_str().into(),
+        picker: Rc::new(RefCell::new(model_picker::ModelPicker::new())),
     };
 
     if registry.is_empty() {
@@ -496,6 +733,11 @@ fn activate(
             };
             ui.window.clear_banner();
             *ui.current.borrow_mut() = Some(project.id.clone());
+
+            // The picker holds one project's models; drop the previous
+            // project's rather than briefly showing its model as this one's.
+            *ui.picker.borrow_mut() = model_picker::ModelPicker::new();
+            ui.window.hide_model_controls();
 
             // The chat list comes from the session store and needs no child,
             // so it renders before the connection is up.
@@ -532,6 +774,7 @@ fn activate(
                 // Already connected (switching back to this project): no
                 // Connection message will arrive, so restore here instead.
                 if view == ProjectView::Chat {
+                    ui.refresh_models(&project.id);
                     let already = ui
                         .sessions
                         .get(&project.id)
@@ -683,6 +926,56 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
 
         let chats = ui.chats.borrow().len();
         eprintln!("SELFTEST: {chats} chat(s) listed");
+
+        // Model controls are populated asynchronously after connecting.
+        let mut waited = 0;
+        while ui.picker.borrow().is_empty() && waited < 40 {
+            tick().await;
+            waited += 1;
+        }
+        {
+            let picker = ui.picker.borrow();
+            eprintln!(
+                "SELFTEST: models={} current={:?} levels={:?} thinking={:?}",
+                picker.models().len(),
+                picker.current(),
+                picker.levels(),
+                picker.current_level()
+            );
+        }
+
+        // Switch model and reasoning level as a user would.
+        if let Ok(target) = std::env::var("PIG_SELFTEST_MODEL") {
+            eprintln!("SELFTEST: switching model to {target}");
+            ui.choose_model(&project.id, &target);
+            let mut waited = 0;
+            while waited < 60 && ui.picker.borrow().current() != Some(target.as_str()) {
+                tick().await;
+                waited += 1;
+            }
+            {
+                let picker = ui.picker.borrow();
+                eprintln!(
+                    "SELFTEST: after switch current={:?} levels={:?}",
+                    picker.current(),
+                    picker.levels()
+                );
+            }
+
+            if let Ok(level) = std::env::var("PIG_SELFTEST_THINKING") {
+                eprintln!("SELFTEST: setting thinking level to {level}");
+                ui.choose_thinking_level(&project.id, &level);
+                let mut waited = 0;
+                while waited < 40 && ui.picker.borrow().current_level() != Some(level.as_str()) {
+                    tick().await;
+                    waited += 1;
+                }
+                eprintln!(
+                    "SELFTEST: thinking now {:?}",
+                    ui.picker.borrow().current_level()
+                );
+            }
+        }
 
         // Open the newest chat, if the project has one.
         if chats > 0 {
@@ -846,6 +1139,7 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                 // Restoring here rather than at click time means
                 // `switch_session` always has a live child to talk to.
                 if view == ProjectView::Chat {
+                    ui.refresh_models(&project_id);
                     let restore = ui
                         .last_chat_index(&project_id)
                         .and_then(|idx| ui.chats.borrow().get(idx).cloned());
@@ -933,12 +1227,61 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                     message: "Creating a chat was cancelled".into(),
                 });
             }
-            // Learn the file a new chat became, then select and remember it.
+            "get_available_models" => {
+                match serde_json::from_value::<Vec<pi_client::rpc::Model>>(
+                    data.get("models").cloned().unwrap_or_default(),
+                ) {
+                    Ok(models) => {
+                        tracing::debug!(count = models.len(), "models available");
+                        ui.picker.borrow_mut().set_models(models);
+                        ui.refresh_model_controls(&project_id);
+                    }
+                    Err(e) => tracing::error!(error = %e, "cannot decode the model list"),
+                }
+            }
+
+            "get_available_thinking_levels" => {
+                let levels: Vec<String> = data
+                    .get("levels")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                ui.picker.borrow_mut().set_levels(levels);
+                ui.refresh_model_controls(&project_id);
+            }
+
+            // `get_state` answers two different questions depending on what
+            // asked: the current model/level, and the session file a brand-new
+            // chat became.
             "get_state" => {
+                let model = data
+                    .get("model")
+                    .and_then(|m| serde_json::from_value::<pi_client::rpc::Model>(m.clone()).ok())
+                    .map(|m| m.qualified_id());
+                let level = data
+                    .get("thinkingLevel")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                {
+                    let mut picker = ui.picker.borrow_mut();
+                    picker.set_current(model);
+                    picker.set_current_level(level);
+                }
+                ui.refresh_model_controls(&project_id);
+
                 let Some(file) = data.get("sessionFile").and_then(|v| v.as_str()) else {
                     return;
                 };
                 let path = std::path::PathBuf::from(file);
+                // Only adopt the path for a chat PiG has not placed yet; an
+                // ordinary model query must not retarget the open chat.
+                let unknown = ui
+                    .sessions
+                    .get(&project_id)
+                    .map(|s| s.session_path.borrow().is_none())
+                    .unwrap_or(false);
+                if !unknown {
+                    return;
+                }
                 if let Some(session) = ui.sessions.get(&project_id) {
                     *session.session_path.borrow_mut() = Some(path.clone());
                 }

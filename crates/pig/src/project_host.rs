@@ -305,6 +305,63 @@ impl ProjectHost {
         true
     }
 
+    /// Run commands in order, reporting each result as it lands.
+    ///
+    /// Needed because some commands only make sense after an earlier one has
+    /// been *handled*, not merely sent: `get_available_thinking_levels` answers
+    /// for whatever model is current when Pi processes it, so sending it
+    /// alongside `set_model` returns the previous model's levels. Responses are
+    /// correlated by id and are not ordered, so the sequencing has to be here.
+    pub fn send_sequence(&self, project_id: &str, commands: Vec<ProjectCommand>) -> bool {
+        let Some(child) = self.children.get(project_id).cloned() else {
+            tracing::warn!(project_id, "no live child for command sequence");
+            return false;
+        };
+
+        let id = project_id.to_string();
+        let tx = self.tx.clone();
+        let span = tracing::info_span!("command_sequence", project_id = %id);
+
+        self.runtime.spawn(
+            async move {
+                for command in commands {
+                    let wire = command.into_command();
+                    let name = wire.type_name();
+                    let result = {
+                        let mut transport = child.lock().await;
+                        transport.call(&wire).await
+                    };
+                    match result {
+                        Ok(data) => {
+                            let _ = tx
+                                .send(UiMessage::CommandDone {
+                                    project_id: id.clone(),
+                                    command: name,
+                                    data,
+                                })
+                                .await;
+                        }
+                        Err(err) => {
+                            tracing::error!(command = name, error = %err, "command failed");
+                            let _ = tx
+                                .send(UiMessage::CommandFailed {
+                                    project_id: id.clone(),
+                                    command: name,
+                                    error: err.to_string(),
+                                })
+                                .await;
+                            // Later commands in the sequence depend on this
+                            // one, so stop rather than act on stale state.
+                            break;
+                        }
+                    }
+                }
+            }
+            .instrument(span),
+        );
+        true
+    }
+
     fn dispatch(&self, project_id: &str, command: ProjectCommand, track: bool) -> bool {
         let Some(child) = self.children.get(project_id).cloned() else {
             tracing::warn!(project_id, ?command, "no live child for command");
@@ -452,6 +509,15 @@ pub enum ProjectCommand {
     /// Ask which session file the child is on. Used after a brand-new chat's
     /// first run, when PiG does not yet know the path Pi chose for it.
     GetState,
+    GetAvailableModels,
+    SetModel {
+        provider: String,
+        model_id: String,
+    },
+    GetAvailableThinkingLevels,
+    SetThinkingLevel {
+        level: String,
+    },
 }
 
 /// Whether a `switch_session` / `new_session` / `fork` / `clone` response says
@@ -504,6 +570,12 @@ impl ProjectCommand {
             },
             ProjectCommand::GetEntries { since } => Command::GetEntries { since },
             ProjectCommand::GetState => Command::GetState,
+            ProjectCommand::GetAvailableModels => Command::GetAvailableModels,
+            ProjectCommand::SetModel { provider, model_id } => {
+                Command::SetModel { provider, model_id }
+            }
+            ProjectCommand::GetAvailableThinkingLevels => Command::GetAvailableThinkingLevels,
+            ProjectCommand::SetThinkingLevel { level } => Command::SetThinkingLevel { level },
         }
     }
 }
@@ -673,6 +745,88 @@ mod tests {
             ProjectCommand::GetEntries { since: None }.into_command(),
             Command::GetEntries { since: None }
         );
+    }
+
+    #[test]
+    fn model_commands_map_to_wire_commands() {
+        assert_eq!(
+            ProjectCommand::GetAvailableModels.into_command(),
+            Command::GetAvailableModels
+        );
+        assert_eq!(
+            ProjectCommand::SetModel {
+                provider: "anthropic".into(),
+                model_id: "claude-sonnet-5".into()
+            }
+            .into_command(),
+            Command::SetModel {
+                provider: "anthropic".into(),
+                model_id: "claude-sonnet-5".into()
+            }
+        );
+        assert_eq!(
+            ProjectCommand::GetAvailableThinkingLevels.into_command(),
+            Command::GetAvailableThinkingLevels
+        );
+        assert_eq!(
+            ProjectCommand::SetThinkingLevel {
+                level: "high".into()
+            }
+            .into_command(),
+            Command::SetThinkingLevel {
+                level: "high".into()
+            }
+        );
+    }
+
+    #[test]
+    fn send_sequence_without_a_child_is_refused() {
+        let (host, _rx) = host();
+        assert!(!host.send_sequence("p1", vec![ProjectCommand::GetAvailableModels]));
+    }
+
+    /// A sequence must run in order and stop at the first failure, because
+    /// later commands depend on the earlier ones having been handled.
+    #[test]
+    fn send_sequence_runs_in_order_and_stops_on_failure() {
+        let rt = RuntimeHandle::new().unwrap();
+        let (mut host, rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
+
+        // A scripted child that fails the first command and would succeed the
+        // second, so a wrongly-continuing sequence is observable.
+        let script = r#"
+            read -r first
+            printf '%s\n' '{"id":"pig-1","type":"response","command":"set_model","success":false,"error":"nope"}'
+            read -r second
+            printf '%s\n' '{"id":"pig-2","type":"response","command":"get_available_thinking_levels","success":true,"data":{"levels":["off"]}}'
+            sleep 1
+        "#;
+        let (transport, _events) = rt.handle().block_on(async {
+            let mut cfg = SpawnConfig::new(std::env::temp_dir());
+            cfg.binary = "sh".into();
+            cfg.extra_args = vec!["-c".into(), script.into()];
+            Transport::spawn(&cfg).await.expect("spawn stub")
+        });
+        host.register_child("p1", Arc::new(Mutex::new(transport)));
+
+        assert!(host.send_sequence(
+            "p1",
+            vec![
+                ProjectCommand::SetModel {
+                    provider: "x".into(),
+                    model_id: "y".into()
+                },
+                ProjectCommand::GetAvailableThinkingLevels,
+            ]
+        ));
+
+        match rx.recv_blocking().expect("a message") {
+            UiMessage::CommandFailed { command, .. } => assert_eq!(command, "set_model"),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Nothing further: the sequence aborted rather than querying levels
+        // against a model that was never set.
+        assert!(rx.try_recv().is_err(), "sequence must stop after a failure");
     }
 
     #[test]

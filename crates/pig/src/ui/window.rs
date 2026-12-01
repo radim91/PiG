@@ -22,6 +22,8 @@ pub struct MainWindow {
     chats_title: adw::WindowTitle,
     pub content: adw::Bin,
     pub content_title: adw::WindowTitle,
+    pub model_button: gtk::MenuButton,
+    pub thinking_button: gtk::MenuButton,
     pub split_view: adw::NavigationSplitView,
 }
 
@@ -134,6 +136,24 @@ impl MainWindow {
             .title_widget(&content_title)
             .build();
 
+        // Model and reasoning controls. Hidden until a connected project
+        // reports what it actually supports, so they never offer a choice that
+        // would fail.
+        let model_button = gtk::MenuButton::builder()
+            .label("Model")
+            .tooltip_text("Switch model")
+            .visible(false)
+            .build();
+        // A label rather than an icon: Adwaita ships no "reasoning" glyph, and
+        // the current level is worth showing at a glance anyway.
+        let thinking_button = gtk::MenuButton::builder()
+            .label("Thinking")
+            .tooltip_text("Reasoning effort")
+            .visible(false)
+            .build();
+        content_header.pack_end(&model_button);
+        content_header.pack_end(&thinking_button);
+
         let content_toolbar = adw::ToolbarView::builder().content(&toasts).build();
         content_toolbar.add_top_bar(&content_header);
 
@@ -162,8 +182,16 @@ impl MainWindow {
             chats_title,
             content,
             content_title,
+            model_button,
+            thinking_button,
             split_view,
         }
+    }
+
+    /// Hide the model controls, e.g. when no project is connected.
+    pub fn hide_model_controls(&self) {
+        self.model_button.set_visible(false);
+        self.thinking_button.set_visible(false);
     }
 
     /// Drill into a project's chat list.

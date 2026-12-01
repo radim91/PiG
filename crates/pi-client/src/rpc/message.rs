@@ -347,6 +347,11 @@ pub struct Model {
     pub max_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
+    /// Per-model remapping of PiG-facing thinking levels onto provider ones.
+    /// A `null` value means the model does not offer that level. Absent for
+    /// models that use the standard set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_level_map: Option<std::collections::BTreeMap<String, Option<String>>>,
 }
 
 impl Model {
@@ -537,6 +542,28 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn model_decodes_thinking_level_map() {
+        // Some models remap or withdraw levels; `null` means "not offered".
+        let m: Model = serde_json::from_str(
+            r#"{"id":"claude-fable-5","provider":"anthropic","reasoning":true,
+                "thinkingLevelMap":{"xhigh":"xhigh","max":"max","off":null}}"#,
+        )
+        .unwrap();
+        let map = m.thinking_level_map.unwrap();
+        assert_eq!(map.get("xhigh"), Some(&Some("xhigh".to_string())));
+        assert_eq!(map.get("off"), Some(&None));
+    }
+
+    #[test]
+    fn model_without_thinking_level_map_decodes() {
+        let m: Model = serde_json::from_str(
+            r#"{"id":"m","provider":"p","reasoning":true,"thinkingLevelMap":null}"#,
+        )
+        .unwrap();
+        assert!(m.thinking_level_map.is_none());
     }
 
     #[test]

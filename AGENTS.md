@@ -376,6 +376,22 @@ sidebar_scroll = 0
   input/output, queueing (steer / follow-up), abort.
 - **Models & reasoning**: per-chat model switching and thinking level via `get_available_models`,
   `set_model`, `get_available_thinking_levels`, `set_thinking_level`. Includes turning reasoning off.
+
+  Two measured behaviours of pi 1.6.1 constrain the implementation:
+  - **Thinking levels belong to the active model**, and
+    `get_available_thinking_levels` answers for whatever model is current when Pi
+    *handles* it. Since command handling is asynchronous and responses are not
+    ordered, sending it alongside `set_model` returns the **previous** model's levels.
+    These commands must therefore be sequenced, not fired in parallel — hence
+    `ProjectHost::send_sequence`, which also stops at the first failure so later
+    commands never act on stale state.
+  - **`set_thinking_level` accepts anything.** An unsupported level answers
+    `success: true` and silently falls back to `off`. PiG validates a level against
+    the current model's list before sending, so a success response cannot mask
+    reasoning being switched off.
+
+  A project's choice is persisted to `projects.toml` and re-applied at the next spawn
+  as `--model provider/id:thinking`, which pi accepts as one argument.
 - **Permissions**: Pi itself has no built-in tool-approval system — it does not ask
   before tool calls unless an extension's `tool_call` hook requests confirmation. PiG
   ships its own bundled extension (loaded per child via `pi -e <path>`) that hooks
