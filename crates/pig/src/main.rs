@@ -13,6 +13,7 @@ mod project_host;
 mod runtime;
 mod session_ui;
 mod ui;
+mod usage;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -103,10 +104,13 @@ impl Ui {
                     });
                 }
                 self.window.populate_chats(&list.entries);
-                let subtitle = match list.len() {
-                    0 => "No chats yet".to_string(),
-                    1 => "1 chat".to_string(),
-                    n => format!("{n} chats"),
+                // Project-wide totals come from the session files, because most
+                // chats have no child running to ask.
+                let subtitle = if list.is_empty() {
+                    "No chats yet".to_string()
+                } else {
+                    usage::ProjectUsage::from_summaries(list.entries.iter().map(|e| &e.usage))
+                        .label()
                 };
                 self.window.show_chats(&project.name, &subtitle);
                 *self.chats.borrow_mut() = list;
@@ -126,11 +130,15 @@ impl Ui {
         *session.session_path.borrow_mut() = Some(entry.path.clone());
 
         // Chats inside a project are switched on the same child, never by
-        // spawning another process. Tracked, because an extension can veto the
-        // switch and we must not keep showing a chat the child is not on.
-        self.host.borrow().send_tracked(
+        // spawning another process. Sequenced so the stats query answers for
+        // the new chat, and tracked throughout, because an extension can veto
+        // the switch and we must not keep showing a chat the child is not on.
+        self.host.borrow().send_sequence(
             project_id,
-            ProjectCommand::SwitchSession(entry.path.clone()),
+            vec![
+                ProjectCommand::SwitchSession(entry.path.clone()),
+                ProjectCommand::GetSessionStats,
+            ],
         );
 
         // Render from the file immediately; `switch_session` only confirms the
@@ -169,6 +177,13 @@ impl Ui {
         self.window.set_content_title(&entry.title, &entry.subtitle);
         self.show_chat(project_id);
         self.remember_chat(project_id, Some(&entry.session_id));
+    }
+
+    /// Refresh token usage for the open chat.
+    fn refresh_usage(&self, project_id: &str) {
+        self.host
+            .borrow()
+            .send_tracked(project_id, ProjectCommand::GetSessionStats);
     }
 
     /// Ask a connected project what models and levels it offers.
@@ -738,6 +753,7 @@ fn activate(
             // project's rather than briefly showing its model as this one's.
             *ui.picker.borrow_mut() = model_picker::ModelPicker::new();
             ui.window.hide_model_controls();
+            ui.window.hide_usage();
 
             // The chat list comes from the session store and needs no child,
             // so it renders before the connection is up.
@@ -1049,6 +1065,23 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             }
         }
 
+        // Usage lands asynchronously after the run settles.
+        let mut waited = 0;
+        while waited < 40 && !ui.window.usage_button.is_visible() {
+            tick().await;
+            waited += 1;
+        }
+        eprintln!(
+            "SELFTEST: usage visible={} label={:?}",
+            ui.window.usage_button.is_visible(),
+            ui.window.usage_button.label().map(|s| s.to_string())
+        );
+        eprintln!(
+            "SELFTEST: project usage = {}",
+            usage::ProjectUsage::from_summaries(ui.chats.borrow().entries.iter().map(|e| &e.usage))
+                .label()
+        );
+
         // Exercise New Chat: the list must grow without reopening the project.
         if std::env::var_os("PIG_SELFTEST_NEW_CHAT").is_some() {
             let before = ui.chats.borrow().len();
@@ -1178,6 +1211,9 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // summary has changed. Refresh only the focused project's list, so
             // a background run does not repaint the sidebar.
             if event.is_settled() && ui.is_current(&project_id) {
+                // A settled run is when usage has finished changing.
+                ui.refresh_usage(&project_id);
+
                 let showing = ui
                     .sessions
                     .get(&project_id)
@@ -1227,6 +1263,23 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                     message: "Creating a chat was cancelled".into(),
                 });
             }
+            "get_session_stats" => {
+                match serde_json::from_value::<pi_client::rpc::SessionStats>(data) {
+                    Ok(stats) => {
+                        let summary = usage::UsageSummary::from_stats(&stats);
+                        tracing::debug!(
+                            tokens = summary.total_tokens,
+                            cost = summary.cost,
+                            "session stats"
+                        );
+                        if ui.is_current(&project_id) {
+                            ui.window.set_usage(&summary);
+                        }
+                    }
+                    Err(e) => tracing::error!(error = %e, "cannot decode session stats"),
+                }
+            }
+
             "get_available_models" => {
                 match serde_json::from_value::<Vec<pi_client::rpc::Model>>(
                     data.get("models").cloned().unwrap_or_default(),

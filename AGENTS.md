@@ -400,6 +400,16 @@ sidebar_scroll = 0
   `extension_ui_response`) only for calls policy doesn't already resolve. See Permissions
   design below.
 - **Token usage statistics**: per chat and per project, from `get_session_stats` and message usage.
+
+  The two scopes have different sources, deliberately: the open chat uses
+  `get_session_stats` on its running child, which is the only source of
+  `contextUsage`; per-project totals are summed from the session files on disk,
+  because most of a project's chats have no child running and never will.
+
+  `contextUsage.tokens` and `.percent` are `null` immediately after compaction until a
+  fresh response supplies usage, and `contextUsage` is omitted entirely when no model or
+  window is known. Both are rendered as *unknown* — never as `0%`, which would claim an
+  empty context when the opposite just happened.
 - **Attachments**: any file type the user picks. Drag-and-drop onto the chat, clipboard paste,
   and a file picker. Images render inline; other files are attached by path/content per Pi's
   attachment handling.

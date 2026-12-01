@@ -518,6 +518,7 @@ pub enum ProjectCommand {
     SetThinkingLevel {
         level: String,
     },
+    GetSessionStats,
 }
 
 /// Whether a `switch_session` / `new_session` / `fork` / `clone` response says
@@ -576,6 +577,7 @@ impl ProjectCommand {
             }
             ProjectCommand::GetAvailableThinkingLevels => Command::GetAvailableThinkingLevels,
             ProjectCommand::SetThinkingLevel { level } => Command::SetThinkingLevel { level },
+            ProjectCommand::GetSessionStats => Command::GetSessionStats,
         }
     }
 }
@@ -767,6 +769,10 @@ mod tests {
         assert_eq!(
             ProjectCommand::GetAvailableThinkingLevels.into_command(),
             Command::GetAvailableThinkingLevels
+        );
+        assert_eq!(
+            ProjectCommand::GetSessionStats.into_command(),
+            Command::GetSessionStats
         );
         assert_eq!(
             ProjectCommand::SetThinkingLevel {

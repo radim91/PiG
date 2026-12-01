@@ -29,6 +29,9 @@ pub struct ChatEntry {
     pub timestamp: String,
     /// Non-zero means the file had records PiG could not decode.
     pub malformed_records: usize,
+    /// Token usage for this chat, summed from its session file. The only
+    /// source for chats with no running child, which is most of them.
+    pub usage: pi_client::rpc::Usage,
 }
 
 impl ChatEntry {
@@ -42,6 +45,7 @@ impl ChatEntry {
             subtitle: subtitle_for(&summary.model, summary.entry_count),
             timestamp: summary.timestamp,
             malformed_records: summary.malformed_records,
+            usage: summary.usage,
         }
     }
 
@@ -273,6 +277,21 @@ mod tests {
         assert_eq!(list.position("b"), Some(0));
         assert_eq!(list.position("a"), Some(1));
         assert_eq!(list.position("missing"), None);
+    }
+
+    #[test]
+    fn entries_carry_usage_from_the_session_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Path::new(PROJECT);
+        write(
+            tmp.path(),
+            p,
+            "2026-01-01T00-00-00-000Z_s.jsonl",
+            &session_body(None, "hi"),
+        );
+        let list = ChatList::scan(tmp.path(), p).unwrap();
+        // The fixture's assistant message reports 2 total tokens.
+        assert_eq!(list.entries[0].usage.total_tokens, 2);
     }
 
     #[test]

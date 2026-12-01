@@ -24,6 +24,7 @@ pub struct MainWindow {
     pub content_title: adw::WindowTitle,
     pub model_button: gtk::MenuButton,
     pub thinking_button: gtk::MenuButton,
+    pub usage_button: gtk::MenuButton,
     pub split_view: adw::NavigationSplitView,
 }
 
@@ -151,8 +152,18 @@ impl MainWindow {
             .tooltip_text("Reasoning effort")
             .visible(false)
             .build();
+        // Token usage for the open chat. A MenuButton so the breakdown is one
+        // click away without crowding the header.
+        let usage_button = gtk::MenuButton::builder()
+            .label("")
+            .tooltip_text("Token usage")
+            .visible(false)
+            .css_classes(["flat"])
+            .build();
+
         content_header.pack_end(&model_button);
         content_header.pack_end(&thinking_button);
+        content_header.pack_start(&usage_button);
 
         let content_toolbar = adw::ToolbarView::builder().content(&toasts).build();
         content_toolbar.add_top_bar(&content_header);
@@ -184,14 +195,56 @@ impl MainWindow {
             content_title,
             model_button,
             thinking_button,
+            usage_button,
             split_view,
         }
+    }
+
+    /// Show token usage for the open chat, or hide it when there is none yet.
+    pub fn set_usage(&self, summary: &crate::usage::UsageSummary) {
+        if summary.is_empty() {
+            self.usage_button.set_visible(false);
+            return;
+        }
+
+        self.usage_button.set_label(&summary.label());
+        self.usage_button.set_visible(true);
+
+        // A nearly-full context is worth flagging; Pi compacts automatically,
+        // so this is informational rather than an error.
+        let high = summary.context.is_some_and(|c| c.is_high());
+        if high {
+            self.usage_button.add_css_class("warning");
+        } else {
+            self.usage_button.remove_css_class("warning");
+        }
+
+        let detail = gtk::Label::builder()
+            .label(summary.detail())
+            .xalign(0.0)
+            .selectable(true)
+            .margin_top(10)
+            .margin_bottom(10)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        self.usage_button
+            .set_popover(Some(&gtk::Popover::builder().child(&detail).build()));
+    }
+
+    pub fn hide_usage(&self) {
+        self.usage_button.set_visible(false);
     }
 
     /// Hide the model controls, e.g. when no project is connected.
     pub fn hide_model_controls(&self) {
         self.model_button.set_visible(false);
         self.thinking_button.set_visible(false);
+    }
+
+    /// Subtitle of the chat-list page, used for per-project usage totals.
+    pub fn set_chats_subtitle(&self, subtitle: &str) {
+        self.chats_title.set_subtitle(subtitle);
     }
 
     /// Drill into a project's chat list.
