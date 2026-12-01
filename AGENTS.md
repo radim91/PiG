@@ -112,6 +112,10 @@ PiG talks to Pi over **RPC mode**, not the TypeScript SDK (the SDK is in-process
   - Split records on `\n` only. Never on `U+2028` / `U+2029` (they are legal inside JSON strings).
   - Stdout is protocol-only; stderr is diagnostics and goes to the PiG log.
   - Read stdout continuously — stalling the reader stalls Pi (backpressure).
+  - Every path that stops the stdout reader must still clear the pending-request map.
+    Responses are delivered by that reader, so a reader that stops without failing its
+    waiters leaves callers awaiting a oneshot that is never resolved — an indefinite
+    hang rather than a `Disconnected` error.
   - Correlate command `id` → `response`; never rely on response ordering.
 - Run lifecycle:
   - A successful `prompt` response means *accepted*, not finished; inspect `data.disposition`

@@ -336,7 +336,7 @@ async fn read_stdout(
     let mut decoder = JsonlDecoder::new();
     let mut chunk = vec![0u8; READ_CHUNK];
 
-    loop {
+    'read: loop {
         let n = match stdout.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => n,
@@ -351,7 +351,14 @@ async fn read_stdout(
             match decoder.next_record() {
                 Ok(Some(raw)) => {
                     if !dispatch_record(&raw, &tx, &pending) {
-                        return;
+                        // The event consumer is gone. Stop reading, but fall
+                        // through to the cleanup below rather than returning:
+                        // a bare `return` here leaves every in-flight request
+                        // waiting on a oneshot that is never resolved and
+                        // never dropped, so callers hang forever instead of
+                        // seeing `Disconnected`.
+                        warn!("event consumer dropped; stopping stdout reader");
+                        break 'read;
                     }
                 }
                 Ok(None) => break,
@@ -583,6 +590,38 @@ mod tests {
         Transport::spawn_argv(argv, &cfg)
             .await
             .expect("spawn test child")
+    }
+
+    /// A dropped event receiver must not strand in-flight requests.
+    ///
+    /// The reader stops when the consumer is gone, which is correct — but it
+    /// has to run the same cleanup as any other exit. Returning early instead
+    /// left the pending map populated, so callers awaited a oneshot that was
+    /// neither resolved nor dropped and hung indefinitely.
+    #[tokio::test]
+    async fn dropping_the_event_receiver_disconnects_waiters_instead_of_hanging() {
+        // Emits an event (which the dropped receiver refuses), then a response
+        // that can therefore never be delivered.
+        let script = r#"
+            read -r first
+            printf '%s\n' "{\"type\":\"agent_start\"}"
+            printf '%s\n' "{\"id\":\"pig-1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true,\"data\":{}}"
+            sleep 5
+        "#;
+        let (mut transport, rx) = scripted_pi(script).await;
+        drop(rx);
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            transport.call(&Command::GetState),
+        )
+        .await
+        .expect("a request must not hang when the event consumer is gone");
+
+        assert!(
+            matches!(result, Err(TransportError::Disconnected { .. })),
+            "expected Disconnected, got {result:?}"
+        );
     }
 
     #[tokio::test]
