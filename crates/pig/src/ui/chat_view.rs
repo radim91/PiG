@@ -272,6 +272,27 @@ impl ChatView {
         self.attachments.borrow().len()
     }
 
+    /// Number of turn widgets currently rendered.
+    ///
+    /// Used by the self-test to check the view really tracks the model;
+    /// `rows` is the view's own bookkeeping, so this also catches it drifting
+    /// out of step with the widget tree.
+    pub fn rendered_rows(&self) -> usize {
+        self.rows.borrow().len()
+    }
+
+    /// Every label in the rendered transcript, flattened.
+    ///
+    /// Lets the self-test assert that tool names, arguments and output
+    /// actually reached the widget tree — the layer unit tests cannot see.
+    pub fn rendered_text(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for widget in self.rows.borrow().iter() {
+            collect_labels(widget, &mut out);
+        }
+        out
+    }
+
     /// Attach files directly, used by the self-test driver.
     pub fn attach_paths(&self, paths: &[std::path::PathBuf]) {
         add_paths(&self.attachments, &self.attachments_box, paths);
@@ -408,6 +429,26 @@ impl ChatView {
 impl Default for ChatView {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Walk a widget subtree, collecting label and expander-row text.
+fn collect_labels(widget: &gtk::Widget, out: &mut Vec<String>) {
+    // An ExpanderRow renders its title through an internal GtkLabel, so
+    // collecting both would double-count it. Walk its children only.
+    if widget.downcast_ref::<adw::ExpanderRow>().is_none() {
+        if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+            let text = label.label().to_string();
+            if !text.is_empty() {
+                out.push(text);
+            }
+        }
+    }
+
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        collect_labels(&c, out);
+        child = c.next_sibling();
     }
 }
 

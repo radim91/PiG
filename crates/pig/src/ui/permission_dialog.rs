@@ -14,7 +14,14 @@ use pi_client::project::{choice, PermissionRequest};
 /// `respond` is always called exactly once: dismissing the dialog answers
 /// `None`, which the caller must treat as a denial. Leaving it unanswered would
 /// hang the agent, because the extension blocks on this reply.
-pub fn present<F>(parent: &impl IsA<gtk::Widget>, request: &PermissionRequest, respond: F)
+///
+/// Returns the dialog so a caller can drive it (the self-test activates a
+/// response on it, exercising the real widget rather than bypassing it).
+pub fn present<F>(
+    parent: &impl IsA<gtk::Widget>,
+    request: &PermissionRequest,
+    respond: F,
+) -> adw::AlertDialog
 where
     F: Fn(Option<String>) + 'static,
 {
@@ -48,6 +55,7 @@ where
     });
 
     dialog.present(Some(parent));
+    dialog
 }
 
 /// Tool name, matched subject, and full arguments.

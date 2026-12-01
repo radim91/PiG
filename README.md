@@ -11,7 +11,7 @@ are resumable, and vice versa.
 - Status: **early development**. Working today: projects, chat list, opening a
   chat, streaming responses, tool calls with output, abort, queueing while a run
   is active, tool-permission approval, per-project model / reasoning-effort
-  switching, token-usage statistics, and attachments (file picker, drag-and-drop,
+  switching, token-usage statistics, attachments (file picker, drag-and-drop,
   clipboard paste), and MCP server surfacing. See `docs/mcp-feasibility.md` for
   why MCP is read-mostly: enabling, disabling and exposure are reachable only
   from Pi's own terminal UI.
@@ -51,6 +51,11 @@ for the run to settle, and print the resulting transcript:
 PIG_SELFTEST=1 cargo run -p pig
 PIG_SELFTEST=1 PIG_SELFTEST_PROMPT="Run the bash tool once with: echo hi" cargo run -p pig
 ```
+
+It drives the real widgets rather than bypassing them: permission dialogs are
+answered by emitting the response an `AdwAlertDialog` button press emits, and
+the rendered transcript is read back out of the widget tree and checked against
+the conversation model.
 
 It needs a display and a reachable model. Point it at throwaway state to avoid
 touching your real configuration:

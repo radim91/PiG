@@ -1153,6 +1153,26 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             waited += 1;
         }
 
+        // Check the widget tree, not just the model: unit tests cover the
+        // conversation, but nothing else proves it reached a widget.
+        {
+            let rendered = session.view.rendered_text();
+            eprintln!(
+                "SELFTEST: rendered rows={} labels={}",
+                session.view.rendered_rows(),
+                rendered.len()
+            );
+            let model_turns = session.conversation.borrow().turns().len();
+            assert_eq!(
+                session.view.rendered_rows(),
+                model_turns,
+                "view must render exactly one row per turn"
+            );
+            for text in rendered.iter().filter(|t| t.len() < 120) {
+                eprintln!("SELFTEST:   label {text:?}");
+            }
+        }
+
         // Scoped: a RefCell borrow must not be held across an await below.
         {
             let conversation = session.conversation.borrow();
@@ -1587,28 +1607,23 @@ fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiReq
             "requesting tool permission"
         );
 
-        // The self-test driver answers dialogs without a user; see run_selftest.
-        if let Some(scripted) = std::env::var_os("PIG_SELFTEST_PERMISSION") {
-            let answer = scripted.to_string_lossy().into_owned();
-            eprintln!(
-                "SELFTEST: permission dialog for {} (subject {:?}) -> {answer}",
-                permission.tool_name, permission.subject
-            );
-            let decision =
-                pi_client::project::PermissionDecision::from_choice(Some(answer.as_str()));
-            if let Some(rule) = decision.to_rule(&permission) {
-                ui.persist_rule(project_id, rule);
-            }
-            ui.host
-                .borrow()
-                .answer_extension_ui(project_id, ExtensionUiResponse::value(&id, answer));
-            return;
-        }
-
         let ui = ui.clone();
         let request_for_rule = permission.clone();
         let parent = ui.window.window.clone();
-        ui::permission_dialog::present(&parent, &permission, move |answer| {
+
+        // The self-test driver answers by activating a response on the real
+        // dialog, so the widget itself is exercised rather than bypassed.
+        let scripted = std::env::var("PIG_SELFTEST_PERMISSION").ok();
+        if scripted.is_some() {
+            eprintln!(
+                "SELFTEST: permission dialog for {} (subject {:?}) -> {}",
+                permission.tool_name,
+                permission.subject,
+                scripted.as_deref().unwrap_or_default()
+            );
+        }
+
+        let dialog = ui::permission_dialog::present(&parent, &permission, move |answer| {
             let decision = pi_client::project::PermissionDecision::from_choice(answer.as_deref());
             tracing::info!(
                 project_id = %project,
@@ -1630,6 +1645,17 @@ fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiReq
             };
             ui.host.borrow().answer_extension_ui(&project, response);
         });
+
+        if let Some(answer) = scripted {
+            // Drive the real AdwAlertDialog by emitting the signal a button
+            // press emits, so the widget's own response wiring is exercised
+            // rather than bypassed. A dialog that fails to deliver its answer
+            // now fails the self-test instead of passing silently.
+            if !dialog.has_response(&answer) {
+                panic!("permission dialog has no response {answer:?}");
+            }
+            dialog.emit_by_name::<()>("response", &[&answer]);
+        }
         return;
     }
 
