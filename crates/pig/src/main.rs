@@ -2021,6 +2021,34 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     0.0
                 }
             );
+            // Let the height handler run before measuring the allocation.
+            session.view.set_input("");
+            for _ in 0..50 {
+                gtk::glib::MainContext::default().iteration(false);
+            }
+            eprintln!(
+                "SELFTEST: heights input={} send_button={} card={}",
+                session.view.input_height(),
+                session.view.send_button_height(),
+                session.view.composer_height()
+            );
+            eprintln!(
+                "SELFTEST: realized window={} mapped={} input_text={:?}",
+                ui.window.window.is_realized(),
+                ui.window.window.is_mapped(),
+                session.view.has_input()
+            );
+            // Growth check: the field should follow the text up to its max.
+            for (label, text) in [
+                ("1 line", "one line"),
+                ("3 lines", "one\ntwo\nthree"),
+                ("20 lines", &"line\n".repeat(20)),
+            ] {
+                eprintln!(
+                    "SELFTEST: height with {label} = {}",
+                    session.view.requested_height_for(text)
+                );
+            }
             ui.window.details_button.set_active(true);
             eprintln!(
                 "SELFTEST: details revealed={}",

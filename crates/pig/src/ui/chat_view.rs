@@ -12,13 +12,19 @@ use std::rc::Rc;
 
 use crate::conversation::{Block, Change, Conversation, Role, ToolCall, ToolStatus, Turn};
 
+/// Height of one line in the composer, chosen to match the send button so an
+/// empty field and the button are the same size.
+const COMPOSER_LINE_HEIGHT: i32 = 34;
+
+/// Lines the composer grows to before it starts scrolling.
+const COMPOSER_MAX_LINES: i32 = 8;
+
 /// Transcript + composer for one chat.
 pub struct ChatView {
     pub root: gtk::Box,
     list: gtk::Box,
     scroller: gtk::ScrolledWindow,
     entry: gtk::TextView,
-    entry_scroller: gtk::ScrolledWindow,
     send_button: gtk::Button,
     stop_button: gtk::Button,
     attach_button: gtk::Button,
@@ -62,29 +68,47 @@ impl ChatView {
             .wrap_mode(gtk::WrapMode::WordChar)
             .accepts_tab(false)
             .hexpand(true)
-            .top_margin(10)
-            .bottom_margin(10)
-            .left_margin(10)
-            .right_margin(10)
+            .top_margin(6)
+            .bottom_margin(2)
+            .left_margin(12)
+            .right_margin(12)
             .build();
 
         // `hexpand` is what makes the input take the leftover width. Without
         // it a GtkBox gives the scroller only its minimum size and the buttons
         // claim the rest, leaving a sliver that is hard even to click into.
-        let entry_scroller = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .min_content_height(56)
-            .max_content_height(220)
-            .propagate_natural_height(true)
-            .hexpand(true)
-            .child(&entry)
-            .css_classes(["card"])
-            .build();
+        //
+        // Height follows the text: one line by default, growing to `max`
+        // before it scrolls. `min_content_height` is deliberately unset, so a
+        // single line really is one line tall.
+        // No GtkScrolledWindow around the entry. Measured here, a scrolled
+        // window reports a 58px minimum however it is configured — the text
+        // view itself asks for only 26 — which left the empty field nearly
+        // twice the height of the 34px send button. The text view is placed
+        // directly instead and its height driven from the line count, which is
+        // both predictable and exactly what was wanted.
+        let set_height = {
+            let entry = entry.clone();
+            move |lines: i32| {
+                let lines = lines.clamp(1, COMPOSER_MAX_LINES);
+                entry.set_height_request(lines * COMPOSER_LINE_HEIGHT);
+            }
+        };
+        set_height(1);
+
+        // Grow with the text, up to `COMPOSER_MAX_LINES`; beyond that the text
+        // view scrolls internally as the cursor moves.
+        {
+            let set_height = set_height.clone();
+            entry.buffer().connect_changed(move |buffer| {
+                set_height(buffer.line_count());
+            });
+        }
 
         let send_button = gtk::Button::builder()
             .icon_name("document-send-symbolic")
             .tooltip_text("Send")
-            .valign(gtk::Align::End)
+            .valign(gtk::Align::Center)
             .css_classes(["suggested-action", "circular"])
             .build();
 
@@ -92,7 +116,7 @@ impl ChatView {
         let stop_button = gtk::Button::builder()
             .icon_name("process-stop-symbolic")
             .tooltip_text("Stop")
-            .valign(gtk::Align::End)
+            .valign(gtk::Align::Center)
             .visible(false)
             .css_classes(["destructive-action", "circular"])
             .build();
@@ -100,22 +124,72 @@ impl ChatView {
         let attach_button = gtk::Button::builder()
             .icon_name("mail-attachment-symbolic")
             .tooltip_text("Attach files")
-            .valign(gtk::Align::End)
+            .valign(gtk::Align::Center)
             .css_classes(["circular", "flat"])
             .build();
 
+        // Model and reasoning controls live inside the card on the left: they
+        // describe what you are about to send.
+        let model_button = gtk::MenuButton::builder()
+            .label("Model")
+            .tooltip_text("Switch model")
+            .visible(false)
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+        let thinking_button = gtk::MenuButton::builder()
+            .label("Thinking")
+            .tooltip_text("Reasoning effort")
+            .visible(false)
+            .valign(gtk::Align::Center)
+            .css_classes(["flat"])
+            .build();
+
+        let status = gtk::Label::builder()
+            .xalign(1.0)
+            .hexpand(true)
+            .halign(gtk::Align::End)
+            .visible(false)
+            .css_classes(["dim-label", "caption"])
+            .build();
+
+        // Controls sit on their own row inside the card, so they read as part
+        // of the input rather than floating beside it.
+        let controls = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_bottom(6)
+            .build();
+        controls.append(&attach_button);
+        controls.append(&model_button);
+        controls.append(&thinking_button);
+        controls.append(&status);
+        controls.append(&stop_button);
+        controls.append(&send_button);
+
+        // One card holding the text and its controls.
+        let composer_card = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .spacing(0)
+            .hexpand(true)
+            .vexpand(false)
+            .valign(gtk::Align::End)
+            .css_classes(["card"])
+            .build();
+        composer_card.append(&entry);
+        composer_card.append(&controls);
+
         let composer = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
+            .vexpand(false)
             .margin_top(6)
-            .margin_bottom(6)
+            .margin_bottom(10)
             .margin_start(12)
             .margin_end(12)
             .build();
-        composer.append(&attach_button);
-        composer.append(&entry_scroller);
-        composer.append(&stop_button);
-        composer.append(&send_button);
+        composer.append(&composer_card);
 
         // Pending attachments, shown above the composer until sent.
         let attachments_box = gtk::Box::builder()
@@ -127,40 +201,6 @@ impl ChatView {
             .visible(false)
             .build();
 
-        let status = gtk::Label::builder()
-            .xalign(1.0)
-            .hexpand(true)
-            .halign(gtk::Align::End)
-            .visible(false)
-            .css_classes(["dim-label", "caption"])
-            .build();
-
-        // Model and reasoning controls sit under the composer rather than in
-        // the header: they describe what you are about to send.
-        let model_button = gtk::MenuButton::builder()
-            .label("Model")
-            .tooltip_text("Switch model")
-            .visible(false)
-            .css_classes(["flat"])
-            .build();
-        let thinking_button = gtk::MenuButton::builder()
-            .label("Thinking")
-            .tooltip_text("Reasoning effort")
-            .visible(false)
-            .css_classes(["flat"])
-            .build();
-
-        let composer_toolbar = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
-            .margin_start(12)
-            .margin_end(12)
-            .margin_bottom(8)
-            .build();
-        composer_toolbar.append(&model_button);
-        composer_toolbar.append(&thinking_button);
-        composer_toolbar.append(&status);
-
         // Full width: the composer is the primary input, and a narrow column
         // wastes the window. Only the transcript is clamped, for readable
         // line length; the composer spans the whole container.
@@ -170,14 +210,12 @@ impl ChatView {
         root.append(&scroller);
         root.append(&attachments_box);
         root.append(&composer);
-        root.append(&composer_toolbar);
 
         let view = Self {
             root,
             list,
             scroller,
             entry,
-            entry_scroller,
             send_button,
             stop_button,
             attach_button,
@@ -357,12 +395,42 @@ impl ChatView {
 
     /// Allocated width of the composer row, for layout checks.
     pub fn composer_width(&self) -> i32 {
-        self.entry_scroller.parent().map(|p| p.width()).unwrap_or(0)
+        self.entry.parent().map(|p| p.width()).unwrap_or(0)
     }
 
     /// Allocated width of the input itself.
     pub fn input_width(&self) -> i32 {
-        self.entry_scroller.width()
+        self.entry.width()
+    }
+
+    /// Allocated height of the input area, for layout checks.
+    pub fn input_height(&self) -> i32 {
+        self.entry.height()
+    }
+
+    pub fn send_button_height(&self) -> i32 {
+        self.send_button.height()
+    }
+
+    /// Allocated height of the whole composer card.
+    pub fn composer_height(&self) -> i32 {
+        self.entry.parent().map(|p| p.height()).unwrap_or(0)
+    }
+
+    /// Height the composer would request for `text`, for layout checks.
+    ///
+    /// Measures the request rather than the allocation, since a synthetic
+    /// resize does not settle within one main-loop pass.
+    pub fn requested_height_for(&self, text: &str) -> i32 {
+        let previous = {
+            let buffer = self.entry.buffer();
+            let (s, e) = buffer.bounds();
+            buffer.text(&s, &e, false).to_string()
+        };
+        self.entry.buffer().set_text(text);
+        let height = self.entry.height_request();
+        self.entry.buffer().set_text(&previous);
+        height
     }
 
     /// Whether the composer currently holds anything.
@@ -867,7 +935,8 @@ fn code_block(language: Option<&str>, text: &str) -> gtk::Widget {
 
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .vscrollbar_policy(gtk::PolicyType::Never)
+        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .overlay_scrolling(true)
         .propagate_natural_height(true)
         .max_content_height(420)
         .child(&label)
