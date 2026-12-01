@@ -190,6 +190,48 @@ impl AppState {
     }
 }
 
+/// What the composer should do with a slash command Pi will not run itself.
+///
+/// Pi omits its TUI-only commands from `get_commands` and, measured against pi
+/// 1.6.1, does not reject them either — it forwards the literal text to the
+/// model (see `docs/slash-commands.md`). PiG already implements several of
+/// them as its own actions, so `/compact` should compact rather than produce a
+/// billed turn in which the model improvises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalCommand {
+    /// Activate one of PiG's own `GAction`s, named without the `app.` prefix.
+    Action(&'static str),
+    /// PiG has no equivalent; explain rather than send.
+    Unsupported,
+}
+
+/// Pi's TUI-only commands that PiG implements itself.
+///
+/// Deliberately a small, explicit table rather than a fuzzy match: activating
+/// the wrong action on a typo is worse than saying the command is unknown.
+/// Names mirror what the Pi TUI calls them, including the plural aliases a
+/// user is likely to try.
+pub const LOCAL_COMMANDS: &[(&str, &str)] = &[
+    ("compact", "compact"),
+    ("new", "new-chat"),
+    ("clear", "new-chat"),
+    ("export", "export-chat"),
+    ("quit", "quit"),
+    ("exit", "quit"),
+];
+
+/// Map a TUI-only command name onto PiG's equivalent, if it has one.
+///
+/// Only called for [`pi_client::rpc::Submission::Unknown`] with `builtin` set,
+/// so a name that is also a real registered command never reaches here.
+pub fn local_command(name: &str) -> LocalCommand {
+    LOCAL_COMMANDS
+        .iter()
+        .find(|(tui, _)| *tui == name)
+        .map(|(_, action)| LocalCommand::Action(action))
+        .unwrap_or(LocalCommand::Unsupported)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,6 +400,36 @@ mod tests {
                 detail: Some("line 12".into())
             }
         );
+    }
+
+    #[test]
+    fn tui_commands_pig_implements_map_to_its_actions() {
+        // `/compact` is the case that matters most: pi would otherwise spend a
+        // real turn having the model improvise instead of compacting.
+        assert_eq!(local_command("compact"), LocalCommand::Action("compact"));
+        assert_eq!(local_command("export"), LocalCommand::Action("export-chat"));
+        // Aliases a user reasonably tries for the same thing.
+        assert_eq!(local_command("new"), LocalCommand::Action("new-chat"));
+        assert_eq!(local_command("clear"), LocalCommand::Action("new-chat"));
+        assert_eq!(local_command("exit"), LocalCommand::Action("quit"));
+    }
+
+    #[test]
+    fn tui_commands_without_an_equivalent_are_unsupported() {
+        for name in ["hotkeys", "theme", "init", "tools"] {
+            assert_eq!(local_command(name), LocalCommand::Unsupported, "{name}");
+        }
+    }
+
+    #[test]
+    fn mapped_actions_are_distinct_and_non_empty() {
+        // That each name is actually registered cannot be checked here — it
+        // needs a live GApplication — so the self-test asserts it against the
+        // real action set at startup (`SELFTEST: local commands`).
+        for (tui, action) in LOCAL_COMMANDS {
+            assert!(!action.is_empty(), "/{tui} maps to an empty action");
+            assert!(!action.starts_with("app."), "/{tui}: drop the app. prefix");
+        }
     }
 
     #[test]

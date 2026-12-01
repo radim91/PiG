@@ -1011,6 +1011,22 @@ impl Ui {
             .send_tracked(project_id, ProjectCommand::GetCommands);
     }
 
+    /// Activate one of PiG's own actions by name, as the menus do.
+    ///
+    /// Routed through the application rather than calling the handler directly
+    /// so a slash command and its menu item cannot diverge. A name that is not
+    /// registered activates nothing, which is why `LOCAL_COMMANDS` is checked
+    /// against the live action set by the self-test.
+    fn activate(&self, action: &str) {
+        use gtk::prelude::ActionGroupExt;
+
+        let Some(app) = gtk::gio::Application::default() else {
+            tracing::error!(action, "no running application to activate an action on");
+            return;
+        };
+        app.activate_action(action, None);
+    }
+
     /// How Pi will treat `input` for this project.
     fn classify_input(&self, project_id: &str, input: &str) -> pi_client::rpc::Submission {
         let commands = self.commands.borrow();
@@ -1383,8 +1399,22 @@ impl Ui {
             // literal text to the model, so `/compact` becomes a billed turn
             // in which the model improvises instead of compaction happening
             // (measured, pi 1.6.1). Refuse rather than let that through
-            // silently, and keep the text so it can be corrected.
+            // silently — but first check whether PiG implements it natively,
+            // since several of pi's TUI-only commands are PiG actions.
             if let pi_client::rpc::Submission::Unknown { name, builtin } = &kind {
+                if *builtin {
+                    if let app_state::LocalCommand::Action(action) = app_state::local_command(name)
+                    {
+                        tracing::info!(command = %name, action, "slash command handled locally");
+                        // Attachments are deliberately dropped here: none of
+                        // these actions takes one, and silently queueing them
+                        // for the next message would be more surprising than
+                        // clearing the composer the user just submitted.
+                        ui.activate(action);
+                        return;
+                    }
+                }
+
                 let message = if *builtin {
                     format!("/{name} only works in the Pi terminal UI, not from PiG")
                 } else {
@@ -2129,6 +2159,26 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            // Every slash command PiG claims to handle must map to an action
+            // the app really registered: `activate_action` on an unknown name
+            // does nothing at all, so a rename would silently turn the command
+            // into a no-op. Needs a live GApplication, hence here and not in a
+            // unit test.
+            {
+                use gtk::prelude::ActionGroupExt;
+                let known = app.list_actions();
+                let missing: Vec<&str> = app_state::LOCAL_COMMANDS
+                    .iter()
+                    .filter(|(_, action)| !known.iter().any(|a| a == action))
+                    .map(|(tui, _)| *tui)
+                    .collect();
+                eprintln!(
+                    "SELFTEST: local commands mapped={} missing={:?}",
+                    app_state::LOCAL_COMMANDS.len(),
+                    missing
+                );
+                assert!(missing.is_empty(), "unregistered actions for {missing:?}");
+            }
             // Accent: the bar must exist, be coloured, and the stored value
             // must survive a change.
             {
@@ -2326,6 +2376,28 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 "SELFTEST: export file exists={} size={}",
                 std::path::Path::new(&path).exists(),
                 std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            );
+            app.quit();
+            return;
+        }
+
+        // Drive a TUI-only slash command through the real composer, to prove
+        // it reaches PiG's action rather than being sent to the model as prose.
+        if let Ok(command) = std::env::var("PIG_SELFTEST_SLASH") {
+            let session = ui.sessions.get_or_create(&project.id);
+            let before = session.conversation.borrow().turns().len();
+            eprintln!("SELFTEST: submitting {command} (turns={before})");
+            session.view.set_input(&command);
+            session.view.emit_submit();
+            for _ in 0..60 {
+                tick().await;
+            }
+            // A locally handled command must not appear in the transcript:
+            // no user turn echoed, and no run started.
+            eprintln!(
+                "SELFTEST: after {command}: turns={} input={:?}",
+                session.conversation.borrow().turns().len(),
+                session.view.take_input().unwrap_or_default()
             );
             app.quit();
             return;

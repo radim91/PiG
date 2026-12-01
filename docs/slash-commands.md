@@ -43,6 +43,18 @@ ordinary message. PiG therefore classifies input *before* sending
 (`rpc/commands.rs`), and refuses rather than forwarding text that would be
 misread.
 
+Several of these are things PiG itself implements, so refusing them is not the
+whole answer: `/compact` is mapped onto PiG's own compaction action
+(`app_state.rs`'s `LOCAL_COMMANDS`), along with `/new`, `/clear`, `/export`,
+`/quit` and `/exit`. A TUI-only command with no PiG equivalent (`/hotkeys`,
+`/theme`) is refused with the input preserved for correction.
+
+Those names are activated through the application's `GAction`s, the same path
+the menus use, so a command and its menu item cannot diverge. `activate_action`
+on an unregistered name does nothing at all, which would turn a command into a
+silent no-op, so the self-test asserts every mapped name against the live
+action set (`SELFTEST: local commands mapped=6 missing=[]`).
+
 ### Extension commands cannot be queued
 
 Both queueing commands reject them outright:

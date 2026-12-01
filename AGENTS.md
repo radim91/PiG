@@ -479,8 +479,12 @@ sidebar_scroll = 0
     follow ordinary prompt/steer routing.
   - **Anything else is not rejected.** Pi forwards the literal text to the model, so
     `/compact` becomes a billed turn in which the model improvises instead of compaction
-    happening. PiG refuses unknown commands itself and keeps the text for correction;
-    forwarding one unchanged is the one behaviour that is silently wrong.
+    happening. Forwarding one unchanged is the one behaviour that is silently wrong.
+    PiG maps the TUI-only commands it implements itself (`/compact`, `/new`, `/clear`,
+    `/export`, `/quit`) onto its own actions, and refuses the rest with the input kept
+    for correction. Mapped commands activate the same `GAction` the menus do, so the two
+    cannot diverge; since activating an unregistered name silently does nothing, the
+    self-test checks every mapped name against the live action set.
 
   Command names may contain spaces (`/remote-pi daemon start`), so matching takes the
   longest registered name.
