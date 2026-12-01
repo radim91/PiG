@@ -1398,7 +1398,16 @@ fn main() -> glib::ExitCode {
     // (AGENTS.md § Testing defers headless-display CI).
     let selftest = std::env::var_os("PIG_SELFTEST").is_some_and(|v| v == "1");
 
+    // GTK runs one instance per application id: launching PiG again activates
+    // the running one instead of starting a second process. Without this the
+    // second launch exits silently and the user sees nothing happen.
     app.connect_activate(move |app| {
+        if let Some(window) = app.active_window() {
+            tracing::info!("already running; presenting the existing window");
+            window.present();
+            return;
+        }
+
         let ui = activate(app, &paths, &config, &runtime, config_error.as_deref());
         if selftest {
             run_selftest(app, ui);
