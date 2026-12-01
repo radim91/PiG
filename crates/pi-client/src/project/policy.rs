@@ -261,6 +261,12 @@ pub struct ToolAnnotations {
 /// Order matters: an explicit `readOnlyHint` from a tool that declares its
 /// annotations wins, because that tool knows itself better than our name list.
 /// Otherwise a known-safe built-in is allowed, and anything else is confirmed.
+///
+/// The annotation branch is not dead code despite built-ins declaring nothing:
+/// **MCP tools do carry real annotations** (measured — see
+/// `docs/mcp-feasibility.md`, where `mcp__everything__echo` reports
+/// `readOnlyHint: true`). MCP is precisely the case where PiG cannot know a
+/// tool by name, so the hints are the only signal available there.
 pub fn needs_approval(tool_name: &str, annotations: Option<&ToolAnnotations>) -> bool {
     if let Some(a) = annotations {
         if a.read_only_hint == Some(true) {

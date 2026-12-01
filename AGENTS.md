@@ -390,6 +390,26 @@ sidebar_scroll = 0
 - **MCP servers**: configured through Pi settings and surfaced in the PiG UI. MCP is a built-in
   Pi extension in CLI mode, so no client-side MCP implementation is written.
 
+  **Measured scope correction (pi 1.6.1)** — see `docs/mcp-feasibility.md` for the probe.
+  "Surfaced in the PiG UI" is only partly achievable over RPC:
+  - There is no `get_mcp_servers` command. `/mcp` *is* reachable via `prompt`, but it
+    answers with a fire-and-forget `notify` containing one human-readable line per
+    server (`"everything: connected, 17 tools (codemode)"`). That is the only
+    machine-readable server state RPC exposes.
+  - `login`, `logout` and `reconnect` are reachable as `/mcp <verb> <server>`.
+    Enable/disable and exposure changes are **TUI-only** and cannot be offered.
+  - MCP *tools*, unlike servers, are fully structured via `pi.getAllTools()`, including
+    real `annotations` (built-ins declare none). Server identity is recoverable from the
+    `mcp__<server>__<tool>` naming rule.
+  - A project-level `.pi/mcp.json` is ignored until the project is trusted, and PiG does
+    not yet handle the `project_trust` hook.
+
+  v1 therefore reads the documented `mcp.json` files for the server list, overlays live
+  state parsed from the `/mcp` notify text (a parse failure means "state unknown", never
+  an error), and offers only Reconnect / Sign in / Sign out. Enable/disable and exposure
+  are out of scope until Pi exposes them over RPC. The notify text is never parsed for
+  anything load-bearing.
+
 ### Post-v1
 
 - **Plugin ecosystem**: no public plugin API in v1. Keep the boundary clean — UI panes, tool
