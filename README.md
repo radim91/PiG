@@ -9,8 +9,8 @@ are resumable, and vice versa.
 
 - App ID: `dev.radim91.PiG`
 - Status: **early development**. Working today: projects, chat list, opening a
-  chat, streaming responses, tool calls with output, abort, and queueing while a
-  run is active. Not yet implemented: the permission extension, attachments,
+  chat, streaming responses, tool calls with output, abort, queueing while a run
+  is active, and tool-permission approval. Not yet implemented: attachments,
   model/thinking switching from the UI, and token-usage display.
 
 ## Requirements
@@ -64,6 +64,7 @@ crates/
   pi-client/   # GTK-free: RPC framing, commands/events, session parsing,
                # project registry, permission policy, child lifecycle
   pig/         # GTK4/libadwaita binary; depends on pi-client
+extension/     # bundled Pi extension (TypeScript) enforcing tool permissions
 docs/pi-rpc/   # vendored snapshot of Pi's RPC docs (see its README)
 ```
 
@@ -84,6 +85,19 @@ All PiG state is user-global under XDG and never written into your repositories:
 
 Sessions themselves are owned by Pi under `~/.pi/agent/sessions/`; PiG only
 reads them.
+
+## Permissions
+
+Pi does not ask before running a tool. PiG therefore ships its own Pi extension
+(`extension/pig-permissions.ts`) and loads it into every child with `-e`; that
+extension is the enforcement point, not the GTK app. It reads an effective policy
+from `$XDG_STATE_HOME/pig/policies/<project-id>.json` (path passed as
+`PIG_POLICY_FILE`) and raises a dialog only for calls the policy does not already
+resolve. Read-only tools (`read`, `grep`, `find`, `ls`) are not asked about.
+
+If the extension cannot be found, PiG logs an error and runs **without** a
+permission gate — every tool call executes unapproved. Packaging installs it to
+`/usr/share/pig/`; `PIG_EXTENSION_PATH` overrides the location.
 
 ## Contributing
 

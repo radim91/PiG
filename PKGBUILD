@@ -36,6 +36,10 @@ check() {
 package() {
     cd "$startdir"
     install -Dm0755 "target/release/pig" "$pkgdir/usr/bin/pig"
+    # The permission gate is loaded into every pi child; without it tool calls
+    # would run unapproved.
+    install -Dm0644 "extension/pig-permissions.ts" \
+        "$pkgdir/usr/share/pig/pig-permissions.ts"
     install -Dm0644 "data/dev.radim91.PiG.desktop" \
         "$pkgdir/usr/share/applications/dev.radim91.PiG.desktop"
     install -Dm0644 "data/dev.radim91.PiG.metainfo.xml" \

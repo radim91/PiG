@@ -4,6 +4,7 @@
 //! only renders them.
 
 pub mod chat_view;
+pub mod permission_dialog;
 pub mod window;
 
 pub use window::MainWindow;

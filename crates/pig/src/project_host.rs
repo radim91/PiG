@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use pi_client::project::{ConnectionState, DeadReason};
 use pi_client::rpc::transport::{SpawnConfig, Transport, TransportEvent};
-use pi_client::rpc::{Command, Event};
+use pi_client::rpc::{Command, Event, ExtensionUiResponse};
 use tokio::sync::Mutex;
 use tracing::Instrument;
 
@@ -50,6 +50,12 @@ pub enum UiMessage {
         project_id: String,
         command: &'static str,
         error: String,
+    },
+    /// An extension asked for user interaction. A dialog method blocks the
+    /// agent until answered, so the UI must always reply.
+    ExtensionUi {
+        project_id: String,
+        request: Box<pi_client::rpc::ExtensionUiRequest>,
     },
     /// A command the UI asked to be notified about succeeded.
     ///
@@ -108,6 +114,14 @@ impl std::fmt::Debug for UiMessage {
                 .field("command", command)
                 .field("error", error)
                 .finish(),
+            UiMessage::ExtensionUi {
+                project_id,
+                request,
+            } => f
+                .debug_struct("ExtensionUi")
+                .field("project_id", project_id)
+                .field("method", &request.method_name())
+                .finish(),
             UiMessage::CommandDone {
                 project_id,
                 command,
@@ -163,13 +177,19 @@ impl ProjectHost {
     /// Returns immediately; the UI learns the outcome through [`UiMessage`].
     /// Called on first access (lazy spawn) and on an explicit reconnect.
     pub fn ensure_started(&mut self, project_id: &str, cwd: PathBuf) {
-        self.ensure_started_with(project_id, cwd, &[]);
+        self.ensure_started_with(project_id, cwd, &[], &[]);
     }
 
     /// Like [`Self::ensure_started`], with per-project arguments appended after
     /// the shared template's (so a project override wins over the global
-    /// default, which `pi` resolves last-one-wins).
-    pub fn ensure_started_with(&mut self, project_id: &str, cwd: PathBuf, extra_args: &[String]) {
+    /// default, which `pi` resolves last-one-wins) and per-project environment.
+    pub fn ensure_started_with(
+        &mut self,
+        project_id: &str,
+        cwd: PathBuf,
+        extra_args: &[String],
+        env: &[(String, String)],
+    ) {
         if matches!(
             self.states.get(project_id),
             Some(ConnectionState::Connecting) | Some(ConnectionState::Ready)
@@ -182,6 +202,7 @@ impl ProjectHost {
         let mut config = self.template.clone();
         config.cwd = cwd;
         config.extra_args.extend_from_slice(extra_args);
+        config.env.extend_from_slice(env);
 
         let id = project_id.to_string();
         let tx = self.tx.clone();
@@ -258,6 +279,30 @@ impl ProjectHost {
     /// creates a file the chat list has to pick up.
     pub fn send_tracked(&self, project_id: &str, command: ProjectCommand) -> bool {
         self.dispatch(project_id, command, true)
+    }
+
+    /// Answer a blocking extension dialog.
+    ///
+    /// Must be called for every dialog request: the extension is awaiting this
+    /// reply, and never sending one hangs the agent's tool call forever.
+    pub fn answer_extension_ui(&self, project_id: &str, response: ExtensionUiResponse) -> bool {
+        let Some(child) = self.children.get(project_id).cloned() else {
+            tracing::warn!(project_id, "no live child to answer an extension dialog");
+            return false;
+        };
+
+        let id = project_id.to_string();
+        let span = tracing::info_span!("extension_ui_response", project_id = %id);
+        self.runtime.spawn(
+            async move {
+                let mut transport = child.lock().await;
+                if let Err(err) = transport.send_extension_ui_response(&response).await {
+                    tracing::error!(error = %err, "failed to answer extension dialog");
+                }
+            }
+            .instrument(span),
+        );
+        true
     }
 
     fn dispatch(&self, project_id: &str, command: ProjectCommand, track: bool) -> bool {
@@ -358,15 +403,10 @@ async fn pump_events(
                 project_id: project_id.clone(),
                 detail: format!("unrecognized record: {value}"),
             },
-            TransportEvent::ExtensionUi(request) => {
-                // Permission dialogs land here once the bundled extension is
-                // wired up; until then they are logged, never auto-answered.
-                tracing::warn!(
-                    method = request.method_name(),
-                    "extension UI request received before the dialog layer exists"
-                );
-                continue;
-            }
+            TransportEvent::ExtensionUi(request) => UiMessage::ExtensionUi {
+                project_id: project_id.clone(),
+                request: Box::new(request),
+            },
             TransportEvent::Exited {
                 code,
                 truncated_tail,

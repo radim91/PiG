@@ -27,6 +27,11 @@ finish-args:
   # Reading Pi's session store for the chat list when no child is running.
   - --filesystem=~/.pi:ro
 
+  # The permission policy PiG writes for its bundled extension. `pi` runs on
+  # the host and must be able to read it, so it lives in the host-visible
+  # XDG state directory rather than inside the sandbox.
+  - --filesystem=xdg-state/pig:create
+
 modules:
   - name: pig
     buildsystem: simple
@@ -40,6 +45,11 @@ modules:
         /app/share/applications/dev.radim91.PiG.desktop
       - install -Dm0644 data/dev.radim91.PiG.metainfo.xml
         /app/share/metainfo/dev.radim91.PiG.metainfo.xml
+      # The permission gate is loaded into every pi child; without it tool
+      # calls would run unapproved. `pi` runs on the host, so this path must be
+      # readable from outside the sandbox — see --filesystem below.
+      - install -Dm0644 extension/pig-permissions.ts
+        /app/share/pig/pig-permissions.ts
     sources:
       - type: dir
         path: ../..

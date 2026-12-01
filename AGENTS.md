@@ -141,24 +141,50 @@ user's `~/.pi/agent/extensions/` or project `.pi/extensions/` auto-discovery). T
 extension is the actual enforcement point; PiG's GTK side only renders dialogs and never
 enforces anything itself.
 
-- The extension hooks `tool_call`. For each call it looks up the tool's `annotations`
-  (`readOnlyHint`, `destructiveHint`, `openWorldHint` via `pi.getAllTools()`) and
-  evaluates PiG's stored policy for that project (see Storage → `projects.toml`
-  `permission_policy`) against `event.toolName` + `event.input`.
+- The extension hooks `tool_call`. For each call it evaluates PiG's stored policy for
+  that project (see Storage → `projects.toml` `permission_policy`) against
+  `event.toolName` + `event.input`, then falls back to a read-only classification.
+
+  **Measured correction (pi 1.6.1):** this design originally relied on tool
+  `annotations` (`readOnlyHint` / `destructiveHint` / `openWorldHint` via
+  `pi.getAllTools()`). In practice **no built-in tool declares any annotations** —
+  `getAllTools()` reports `annotations: null` for every one of `read`, `bash`, `edit`,
+  `write`, `grep`, `find`, `ls`, `codemode`, … Since a missing hint means "not
+  read-only, may be destructive" per the MCP defaults, the annotation-only heuristic
+  classifies *every* built-in as needing approval — including `read` and `ls` — which
+  would make PiG unusable.
+
+  So built-ins are classified by name (`READ_ONLY_TOOLS` in `policy.rs`, sent to the
+  extension in the policy document so both sides agree), and annotations are consulted
+  only for tools that actually declare them, as MCP servers do. A tool that is neither
+  known-read-only nor annotated needs approval: unknown means ask, never assume safe.
+  Re-check this if a future `pi` starts annotating its built-ins.
 - If policy already resolves the call (a matching rule, or the project default is
   `allow_project`/`deny`), the extension returns a decision immediately (`undefined` to
   allow, `{ block: true, reason }` to deny) — no dialog, no round trip to PiG's UI.
+- Decisions with `session` lifetime are held in the extension's own memory, keyed by
+  tool name plus the exact subject the user saw, so "allow for session" never widens to
+  other calls of the same tool.
 - If policy does not resolve the call (default `ask`, no matching rule), the extension
   calls `ctx.ui.select(title, ["Allow", "Allow for project", "Deny"])` (or `confirm` for a
   simpler yes/no), encoding `toolName` + a serialized summary of `input` into the dialog
   text since the protocol carries no structured fields here. PiG parses that back out on
   the GTK side to render a native permission dialog with real tool/argument context
   instead of showing the raw string.
-- PiG writes the resolved policy to a location the bundled extension reads directly
-  (e.g. a project-scoped config file path passed to the extension, or an env var set at
-  spawn time) so the extension can decide without depending on PiG's GTK process being
-  responsive — the extension is the source of truth for enforcement, PiG's UI is a
-  policy editor and a dialog renderer.
+- PiG writes the resolved policy to a JSON document at
+  `$XDG_STATE_HOME/pig/policies/<project-id>.json`, whose path is passed to the child
+  in the `PIG_POLICY_FILE` environment variable at spawn time. The extension re-reads it
+  on every call, so a policy edit takes effect without restarting the child, and it can
+  decide without depending on PiG's GTK process being responsive — the extension is the
+  source of truth for enforcement, PiG's UI is a policy editor and a dialog renderer.
+  Inheritance from `config.toml` is resolved by PiG before writing, so the extension
+  never has to know about it. JSON rather than TOML because the extension is TypeScript
+  and parses JSON with no dependency. Shape: `PolicyDocument` in `policy.rs`.
+- The dialog itself is a `select` whose `title` is `pig-permission:<json>`
+  (`permission_request.rs`). The marker lets PiG tell its own dialogs apart from any
+  other extension's `select`, which is still answered — cancelled — rather than left to
+  hang the agent. Both ends of that encoding live in `permission_request.rs` so they
+  cannot drift.
 - A user's "Allow" / "Allow for project" response to a live dialog is translated by PiG
   into a `permission_policy` update (see decision lifetime below) written back to
   `projects.toml` (for `project` lifetime) or kept in-memory only (for `once`/`session`),

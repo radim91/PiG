@@ -7,6 +7,7 @@ mod app_state;
 mod chat_list;
 mod conversation;
 mod logging;
+mod permissions;
 mod project_host;
 mod runtime;
 mod session_ui;
@@ -42,6 +43,9 @@ struct Ui {
     /// Where Pi keeps its sessions. PiG only ever reads this.
     sessions_root: Rc<std::path::PathBuf>,
     paths: Rc<Paths>,
+    /// `config.toml`'s `[defaults] permission_policy`, inherited by projects
+    /// that set none of their own.
+    permission_default: Rc<str>,
 }
 
 #[derive(Clone)]
@@ -52,6 +56,9 @@ struct ProjectEntry {
     /// Extra `pi` arguments from this project's overrides, appended after the
     /// global defaults so the project wins.
     spawn_args: Vec<String>,
+    /// Where this project's effective permission policy is written for the
+    /// bundled extension to read.
+    policy_file: std::path::PathBuf,
 }
 
 impl Ui {
@@ -159,6 +166,45 @@ impl Ui {
         self.window.set_content_title(&entry.title, &entry.subtitle);
         self.show_chat(project_id);
         self.remember_chat(project_id, Some(&entry.session_id));
+    }
+
+    /// Persist a permission rule and re-sync it to the enforcing extension.
+    ///
+    /// Order matters: `projects.toml` is the durable record, but the extension
+    /// reads the policy file, so a rule that is not re-synced would be honoured
+    /// only after a restart.
+    fn persist_rule(&self, project_id: &str, rule: pi_client::project::Rule) {
+        let registry_file = self.paths.projects_file();
+        let mut registry = match pi_client::project::ProjectRegistry::load(&registry_file) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read project registry to store a rule");
+                return;
+            }
+        };
+
+        let Some(project) = registry.get_mut(project_id) else {
+            tracing::error!(project_id, "no such project when storing a permission rule");
+            return;
+        };
+
+        // New decisions take precedence over older ones, which first-match
+        // ordering gives us by prepending.
+        project
+            .permission_policy
+            .get_or_insert_with(Default::default)
+            .prepend_rule(rule);
+
+        let project = project.clone();
+        if let Err(e) = registry.save(&registry_file) {
+            tracing::error!(error = %e, "failed to persist permission rule");
+            return;
+        }
+
+        let inherited = permissions::inherited_default(&self.permission_default);
+        if let Err(e) = permissions::write_policy(&self.paths, &project, inherited) {
+            tracing::error!(error = %e, "failed to re-sync policy to the extension");
+        }
     }
 
     /// Persist which chat a project was last viewing, keyed by project id so a
@@ -352,6 +398,21 @@ fn activate(
     if let Some(model) = &config.defaults.model {
         spawn_template = spawn_template.with_arg("--model").with_arg(model.clone());
     }
+
+    // Pi has no built-in tool approval, so PiG bundles its own extension and
+    // loads it into every child. It is the enforcement point; the GTK side only
+    // renders dialogs (AGENTS.md § Permissions).
+    match permissions::extension_path_for(paths) {
+        Some(path) => {
+            tracing::info!(extension = %path.display(), "loading permission extension");
+            spawn_template = spawn_template.with_extension(path);
+        }
+        None => {
+            // Running without the gate would silently execute every tool call.
+            // That is a security-relevant downgrade, so say so loudly.
+            tracing::error!("permission extension not found; tool calls will run without approval");
+        }
+    }
     tracing::info!(
         command = %spawn_template.display_command(),
         flatpak = pi_client::rpc::transport::in_flatpak_sandbox(),
@@ -373,11 +434,26 @@ fn activate(
                 spawn_args.push("--model".into());
                 spawn_args.push(model.clone());
             }
+            // The extension enforces policy out of process, so the file must
+            // exist before its child starts.
+            let inherited = permissions::inherited_default(&config.defaults.permission_policy);
+            let policy_file = match permissions::write_policy(paths, p, inherited) {
+                Ok(path) => path,
+                Err(e) => {
+                    tracing::error!(
+                        error = %e, project = %p.display_name,
+                        "failed to write permission policy; the extension will fail safe to ask"
+                    );
+                    permissions::policy_file(paths, &p.id)
+                }
+            };
+
             ProjectEntry {
                 id: p.id.clone(),
                 name: p.display_name.clone(),
                 path: p.path.clone(),
                 spawn_args,
+                policy_file,
             }
         })
         .collect();
@@ -403,6 +479,7 @@ fn activate(
         chats: Rc::new(RefCell::new(chat_list::ChatList::default())),
         sessions_root: Rc::new(sessions_root),
         paths: Rc::new(paths.clone()),
+        permission_default: config.defaults.permission_policy.as_str().into(),
     };
 
     if registry.is_empty() {
@@ -438,6 +515,10 @@ fn activate(
                     &project.id,
                     project.path.clone(),
                     &project.spawn_args,
+                    &[(
+                        permissions::POLICY_ENV.to_string(),
+                        project.policy_file.to_string_lossy().into_owned(),
+                    )],
                 );
                 let view = ui
                     .state
@@ -823,6 +904,11 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             tracing::debug!(target: "pi::stderr", project_id = %project_id, "{line}");
         }
 
+        UiMessage::ExtensionUi {
+            project_id,
+            request,
+        } => handle_extension_ui(&project_id, *request, ui),
+
         UiMessage::CommandDone {
             project_id,
             command,
@@ -896,6 +982,120 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             ui.window.present(&Presentation::for_error(&event, false));
         }
     }
+}
+
+/// Render an extension's UI request.
+///
+/// A dialog method blocks the agent until answered, so every such request must
+/// produce exactly one response — including the ones PiG does not understand.
+fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiRequest, ui: &Ui) {
+    use pi_client::rpc::{ExtensionUiRequest, ExtensionUiResponse, NotifyType};
+
+    // Fire-and-forget methods expect no reply.
+    if !request.expects_response() {
+        if let ExtensionUiRequest::Notify {
+            message,
+            notify_type,
+            ..
+        } = &request
+        {
+            match notify_type {
+                Some(NotifyType::Error) | Some(NotifyType::Warning) => {
+                    tracing::warn!(project_id, message, "extension notification")
+                }
+                _ => tracing::info!(project_id, message, "extension notification"),
+            }
+            ui.window.present(&Presentation::Toast {
+                message: message.clone(),
+            });
+        } else {
+            tracing::debug!(
+                project_id,
+                method = request.method_name(),
+                "ignoring fire-and-forget extension UI request"
+            );
+        }
+        return;
+    }
+
+    let Some(id) = request.id().map(str::to_owned) else {
+        tracing::error!(project_id, "dialog request without an id; cannot answer");
+        return;
+    };
+
+    // Is this one of our permission dialogs?
+    let permission = match &request {
+        ExtensionUiRequest::Select { title, .. } => title
+            .as_deref()
+            .and_then(pi_client::project::PermissionRequest::parse),
+        _ => None,
+    };
+
+    let project = project_id.to_string();
+
+    if let Some(permission) = permission {
+        tracing::info!(
+            project_id,
+            tool = %permission.tool_name,
+            "requesting tool permission"
+        );
+
+        // The self-test driver answers dialogs without a user; see run_selftest.
+        if let Some(scripted) = std::env::var_os("PIG_SELFTEST_PERMISSION") {
+            let answer = scripted.to_string_lossy().into_owned();
+            eprintln!(
+                "SELFTEST: permission dialog for {} (subject {:?}) -> {answer}",
+                permission.tool_name, permission.subject
+            );
+            let decision =
+                pi_client::project::PermissionDecision::from_choice(Some(answer.as_str()));
+            if let Some(rule) = decision.to_rule(&permission) {
+                ui.persist_rule(project_id, rule);
+            }
+            ui.host
+                .borrow()
+                .answer_extension_ui(project_id, ExtensionUiResponse::value(&id, answer));
+            return;
+        }
+
+        let ui = ui.clone();
+        let request_for_rule = permission.clone();
+        let parent = ui.window.window.clone();
+        ui::permission_dialog::present(&parent, &permission, move |answer| {
+            let decision = pi_client::project::PermissionDecision::from_choice(answer.as_deref());
+            tracing::info!(
+                project_id = %project,
+                tool = %request_for_rule.tool_name,
+                allow = decision.allow,
+                "permission decision"
+            );
+
+            // A project-lifetime decision is persisted and re-synced to the
+            // extension, which is the source of truth for enforcement.
+            if let Some(rule) = decision.to_rule(&request_for_rule) {
+                ui.persist_rule(&project, rule);
+            }
+
+            let response = match answer {
+                Some(value) => ExtensionUiResponse::value(&id, value),
+                // Dismissed: answer explicitly so the agent is not left hanging.
+                None => ExtensionUiResponse::cancelled(&id),
+            };
+            ui.host.borrow().answer_extension_ui(&project, response);
+        });
+        return;
+    }
+
+    // Some other extension's dialog. PiG has no context for it, so it is
+    // cancelled rather than guessed at — but it must still be answered.
+    tracing::warn!(
+        project_id,
+        method = request.method_name(),
+        "cancelling an extension dialog PiG cannot render"
+    );
+    ui.host
+        .borrow()
+        .answer_extension_ui(project_id, ExtensionUiResponse::cancelled(&id));
 }
 
 fn install_actions(app: &adw::Application, paths: &Paths, window: &MainWindow) {
