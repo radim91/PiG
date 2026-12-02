@@ -27,6 +27,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 # `adw::Spinner` needs 1.6, the `ToastOverlay` builder needs 1.7.
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 adw = { package = "libadwaita", version = "0.9", features = ["v1_7"] }
+syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy", "parsing"] }
 
 [dev-dependencies]
 tempfile = "3"

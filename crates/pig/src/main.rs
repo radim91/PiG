@@ -13,6 +13,7 @@ mod compaction;
 mod conversation;
 mod edit_summary;
 mod export;
+mod highlight;
 mod logging;
 mod markdown;
 mod model_picker;
@@ -2598,6 +2599,22 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            {
+                // This chat may contain no fenced code, so render one through
+                // the real markdown path rather than trusting the transcript.
+                session.echo_command_output(
+                    "/selftest-code",
+                    "```rust\nfn main() {\n    println!(\"hi\");\n}\n```",
+                );
+                for _ in 0..30 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: code blocks {} (rows={})",
+                    session.view.code_block_report(),
+                    session.view.rendered_rows()
+                );
+            }
             // Reasoning toggle: hiding must actually remove the rows.
             {
                 let count_reasoning = || {

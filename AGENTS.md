@@ -461,6 +461,16 @@ sidebar_scroll = 0
   it is, so the words were noise repeated down the transcript. "System" is kept, being
   the one that is not self-evident.
 
+  Fenced code blocks are syntax-highlighted (`highlight.rs`, syntect → Pango markup).
+  GtkSourceView was rejected: it would add a system dependency to every package for a
+  read-only rendering job and brings an editor's machinery with it. An unknown language
+  renders plain rather than guessing a grammar, and blocks over 100KB skip highlighting
+  because it runs on the UI thread.
+
+  A code block is **not vertically scrollable** — it is exactly as tall as its code, so
+  the transcript scrolls as one document instead of trapping the wheel in a nested
+  scroll region. Long lines still scroll sideways; wrapping code is worse.
+
   A file-changing tool call shows `+added −removed` on its collapsed row
   (`edit_summary.rs`), computed from the call's own arguments rather than from disk:
   the file has usually changed again by the time a transcript is read, and a historical

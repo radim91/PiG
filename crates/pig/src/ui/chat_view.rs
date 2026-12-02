@@ -545,6 +545,44 @@ impl ChatView {
         out
     }
 
+    /// Height and scroll policy of the rendered code blocks, for the
+    /// self-test: a block must be as tall as its code, not a scroll trap.
+    pub fn code_block_report(&self) -> String {
+        fn walk(w: &gtk::Widget, out: &mut Vec<String>) {
+            if let Some(sw) = w.downcast_ref::<gtk::ScrolledWindow>() {
+                // The child is wrapped in a Viewport, so look for the label
+                // one level down rather than directly.
+                let inner = sw
+                    .child()
+                    .and_then(|c| c.downcast::<gtk::Viewport>().ok())
+                    .and_then(|v| v.child())
+                    .or_else(|| sw.child());
+                if let Some(label) = inner.and_then(|c| c.downcast::<gtk::Label>().ok()) {
+                    out.push(format!(
+                        "h={} label_h={} vpolicy={:?}",
+                        sw.height(),
+                        label.height(),
+                        sw.vscrollbar_policy()
+                    ));
+                }
+            }
+            let mut c = w.first_child();
+            while let Some(x) = c {
+                walk(&x, out);
+                c = x.next_sibling();
+            }
+        }
+        let mut out = Vec::new();
+        for row in self.rows.borrow().iter() {
+            walk(row, &mut out);
+        }
+        format!(
+            "n={} {:?}",
+            out.len(),
+            out.iter().take(3).collect::<Vec<_>>()
+        )
+    }
+
     /// Titles of every expander row in the transcript (tool calls, reasoning).
     ///
     /// `rendered_text` deliberately skips these to avoid double-counting, so
@@ -1389,7 +1427,13 @@ fn markup_label(markup: &str) -> gtk::Label {
         .build()
 }
 
-/// A fenced code block, labelled with its language when one is given.
+/// A fenced code block: language label, copy button, highlighted source.
+///
+/// Not scrollable vertically. The block is exactly as tall as its code, so
+/// the transcript scrolls as one document rather than trapping a scroll
+/// region inside another — a nested scroller steals the wheel whenever the
+/// pointer crosses it. Long lines still scroll sideways, because wrapping
+/// code is worse than reaching for it.
 fn code_block(language: Option<&str>, text: &str) -> gtk::Widget {
     let container = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -1397,38 +1441,69 @@ fn code_block(language: Option<&str>, text: &str) -> gtk::Widget {
         .css_classes(["card"])
         .build();
 
-    if let Some(language) = language {
-        container.append(
-            &gtk::Label::builder()
-                .label(language)
-                .xalign(0.0)
-                .margin_top(4)
-                .margin_start(10)
-                .margin_end(10)
-                .css_classes(["dim-label", "caption"])
-                .build(),
-        );
-    }
+    // Header: language on the left, copy on the right. Present even without a
+    // language, so the copy button is always in the same place.
+    let header = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .margin_top(2)
+        .margin_start(10)
+        .margin_end(4)
+        .build();
+    header.append(
+        &gtk::Label::builder()
+            .label(language.unwrap_or(""))
+            .xalign(0.0)
+            .hexpand(true)
+            .css_classes(["dim-label", "caption"])
+            .build(),
+    );
 
-    // Code is verbatim, so it is set as plain text rather than markup, and
-    // scrolls horizontally instead of wrapping — wrapped code is unreadable.
+    let copy = gtk::Button::builder()
+        .icon_name("edit-copy-symbolic")
+        .tooltip_text("Copy")
+        .valign(gtk::Align::Center)
+        .css_classes(["flat", "circular"])
+        .build();
+    {
+        let code = text.to_string();
+        copy.connect_clicked(move |button| {
+            button.clipboard().set_text(&code);
+            // Confirm in place: a toast for something this small would be
+            // noise, but with no feedback at all a click looks ignored.
+            button.set_icon_name("object-select-symbolic");
+            let button = button.clone();
+            glib::timeout_add_local_once(std::time::Duration::from_secs(2), move || {
+                button.set_icon_name("edit-copy-symbolic");
+            });
+        });
+    }
+    header.append(&copy);
+    container.append(&header);
+
+    // Code is verbatim: set as markup only when highlighting produced some,
+    // otherwise as plain text so nothing in it can be read as markup.
+    let dark = adw::StyleManager::default().is_dark();
     let label = gtk::Label::builder()
-        .label(text)
         .xalign(0.0)
         .selectable(true)
-        .margin_top(if language.is_some() { 2 } else { 8 })
+        .margin_top(2)
         .margin_bottom(8)
         .margin_start(10)
         .margin_end(10)
         .css_classes(["monospace"])
         .build();
+    match crate::highlight::to_markup(language, text, dark) {
+        Some(markup) => label.set_markup(&markup),
+        None => label.set_text(text),
+    }
 
+    // Horizontal only: `propagate_natural_height` plus no vertical policy
+    // makes the scroller take the label's full height.
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Automatic)
-        .vscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
         .overlay_scrolling(true)
         .propagate_natural_height(true)
-        .max_content_height(420)
         .child(&label)
         .build();
     container.append(&scroller);
