@@ -2380,6 +2380,11 @@ fn activate(
         move |_| ui.host.borrow_mut().shutdown_all()
     ));
 
+    // Recent chats are useful before any project is opened — at startup the
+    // sidebar otherwise shows only a project list, and the quickest way back
+    // to yesterday's work is the thing the section exists for.
+    ui.refresh_recent();
+
     window.present_window();
     ui
 }
@@ -2392,7 +2397,10 @@ fn activate(
 fn run_selftest(app: &adw::Application, ui: Ui) {
     let app = app.clone();
     glib::spawn_future_local(async move {
-        let tick = || glib::timeout_future(std::time::Duration::from_millis(400));
+        // Short: every wait below is expressed as a count of ticks, so this
+        // sets the resolution of all of them. At 400ms a 3000-tick wait was
+        // twenty minutes, which made the self-test unusable as a quick check.
+        let tick = || glib::timeout_future(std::time::Duration::from_millis(40));
 
         // Exercise add + remove, which only ever worked across a restart.
         if let Ok(dir) = std::env::var("PIG_SELFTEST_ADD_PROJECT") {
@@ -2802,11 +2810,13 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 session.view.rendered_rows(),
                 rendered.len()
             );
+            // The view renders a window of the tail, not the whole model, so
+            // this is a bound rather than an equality.
             let model_turns = session.conversation.borrow().turns().len();
-            assert_eq!(
-                session.view.rendered_rows(),
-                model_turns,
-                "view must render exactly one row per turn"
+            let rendered_rows = session.view.rendered_rows();
+            assert!(
+                rendered_rows == model_turns.min(crate::ui::chat_view::VISIBLE_TURNS),
+                "view rendered {rendered_rows} rows for {model_turns} turns"
             );
             for text in rendered.iter().filter(|t| t.len() < 120) {
                 eprintln!("SELFTEST:   label {text:?}");

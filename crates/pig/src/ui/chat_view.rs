@@ -40,7 +40,7 @@ const BLOCK_SPACING: i32 = 14;
 /// unwindowed and 133ms at 120 turns. Anything above the window is off-screen
 /// on arrival, since the view opens at the bottom, and a screenful is well
 /// under this even on a tall display.
-const VISIBLE_TURNS: usize = 40;
+pub const VISIBLE_TURNS: usize = 40;
 
 /// How far from the bottom the transcript must be before the jump-to-bottom
 /// button appears, in pixels.
