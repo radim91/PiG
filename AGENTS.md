@@ -443,6 +443,12 @@ sidebar_scroll = 0
   messages is stated rather than silently dropped. `rows` is the visible tail, so
   conversation indices must be offset by `first_row` before indexing it.
 
+  Streaming output follows the view **only when it is already at the bottom**
+  (`is_at_bottom`). Scrolling unconditionally made it impossible to read back over a
+  reply while it was still being written — every delta yanked the view down. The
+  deferred retry that lands the scroll accurately has to check this too, or it drags
+  the user back between passes. A reset is the exception: a chat opens at its end.
+
   **Opening a project does not open a chat.** The last-used chat is highlighted in the
   sidebar, but loading it costs a parse plus a rebuild, and selecting a project is not
   a request to read any particular chat. The user picks one and pays that cost once,

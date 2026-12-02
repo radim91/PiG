@@ -61,6 +61,24 @@ pub fn set_thinking_shown(shown: bool) {
 /// under this even on a tall display.
 pub const VISIBLE_TURNS: usize = 40;
 
+/// Whether a scroll position counts as "at the end".
+///
+/// Pulled out of the widget so the rule can be tested without a display: it
+/// decides whether streaming output follows the view, which is the difference
+/// between reading back over a reply and being yanked to the bottom on every
+/// delta.
+///
+/// The tolerance matters. An adjustment settles a fraction short of `upper`
+/// after a layout pass, so an equality test reports "not at the bottom" when
+/// it plainly is. A view with nothing to scroll is at the bottom by
+/// definition — otherwise a fresh chat would never follow along.
+fn is_at_bottom(value: f64, upper: f64, page_size: f64) -> bool {
+    if upper <= page_size {
+        return true;
+    }
+    upper - page_size - value <= SCROLL_BUTTON_THRESHOLD
+}
+
 /// How far from the bottom the transcript must be before the jump-to-bottom
 /// button appears, in pixels.
 ///
@@ -881,7 +899,21 @@ impl ChatView {
             Change::RunState => {}
         }
         self.update_run_state(conversation);
-        self.scroll_to_bottom();
+
+        // Only follow the output when the user is already at the bottom.
+        // Scrolling unconditionally made it impossible to read back over a
+        // reply while it was still being written: every delta yanked the view
+        // down again. A reset is the exception — a different chat opens at
+        // its end, wherever the previous one was scrolled to.
+        if matches!(change, Change::Reset) || self.at_bottom() {
+            self.scroll_to_bottom();
+        }
+    }
+
+    /// Whether the transcript is scrolled to (or very near) its end.
+    fn at_bottom(&self) -> bool {
+        let adj = self.scroller.vadjustment();
+        is_at_bottom(adj.value(), adj.upper(), adj.page_size())
     }
 
     fn rebuild(&self, conversation: &Conversation) {
@@ -1017,10 +1049,17 @@ impl ChatView {
         //
         // So re-assert until the value stops moving, bounded so a transcript
         // that keeps growing cannot spin here.
+        //
+        // The retry also has to let go: if the user scrolls up while it is
+        // still running, continuing would drag them straight back down.
         let adj = self.scroller.vadjustment();
         let attempts = std::cell::Cell::new(0u8);
         glib::idle_add_local(move || {
             let target = adj.upper() - adj.page_size();
+            if target - adj.value() > SCROLL_BUTTON_THRESHOLD {
+                // Moved away deliberately between passes: stop chasing.
+                return glib::ControlFlow::Break;
+            }
             let settled = (adj.value() - target).abs() < 1.0;
             adj.set_value(target);
             attempts.set(attempts.get() + 1);
@@ -1528,4 +1567,42 @@ fn monospace_block(text: &str) -> gtk::Widget {
         .child(&label)
         .build()
         .upcast()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_with_nothing_to_scroll_is_at_the_bottom() {
+        // Otherwise a fresh chat would never follow its own output.
+        assert!(is_at_bottom(0.0, 500.0, 500.0));
+        assert!(is_at_bottom(0.0, 100.0, 500.0));
+    }
+
+    #[test]
+    fn resting_at_the_end_counts_as_the_bottom() {
+        // An adjustment lands a fraction short after a layout pass, so exact
+        // equality would say "not at the bottom" when it is.
+        assert!(is_at_bottom(1500.0, 2000.0, 500.0));
+        assert!(is_at_bottom(
+            1500.0 - SCROLL_BUTTON_THRESHOLD,
+            2000.0,
+            500.0
+        ));
+    }
+
+    #[test]
+    fn scrolled_up_is_not_the_bottom() {
+        // This is the case that matters: while the user reads back over a
+        // reply, streaming must not drag the view down.
+        assert!(!is_at_bottom(0.0, 2000.0, 500.0));
+        assert!(!is_at_bottom(1000.0, 2000.0, 500.0));
+        // Just past the tolerance.
+        assert!(!is_at_bottom(
+            1500.0 - SCROLL_BUTTON_THRESHOLD - 1.0,
+            2000.0,
+            500.0
+        ));
+    }
 }
