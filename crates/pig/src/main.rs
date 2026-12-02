@@ -3112,6 +3112,29 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 None => eprintln!("SELFTEST: background no other chat to switch to"),
             }
 
+            // The user's actual next move: start a new chat and prompt it
+            // while the old one is still working. This panicked on a
+            // double borrow when the background run settled.
+            app.activate_action("new-chat", None);
+            for _ in 0..30 {
+                tick().await;
+            }
+            let fresh = ui.sessions.get_or_create(&project.id);
+            fresh.view.set_input("hello");
+            fresh.view.emit_submit();
+            let mut replied = false;
+            for _ in 0..900 {
+                tick().await;
+                if fresh.conversation.borrow().turns().len() > 1 {
+                    replied = true;
+                    break;
+                }
+            }
+            eprintln!(
+                "SELFTEST: background new_chat replied={replied} turns={}",
+                fresh.conversation.borrow().turns().len()
+            );
+
             // The detached child must still be alive and working.
             let alive = ui
                 .background
@@ -3545,7 +3568,12 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // A chat the user walked away from reports under its own key, not
             // the project's. Its run is finished with: stop the child it was
             // holding, and let the sidebar drop the running marker.
-            if let Some(run) = ui.background.borrow().by_host_key(&project_id).cloned() {
+            //
+            // The borrow ends before the branch body: `finish_background_run`
+            // takes this same `RefCell` mutably, and holding a shared borrow
+            // across the call panics.
+            let detached = ui.background.borrow().by_host_key(&project_id).cloned();
+            if let Some(run) = detached {
                 if event.is_settled() {
                     tracing::info!(
                         project_id = %run.project_id,
