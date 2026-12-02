@@ -18,6 +18,9 @@ pub struct MainWindow {
     pub chat_list: gtk::ListBox,
     /// Sidebar drill-down: projects → chats.
     pub sidebar_nav: adw::NavigationView,
+    /// Recent chats across projects, shown above the drill-down.
+    recent_list: gtk::ListBox,
+    recent_box: gtk::Box,
     chats_page: adw::NavigationPage,
     chats_title: adw::WindowTitle,
     archive_button: gtk::Button,
@@ -125,9 +128,41 @@ impl MainWindow {
         let sidebar_nav = adw::NavigationView::new();
         sidebar_nav.add(&projects_page);
 
+        // Recent chats, across every project.
+        //
+        // Above the navigation view rather than inside a page, so it is there
+        // on both the project list and a project's chats: the drill-down
+        // otherwise hides a run happening in a project the user is not
+        // looking at. Collapsed to nothing until there is something to show.
+        let recent_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .css_classes(["navigation-sidebar"])
+            .build();
+        let recent_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Vertical)
+            .visible(false)
+            .build();
+        recent_box.append(
+            &gtk::Label::builder()
+                .label("Recent")
+                .xalign(0.0)
+                .margin_top(10)
+                .margin_start(16)
+                .margin_bottom(2)
+                .css_classes(["heading", "dim-label", "caption"])
+                .build(),
+        );
+        recent_box.append(&recent_list);
+        recent_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+
+        let sidebar_body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        sidebar_body.append(&recent_box);
+        sidebar_nav.set_vexpand(true);
+        sidebar_body.append(&sidebar_nav);
+
         let sidebar_page = adw::NavigationPage::builder()
             .title("Projects")
-            .child(&sidebar_nav)
+            .child(&sidebar_body)
             .build();
 
         // ---- content: banner + chat area, wrapped in a toast overlay ----
@@ -254,6 +289,8 @@ impl MainWindow {
             sidebar_list,
             chat_list,
             sidebar_nav,
+            recent_list,
+            recent_box,
             chats_page,
             chats_title,
             archive_button,
@@ -519,6 +556,48 @@ impl MainWindow {
 
             self.sidebar_list.append(&row);
         }
+    }
+
+    /// Replace the recent-chats section. Hidden when empty.
+    pub fn populate_recent<F>(&self, recent: &[crate::recent::RecentChat], on_open: F)
+    where
+        F: Fn(usize) + Clone + 'static,
+    {
+        while let Some(child) = self.recent_list.first_child() {
+            self.recent_list.remove(&child);
+        }
+        self.recent_box.set_visible(!recent.is_empty());
+
+        for (index, chat) in recent.iter().enumerate() {
+            let row = adw::ActionRow::builder()
+                .title(glib::markup_escape_text(&chat.title))
+                .subtitle(glib::markup_escape_text(&chat.project_name))
+                .activatable(true)
+                .build();
+
+            if chat.running {
+                let spinner = adw::Spinner::new();
+                spinner.set_size_request(14, 14);
+                spinner.set_valign(gtk::Align::Center);
+                spinner.set_tooltip_text(Some("Still running"));
+                row.add_prefix(&spinner);
+            }
+
+            let handler = on_open.clone();
+            row.connect_activated(move |_| handler(index));
+            self.recent_list.append(&row);
+        }
+    }
+
+    /// Recent rows currently shown, for the self-test.
+    pub fn recent_count(&self) -> usize {
+        let mut n = 0;
+        let mut child = self.recent_list.first_child();
+        while let Some(c) = child {
+            n += 1;
+            child = c.next_sibling();
+        }
+        n
     }
 
     /// Replace the chat list rows.
@@ -814,6 +893,20 @@ pub fn install_accent_styles(display: &gtk::gdk::Display) {
     let _ = writeln!(
         css,
         ".pig-accent-bar {{ margin-left: -{ROW_PADDING}px; margin-right: {ROW_PADDING}px; }}"
+    );
+
+    // The composer's text area, distinguished from the controls row beneath
+    // it: at the same flat background the two read as one block of chrome,
+    // and users aimed at the wrong one.
+    css.push_str(
+        ".pig-composer-input { \
+           background: alpha(currentColor, 0.04); \
+           border-radius: 12px; \
+           margin: 6px; \
+         }\n\
+         .pig-composer-input:focus-within { \
+           background: alpha(currentColor, 0.07); \
+         }\n",
     );
 
     let provider = gtk::CssProvider::new();

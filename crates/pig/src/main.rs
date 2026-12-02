@@ -18,6 +18,7 @@ mod markdown;
 mod model_picker;
 mod permissions;
 mod project_host;
+mod recent;
 mod runtime;
 mod session_ui;
 mod ui;
@@ -74,6 +75,9 @@ struct Ui {
     usage: Rc<RefCell<Option<usage::UsageSummary>>>,
     /// Latest MCP server state, parsed from `/mcp`'s notify output.
     mcp_status: Rc<RefCell<std::collections::BTreeMap<String, pi_client::project::ServerState>>>,
+    /// The recent-chats section's current contents, so a click can resolve a
+    /// row index back to the chat it names.
+    recent: Rc<RefCell<Vec<recent::RecentChat>>>,
     /// Chats still working after the user moved on, each on its own child.
     background: Rc<RefCell<background_runs::BackgroundRuns>>,
     /// Commands the user submitted that are still expecting their output.
@@ -517,6 +521,142 @@ impl Ui {
     }
 
     /// Rescan a project's chats and show them in the sidebar.
+    /// Rebuild the recent-chats section from every project's sessions.
+    ///
+    /// Scans each project's directory rather than caching: a chat created in
+    /// the Pi TUI, or by a background run settling, must show up without PiG
+    /// having been told. The scan is metadata-only and the list is short.
+    fn refresh_recent(&self) {
+        let projects = self.projects.borrow().clone();
+        let scanned: Vec<(String, String, Vec<chat_list::ChatEntry>)> = projects
+            .iter()
+            .map(|p| {
+                let archived = self.archived_ids(&p.id);
+                let entries =
+                    chat_list::ChatList::scan_with_archive(&self.sessions_root, &p.path, &archived)
+                        .map(|l| l.entries)
+                        .unwrap_or_default();
+                (p.id.clone(), p.name.clone(), entries)
+            })
+            .collect();
+
+        let running: Vec<String> = {
+            let background = self.background.borrow();
+            projects
+                .iter()
+                .flat_map(|p| background.in_project(&p.id))
+                .map(str::to_owned)
+                .collect()
+        };
+        let running: Vec<&str> = running.iter().map(String::as_str).collect();
+
+        let recent = recent::pick(
+            scanned
+                .iter()
+                .map(|(id, name, entries)| (id.as_str(), name.as_str(), entries.as_slice())),
+            &running,
+            recent::RECENT_LIMIT,
+        );
+
+        *self.recent.borrow_mut() = recent.clone();
+        let ui = self.clone();
+        self.window.populate_recent(&recent, move |index| {
+            let Some(chat) = ui.recent.borrow().get(index).cloned() else {
+                return;
+            };
+            ui.open_recent(&chat);
+        });
+    }
+
+    /// Open a chat from the recent list, switching projects if needed.
+    fn open_recent(&self, chat: &recent::RecentChat) {
+        let Some(project) = self.project(&chat.project_id) else {
+            return;
+        };
+        let switching = !self.is_current(&chat.project_id);
+        if switching {
+            self.select_project(&project);
+        }
+
+        let entry = self
+            .chats
+            .borrow()
+            .entries
+            .iter()
+            .find(|e| e.session_id == chat.session_id)
+            .cloned();
+        if let Some(entry) = entry {
+            self.open_chat(&chat.project_id, &entry);
+            self.show_chat(&chat.project_id);
+        }
+    }
+
+    /// Make `project` the focused one: reset per-project UI state, load its
+    /// chats, and connect if needed.
+    ///
+    /// Extracted from the sidebar handler so the recent list can reach a chat
+    /// in another project without duplicating any of it.
+    fn select_project(&self, project: &ProjectEntry) {
+        let project = project.clone();
+
+        self.window.clear_banner();
+        *self.current.borrow_mut() = Some(project.id.clone());
+
+        // The picker holds one project's models; drop the previous
+        // project's rather than briefly showing its model as this one's.
+        *self.picker.borrow_mut() = model_picker::ModelPicker::new();
+        if let Some(session) = self.sessions.get(&project.id) {
+            session.view.hide_model_controls();
+        }
+        *self.usage.borrow_mut() = None;
+        self.window.set_details(None, &[]);
+
+        // The chat list comes from the session store and needs no child,
+        // so it renders before the connection is up.
+        self.open_project(&project);
+
+        // Highlight the chat this project was last viewing. Opening it has
+        // to wait for the child, so it happens when the connection reports
+        // Ready.
+        if let Some(idx) = self.last_chat_index(&project.id) {
+            if let Some(row) = self.window.chat_list.row_at_index(idx as i32) {
+                self.window.chat_list.select_row(Some(&row));
+            }
+        }
+
+        if self.state.borrow().should_spawn_on_open(&project.id) {
+            // The trust decision has to be made before the child starts:
+            // it is a spawn argument, and the in-child hook cannot prompt
+            // over RPC.
+            self.start_project(&project);
+            let view = self
+                .state
+                .borrow_mut()
+                .set_connection(&project.id, ConnectionState::Connecting);
+            render(self, &view, &project.id);
+        } else {
+            let view = self.state.borrow().view(&project.id);
+            render(self, &view, &project.id);
+
+            // Already connected (switching back to this project): no
+            // Connection message will arrive, so restore here instead.
+            if view == ProjectView::Chat {
+                self.refresh_models(&project.id);
+                let already = self
+                    .sessions
+                    .get(&project.id)
+                    .map(|s| s.session_path.borrow().is_some())
+                    .unwrap_or(false);
+                let restore = self
+                    .last_chat_index(&project.id)
+                    .and_then(|idx| self.chats.borrow().get(idx).cloned());
+                if let (false, Some(entry)) = (already, restore) {
+                    self.open_chat(&project.id, &entry);
+                }
+            }
+        }
+    }
+
     fn open_project(&self, project: &ProjectEntry) {
         let archived = self.archived_ids(&project.id);
         match chat_list::ChatList::scan_with_archive(&self.sessions_root, &project.path, &archived)
@@ -579,6 +719,7 @@ impl Ui {
                 self.window.show_chats(&project.name, &subtitle);
                 self.window.set_archive_visible(!list.archived.is_empty());
                 *self.chats.borrow_mut() = list;
+                self.refresh_recent();
             }
             Err(e) => {
                 tracing::error!(error = %e, path = %project.path.display(), "failed to scan chats");
@@ -635,6 +776,7 @@ impl Ui {
         self.background
             .borrow_mut()
             .insert(project_id, &session_id, &key);
+        self.refresh_recent();
         tracing::info!(
             project_id,
             session_id,
@@ -655,6 +797,7 @@ impl Ui {
         // The child exists only to carry that run; keeping it alive would
         // leak a pi process for the rest of the session.
         self.host.borrow_mut().stop(&run.host_key);
+        self.refresh_recent();
 
         if self.is_current(&run.project_id) {
             self.refresh_chats_preserving(&run.project_id, None);
@@ -1957,6 +2100,7 @@ fn activate(
         commands: Rc::new(RefCell::new(Default::default())),
         pending_commands: Rc::new(RefCell::new(Default::default())),
         background: Rc::new(RefCell::new(Default::default())),
+        recent: Rc::new(RefCell::new(Vec::new())),
     };
 
     if registry.is_empty() {
@@ -1975,62 +2119,7 @@ fn activate(
             let Some(project) = ui.projects.borrow().get(row.index() as usize).cloned() else {
                 return;
             };
-            ui.window.clear_banner();
-            *ui.current.borrow_mut() = Some(project.id.clone());
-
-            // The picker holds one project's models; drop the previous
-            // project's rather than briefly showing its model as this one's.
-            *ui.picker.borrow_mut() = model_picker::ModelPicker::new();
-            if let Some(session) = ui.sessions.get(&project.id) {
-                session.view.hide_model_controls();
-            }
-            *ui.usage.borrow_mut() = None;
-            ui.window.set_details(None, &[]);
-
-            // The chat list comes from the session store and needs no child,
-            // so it renders before the connection is up.
-            ui.open_project(&project);
-
-            // Highlight the chat this project was last viewing. Opening it has
-            // to wait for the child, so it happens when the connection reports
-            // Ready.
-            if let Some(idx) = ui.last_chat_index(&project.id) {
-                if let Some(row) = ui.window.chat_list.row_at_index(idx as i32) {
-                    ui.window.chat_list.select_row(Some(&row));
-                }
-            }
-
-            if ui.state.borrow().should_spawn_on_open(&project.id) {
-                // The trust decision has to be made before the child starts:
-                // it is a spawn argument, and the in-child hook cannot prompt
-                // over RPC.
-                ui.start_project(&project);
-                let view = ui
-                    .state
-                    .borrow_mut()
-                    .set_connection(&project.id, ConnectionState::Connecting);
-                render(&ui, &view, &project.id);
-            } else {
-                let view = ui.state.borrow().view(&project.id);
-                render(&ui, &view, &project.id);
-
-                // Already connected (switching back to this project): no
-                // Connection message will arrive, so restore here instead.
-                if view == ProjectView::Chat {
-                    ui.refresh_models(&project.id);
-                    let already = ui
-                        .sessions
-                        .get(&project.id)
-                        .map(|s| s.session_path.borrow().is_some())
-                        .unwrap_or(false);
-                    let restore = ui
-                        .last_chat_index(&project.id)
-                        .and_then(|idx| ui.chats.borrow().get(idx).cloned());
-                    if let (false, Some(entry)) = (already, restore) {
-                        ui.open_chat(&project.id, &entry);
-                    }
-                }
-            }
+            ui.select_project(&project);
         }
     ));
 
@@ -2481,6 +2570,15 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            eprintln!(
+                "SELFTEST: recent rows={} first={:?}",
+                ui.window.recent_count(),
+                ui.recent.borrow().first().map(|c| (
+                    c.project_name.clone(),
+                    c.title.chars().take(30).collect::<String>(),
+                    c.running
+                ))
+            );
             // Role headings are gone from the transcript, and edits carry a
             // line count.
             {

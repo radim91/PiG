@@ -436,6 +436,19 @@ sidebar_scroll = 0
 - **Chat**: streaming assistant text, reasoning blocks, tool calls with collapsible
   input/output, queueing (steer / follow-up), abort.
 
+  Only the last `VISIBLE_TURNS` of a transcript are built into widgets. Each turn costs
+  a widget tree and a markdown pass on the UI thread: an 887-turn chat measured 544ms,
+  which is a visible stall on every chat switch. Windowed, the same chat rebuilds in
+  77ms. Anything above the window is off-screen on arrival, and the count of elided
+  messages is stated rather than silently dropped. `rows` is the visible tail, so
+  conversation indices must be offset by `first_row` before indexing it.
+
+  The sidebar carries a **Recent** section of the most recently touched chats across
+  all projects, above the projects → chats drill-down so it is visible on both pages;
+  a run in a project the user is not looking at is otherwise invisible. Running chats
+  are marked but deliberately not reordered to the top — entries moving as runs start
+  and finish would make the list useless for navigation.
+
   Turns carry no "You"/"Assistant" heading — the card styling already says whose turn
   it is, so the words were noise repeated down the transcript. "System" is kept, being
   the one that is not self-evident.

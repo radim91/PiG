@@ -16,6 +16,14 @@ use crate::conversation::{Block, Change, Conversation, Role, ToolCall, ToolStatu
 /// empty field and the button are the same size.
 const COMPOSER_LINE_HEIGHT: i32 = 34;
 
+/// Height of the input area when empty, in pixels.
+///
+/// Deliberately taller than one line. At a single 34px line the input was the
+/// same height as the controls row directly beneath it, and the two read as
+/// one strip of chrome rather than as a text field with its settings — the
+/// field is the primary thing on the screen and has to look like it.
+const COMPOSER_MIN_HEIGHT: i32 = 76;
+
 /// Lines the composer grows to before it starts scrolling.
 const COMPOSER_MAX_LINES: i32 = 8;
 
@@ -24,6 +32,14 @@ const COMPOSER_MAX_LINES: i32 = 8;
 /// Three code blocks in a row sat almost flush at the previous 6px, reading as
 /// a single run of text rather than separate blocks.
 const BLOCK_SPACING: i32 = 14;
+
+/// How many turns of a transcript are rendered.
+///
+/// Building a turn costs a widget tree and a markdown pass, on the UI thread:
+/// an 887-turn chat measured 544ms, which is the stall when switching chats.
+/// Anything above this is off-screen on arrival, since the view opens at the
+/// bottom.
+const VISIBLE_TURNS: usize = 120;
 
 /// How far from the bottom the transcript must be before the jump-to-bottom
 /// button appears, in pixels.
@@ -61,6 +77,13 @@ pub struct ChatView {
     /// Widgets currently rendered, parallel to `Conversation::turns()`, so an
     /// incremental `Change` can replace exactly one row.
     rows: std::cell::RefCell<Vec<gtk::Widget>>,
+    /// Conversation index of the first turn that has a widget.
+    ///
+    /// Non-zero when a long transcript was elided, so `rows` indices have to
+    /// be offset from conversation indices.
+    first_row: std::cell::Cell<usize>,
+    /// The "N earlier messages not shown" label, when one is present.
+    elision_note: std::cell::RefCell<Option<gtk::Widget>>,
 }
 
 impl ChatView {
@@ -91,10 +114,10 @@ impl ChatView {
             .wrap_mode(gtk::WrapMode::WordChar)
             .accepts_tab(false)
             .hexpand(true)
-            .top_margin(6)
-            .bottom_margin(2)
-            .left_margin(12)
-            .right_margin(12)
+            .top_margin(12)
+            .bottom_margin(8)
+            .left_margin(14)
+            .right_margin(14)
             .build();
 
         // `hexpand` is what makes the input take the leftover width. Without
@@ -114,7 +137,7 @@ impl ChatView {
             let entry = entry.clone();
             move |lines: i32| {
                 let lines = lines.clamp(1, COMPOSER_MAX_LINES);
-                entry.set_height_request(lines * COMPOSER_LINE_HEIGHT);
+                entry.set_height_request((lines * COMPOSER_LINE_HEIGHT).max(COMPOSER_MIN_HEIGHT));
             }
         };
         set_height(1);
@@ -246,7 +269,12 @@ impl ChatView {
             .valign(gtk::Align::End)
             .css_classes(["card"])
             .build();
+        // The text view carries its own background so it reads as the field,
+        // with the controls row sitting on the card beneath it rather than
+        // looking like part of the same strip.
+        entry.add_css_class("pig-composer-input");
         composer_card.append(&entry);
+        composer_card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         composer_card.append(&controls);
 
         let composer = gtk::Box::builder()
@@ -344,6 +372,8 @@ impl ChatView {
             command_list,
             command_names: Rc::new(RefCell::new(Vec::new())),
             rows: std::cell::RefCell::new(Vec::new()),
+            first_row: std::cell::Cell::new(0),
+            elision_note: std::cell::RefCell::new(None),
             attachments: Rc::new(RefCell::new(Vec::new())),
         };
         view.install_drop_target();
@@ -797,15 +827,46 @@ impl ChatView {
     }
 
     fn rebuild(&self, conversation: &Conversation) {
+        let started = std::time::Instant::now();
         let mut rows = self.rows.borrow_mut();
         for widget in rows.drain(..) {
             self.list.remove(&widget);
         }
-        for turn in conversation.turns() {
+
+        // Only the tail is built. A long chat costs hundreds of widgets, each
+        // with its own markdown pass, and that runs on the UI thread:
+        // measured at 544ms for 887 turns, which is the lag when switching
+        // chats. Everything above the window is off-screen anyway.
+        let turns = conversation.turns();
+        let first = turns.len().saturating_sub(VISIBLE_TURNS);
+        self.first_row.set(first);
+
+        if first > 0 {
+            // Say what is hidden rather than silently showing a truncated
+            // conversation, which would read as history that was lost.
+            let note = gtk::Label::builder()
+                .label(format!("{first} earlier messages not shown"))
+                .css_classes(["dim-label", "caption"])
+                .margin_top(6)
+                .margin_bottom(6)
+                .build();
+            self.list.append(&note);
+            self.elision_note.replace(Some(note.upcast()));
+        } else if let Some(note) = self.elision_note.take() {
+            self.list.remove(&note);
+        }
+
+        for turn in &turns[first..] {
             let widget = turn_widget(turn);
             self.list.append(&widget);
             rows.push(widget);
         }
+        tracing::debug!(
+            built = rows.len(),
+            total = turns.len(),
+            elapsed = ?started.elapsed(),
+            "rebuilt transcript"
+        );
     }
 
     fn replace_row(&self, conversation: &Conversation, idx: usize) {
@@ -813,7 +874,12 @@ impl ChatView {
             return;
         };
         let mut rows = self.rows.borrow_mut();
-        let Some(old) = rows.get(idx).cloned() else {
+        // `rows` holds only the visible tail, so a conversation index has to
+        // be shifted; an update to an elided turn has no widget to replace.
+        let Some(row_idx) = idx.checked_sub(self.first_row.get()) else {
+            return;
+        };
+        let Some(old) = rows.get(row_idx).cloned() else {
             // Out of sync (e.g. a load raced an update): rebuild instead of
             // rendering a half-correct transcript.
             drop(rows);
@@ -823,7 +889,7 @@ impl ChatView {
         let new = turn_widget(turn);
         self.list.insert_child_after(&new, Some(&old));
         self.list.remove(&old);
-        rows[idx] = new;
+        rows[row_idx] = new;
     }
 
     fn update_run_state(&self, conversation: &Conversation) {
