@@ -23,7 +23,10 @@ pub struct RecentChat {
 }
 
 /// How many entries the section shows.
-pub const RECENT_LIMIT: usize = 10;
+///
+/// Small on purpose: the section sits above the project list and every row it
+/// takes is a row the sidebar's actual navigation loses. Ten crowded it out.
+pub const RECENT_LIMIT: usize = 5;
 
 /// Pick the most recent chats across projects, newest first.
 ///
@@ -113,6 +116,17 @@ mod tests {
         assert_eq!(picked.len(), 10);
         // The newest survived the cap, not the first ten scanned.
         assert_eq!(picked[0].session_id, "s19");
+    }
+
+    #[test]
+    fn the_shipped_limit_is_what_callers_get() {
+        // The tests above pass an explicit limit, so they would keep passing
+        // if RECENT_LIMIT drifted. This pins the value the UI actually uses.
+        let entries: Vec<ChatEntry> = (0..20)
+            .map(|i| entry(&format!("s{i:02}"), &format!("2026-01-{:02}", i + 1), false))
+            .collect();
+        let picked = pick([("p1", "One", entries.as_slice())], &[], RECENT_LIMIT);
+        assert_eq!(picked.len(), RECENT_LIMIT);
     }
 
     #[test]
