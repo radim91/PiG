@@ -2059,6 +2059,7 @@ fn activate(
     // render as unstyled empty boxes.
     if let Some(display) = gtk::gdk::Display::default() {
         ui::window::install_accent_styles(&display);
+        ui::window::install_icon_path(&display);
     } else {
         tracing::error!("no display; project accent colours will not render");
     }
@@ -2565,6 +2566,30 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            // The window must actually resolve an icon: a missing one shows
+            // as a generic placeholder in the shell rather than failing.
+            {
+                use gtk::prelude::*;
+                let theme = gtk::IconTheme::for_display(&gtk::gdk::Display::default().unwrap());
+                let file = theme
+                    .lookup_icon(
+                        APP_ID,
+                        &[],
+                        128,
+                        1,
+                        gtk::TextDirection::None,
+                        gtk::IconLookupFlags::empty(),
+                    )
+                    .file()
+                    .and_then(|f| f.path());
+                eprintln!(
+                    "SELFTEST: icon found={} window={:?} from={:?}",
+                    theme.has_icon(APP_ID),
+                    ui.window.window.icon_name(),
+                    file.as_deref().and_then(|p| p.file_name())
+                );
+                assert!(theme.has_icon(APP_ID), "the app icon is not resolvable");
+            }
             eprintln!(
                 "SELFTEST: recent rows={} first={:?}",
                 ui.window.recent_count(),

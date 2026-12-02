@@ -45,6 +45,10 @@ impl MainWindow {
         let window = adw::ApplicationWindow::builder()
             .application(app)
             .title("PiG")
+            // Without this the window has no icon in the shell, the task
+            // switcher or the about dialog: GTK falls back to a generic one
+            // unless the id is named explicitly.
+            .icon_name(crate::APP_ID)
             .default_width(state.window.width)
             .default_height(state.window.height)
             .build();
@@ -868,6 +872,31 @@ pub fn accent_css_class(accent: pi_client::project::Accent) -> String {
 ///
 /// Generated from the palette rather than written by hand, so a new accent
 /// cannot be added without its colour appearing here too.
+/// Make the app icon findable when running from a source checkout.
+///
+/// GTK resolves `icon_name` through the icon theme, which only knows about
+/// installed files. A packaged PiG is fine; `cargo run` would otherwise show a
+/// generic icon, so the repository's `data/icons` is added as a search path
+/// when it is there. Harmless when it is not.
+pub fn install_icon_path(display: &gtk::gdk::Display) {
+    let theme = gtk::IconTheme::for_display(display);
+    for dir in [
+        // Running from the workspace root, the usual case for `cargo run`.
+        std::path::PathBuf::from("data/icons"),
+        // Next to the binary, for a build run from elsewhere.
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("../../../data/icons")))
+            .unwrap_or_default(),
+    ] {
+        if dir.join(format!("{}.svg", crate::APP_ID)).is_file() {
+            tracing::debug!(path = %dir.display(), "using the icon from the source tree");
+            theme.add_search_path(dir);
+            return;
+        }
+    }
+}
+
 pub fn install_accent_styles(display: &gtk::gdk::Display) {
     use std::fmt::Write as _;
 
