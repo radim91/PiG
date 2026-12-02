@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{FontStyle, Style, Theme, ThemeSet};
-use syntect::parsing::SyntaxSet;
+use syntect::parsing::{SyntaxSet, SyntaxSetBuilder};
 use syntect::util::LinesWithEndings;
 
 struct Assets {
@@ -21,14 +21,62 @@ struct Assets {
     light: Theme,
 }
 
+/// Languages syntect has no grammar for, mapped onto a close relative.
+///
+/// A near-miss beats no colour at all: TypeScript highlighted as JavaScript
+/// gets every string, comment and keyword right and only misses the type
+/// annotations. Anything with no reasonable relative is left out rather than
+/// mapped to something that would mis-colour it.
+const ALIASES: &[(&str, &str)] = &[
+    ("typescript", "js"),
+    ("ts", "js"),
+    ("tsx", "js"),
+    ("jsx", "js"),
+    ("mjs", "js"),
+    ("cjs", "js"),
+    ("kotlin", "java"),
+    ("kt", "java"),
+    ("swift", "cpp"),
+    ("dart", "java"),
+    ("zig", "c"),
+    ("jsonc", "json"),
+    ("json5", "json"),
+    ("zsh", "sh"),
+    ("fish", "sh"),
+    ("console", "sh"),
+    ("shell", "sh"),
+    ("text", "txt"),
+    ("plaintext", "txt"),
+];
+
+/// Grammars shipped with PiG, for languages syntect omits.
+///
+/// Compiled in rather than read from disk: they must work from a Flatpak
+/// sandbox and from `cargo run` alike, and they are small.
+const EXTRA_SYNTAXES: &[&str] = &[
+    include_str!("../../../data/syntaxes/GDScript.sublime-syntax"),
+    include_str!("../../../data/syntaxes/TOML.sublime-syntax"),
+];
+
 /// Loaded once: parsing the bundled syntax and theme definitions is slow
 /// enough to notice, and every code block in a transcript needs them.
 fn assets() -> &'static Assets {
     static ASSETS: OnceLock<Assets> = OnceLock::new();
     ASSETS.get_or_init(|| {
         let themes = ThemeSet::load_defaults();
+
+        let mut builder: SyntaxSetBuilder = SyntaxSet::load_defaults_newlines().into_builder();
+        for source in EXTRA_SYNTAXES {
+            match syntect::parsing::SyntaxDefinition::load_from_str(source, true, None) {
+                Ok(def) => builder.add(def),
+                // A broken grammar must not take the rest of highlighting
+                // down with it.
+                Err(e) => tracing::error!(error = %e, "bundled syntax failed to load"),
+            }
+        }
+
         Assets {
-            syntaxes: SyntaxSet::load_defaults_newlines(),
+            syntaxes: builder.build(),
             // Solarized reads calmly next to GNOME's palette; the bundled
             // Monokai variants fight it.
             dark: themes.themes["Solarized (dark)"].clone(),
@@ -62,10 +110,16 @@ pub fn to_markup(language: Option<&str>, code: &str, dark: bool) -> Option<Strin
 
     let language = language?;
     let assets = assets();
+    let lower = language.to_lowercase();
+    let token = ALIASES
+        .iter()
+        .find(|(from, _)| *from == lower)
+        .map(|(_, to)| *to)
+        .unwrap_or(lower.as_str());
     let syntax = assets
         .syntaxes
-        .find_syntax_by_token(language)
-        .or_else(|| assets.syntaxes.find_syntax_by_extension(language))?;
+        .find_syntax_by_token(token)
+        .or_else(|| assets.syntaxes.find_syntax_by_extension(token))?;
 
     let theme = if dark { &assets.dark } else { &assets.light };
     let mut highlighter = HighlightLines::new(syntax, theme);
@@ -163,6 +217,96 @@ mod tests {
         assert!(to_markup(Some("py"), "x = 1", true).is_some());
         assert!(to_markup(Some("python"), "x = 1", true).is_some());
         assert!(to_markup(Some("sh"), "echo hi", true).is_some());
+    }
+
+    /// Text must survive highlighting byte for byte.
+    fn text_of(markup: &str) -> String {
+        markup
+            .split('>')
+            .filter_map(|p| p.split('<').next())
+            .collect::<String>()
+            .replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+    }
+
+    #[test]
+    fn gdscript_is_highlighted_by_the_bundled_grammar() {
+        // syntect ships no GDScript grammar; PiG bundles one.
+        let code = "extends Node2D\n\n@export var speed := 300.0\n\nfunc _ready() -> void:\n\tprint(\"hi\")  # comment\n";
+        let out = to_markup(Some("gdscript"), code, true).expect("gdscript must be known");
+        assert_eq!(text_of(&out), code, "text was altered");
+        assert!(out.contains("<span foreground=\"#"), "no colour emitted");
+        // The extension spelling resolves to the same grammar.
+        assert!(to_markup(Some("gd"), code, true).is_some());
+    }
+
+    #[test]
+    fn toml_is_highlighted_by_the_bundled_grammar() {
+        let code = "[defaults]\nmodel = \"anthropic/claude\"\nenabled = true\n";
+        let out = to_markup(Some("toml"), code, true).expect("toml must be known");
+        assert_eq!(text_of(&out), code);
+    }
+
+    #[test]
+    fn aliases_cover_languages_syntect_lacks() {
+        // A near relative beats no colour: TypeScript as JavaScript gets
+        // strings, comments and keywords right.
+        for lang in ["typescript", "ts", "tsx", "kotlin", "swift", "zsh", "jsonc"] {
+            assert!(
+                to_markup(Some(lang), "let x = 1", true).is_some(),
+                "{lang} should resolve through an alias"
+            );
+        }
+    }
+
+    #[test]
+    fn language_matching_ignores_case() {
+        assert!(to_markup(Some("Rust"), "fn f() {}", true).is_some());
+        assert!(to_markup(Some("GDScript"), "var x = 1", true).is_some());
+    }
+
+    /// Report coverage over the languages likely to appear in a transcript.
+    ///
+    /// Not an assertion over the whole list — syntect's bundled set is what
+    /// it is — but it fails on the ones PiG explicitly promises, so a broken
+    /// bundled grammar or alias table is caught.
+    #[test]
+    fn common_languages_are_covered() {
+        let must = [
+            "rust",
+            "python",
+            "go",
+            "java",
+            "json",
+            "yaml",
+            "toml",
+            "html",
+            "css",
+            "sql",
+            "bash",
+            "sh",
+            "c",
+            "cpp",
+            "javascript",
+            "typescript",
+            "gdscript",
+            "ruby",
+            "php",
+            "lua",
+            "xml",
+            "markdown",
+            "diff",
+            "makefile",
+            "kotlin",
+            "swift",
+        ];
+        let missing: Vec<&str> = must
+            .iter()
+            .copied()
+            .filter(|l| to_markup(Some(l), "x = 1", true).is_none())
+            .collect();
+        assert!(missing.is_empty(), "no highlighting for {missing:?}");
     }
 
     #[test]

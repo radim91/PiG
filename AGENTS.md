@@ -467,6 +467,15 @@ sidebar_scroll = 0
   renders plain rather than guessing a grammar, and blocks over 100KB skip highlighting
   because it runs on the UI thread.
 
+  syntect's bundled set covers 75 languages but omits several common ones. Two gaps are
+  filled by grammars in `data/syntaxes/` (GDScript, TOML), compiled in with
+  `include_str!` so they work identically from a Flatpak sandbox and from `cargo run`.
+  The rest go through `ALIASES`, which maps a language onto a close relative —
+  TypeScript as JavaScript gets strings, comments and keywords right and only misses
+  type annotations. A language with no reasonable relative is left plain rather than
+  mapped to something that would mis-colour it. `common_languages_are_covered` fails if
+  any of the promised set stops resolving.
+
   A code block is **not vertically scrollable** — it is exactly as tall as its code, so
   the transcript scrolls as one document instead of trapping the wheel in a nested
   scroll region. Long lines still scroll sideways; wrapping code is worse.

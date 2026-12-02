@@ -1,0 +1,91 @@
+%YAML 1.2
+---
+# GDScript, for Godot projects. syntect's bundled set has no grammar for it.
+#
+# Deliberately coarse: this highlights a transcript, not an editor. Keywords,
+# types, strings, comments, numbers and annotations are what make code
+# skimmable; anything finer is cost without benefit here.
+name: GDScript
+file_extensions: [gd, gdscript]
+scope: source.gdscript
+
+contexts:
+  main:
+    - include: comments
+    - include: strings
+    - include: annotations
+    - include: keywords
+    - include: types
+    - include: constants
+    - include: functions
+
+  comments:
+    - match: '#.*$'
+      scope: comment.line.number-sign.gdscript
+
+  strings:
+    # Triple-quoted first, or the single-quote rules would end them early.
+    - match: '"""'
+      scope: punctuation.definition.string.begin.gdscript
+      push:
+        - meta_scope: string.quoted.triple.gdscript
+        - match: '"""'
+          scope: punctuation.definition.string.end.gdscript
+          pop: true
+    - match: '"'
+      scope: punctuation.definition.string.begin.gdscript
+      push:
+        - meta_scope: string.quoted.double.gdscript
+        - match: '\\.'
+          scope: constant.character.escape.gdscript
+        - match: '"'
+          scope: punctuation.definition.string.end.gdscript
+          pop: true
+        - match: '$'
+          pop: true
+    - match: "'"
+      scope: punctuation.definition.string.begin.gdscript
+      push:
+        - meta_scope: string.quoted.single.gdscript
+        - match: '\\.'
+          scope: constant.character.escape.gdscript
+        - match: "'"
+          scope: punctuation.definition.string.end.gdscript
+          pop: true
+        - match: '$'
+          pop: true
+
+  annotations:
+    - match: '@\w+'
+      scope: storage.modifier.annotation.gdscript
+
+  keywords:
+    - match: '\b(if|elif|else|for|while|match|when|break|continue|pass|return|await|yield)\b'
+      scope: keyword.control.gdscript
+    - match: '\b(var|const|enum|signal|func|class|class_name|extends|static|export|onready|setget|is|as|in|not|and|or|self|super|breakpoint|assert|preload|tool|namespace|trait)\b'
+      scope: keyword.declaration.gdscript
+    - match: '\b(void|int|float|bool|String|StringName|NodePath|Array|Dictionary|Vector2|Vector2i|Vector3|Vector3i|Vector4|Transform2D|Transform3D|Color|Rect2|Rect2i|Basis|Quaternion|AABB|Plane|RID|Callable|Signal|PackedByteArray|PackedInt32Array|PackedInt64Array|PackedFloat32Array|PackedFloat64Array|PackedStringArray|PackedVector2Array|PackedVector3Array|PackedColorArray)\b'
+      scope: storage.type.gdscript
+
+  types:
+    # A capitalised identifier is a class in practice: Node2D, CharacterBody3D.
+    - match: '\b[A-Z][A-Za-z0-9_]*\b'
+      scope: support.class.gdscript
+
+  constants:
+    - match: '\b(true|false|null|NAN|INF|PI|TAU)\b'
+      scope: constant.language.gdscript
+    - match: '\b0[xX][0-9a-fA-F_]+\b'
+      scope: constant.numeric.hex.gdscript
+    - match: '\b0[bB][01_]+\b'
+      scope: constant.numeric.binary.gdscript
+    - match: '\b\d[\d_]*(\.[\d_]+)?([eE][+-]?\d+)?\b'
+      scope: constant.numeric.gdscript
+
+  functions:
+    - match: '\b(func)\s+([A-Za-z_]\w*)'
+      captures:
+        1: keyword.declaration.gdscript
+        2: entity.name.function.gdscript
+    - match: '\b([a-z_]\w*)(?=\s*\()'
+      scope: variable.function.gdscript
