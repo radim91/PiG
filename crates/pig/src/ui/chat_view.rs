@@ -35,11 +35,12 @@ const BLOCK_SPACING: i32 = 14;
 
 /// How many turns of a transcript are rendered.
 ///
-/// Building a turn costs a widget tree and a markdown pass, on the UI thread:
-/// an 887-turn chat measured 544ms, which is the stall when switching chats.
-/// Anything above this is off-screen on arrival, since the view opens at the
-/// bottom.
-const VISIBLE_TURNS: usize = 120;
+/// Building a turn costs a widget tree and a markdown pass, on the UI thread,
+/// which is the stall when switching chats: an 887-turn chat measured 544ms
+/// unwindowed and 133ms at 120 turns. Anything above the window is off-screen
+/// on arrival, since the view opens at the bottom, and a screenful is well
+/// under this even on a tall display.
+const VISIBLE_TURNS: usize = 40;
 
 /// How far from the bottom the transcript must be before the jump-to-bottom
 /// button appears, in pixels.

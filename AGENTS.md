@@ -437,11 +437,19 @@ sidebar_scroll = 0
   input/output, queueing (steer / follow-up), abort.
 
   Only the last `VISIBLE_TURNS` of a transcript are built into widgets. Each turn costs
-  a widget tree and a markdown pass on the UI thread: an 887-turn chat measured 544ms,
-  which is a visible stall on every chat switch. Windowed, the same chat rebuilds in
-  77ms. Anything above the window is off-screen on arrival, and the count of elided
+  a widget tree and a markdown pass on the UI thread: an 887-turn chat measured 544ms
+  unwindowed, 133ms at 120 turns and 69ms at 40, which is the stall on every chat
+  switch. Anything above the window is off-screen on arrival, and the count of elided
   messages is stated rather than silently dropped. `rows` is the visible tail, so
   conversation indices must be offset by `first_row` before indexing it.
+
+  **Opening a project does not open a chat.** The last-used chat is highlighted in the
+  sidebar, but loading it costs a parse plus a rebuild, and selecting a project is not
+  a request to read any particular chat. The user picks one and pays that cost once,
+  for the chat they wanted.
+
+  Note when profiling this: a debug build inflates session parsing roughly 5x (99ms vs
+  18ms for a 4MB file), so figures taken from `cargo run` overstate the problem.
 
   The sidebar carries a **Recent** section of the most recently touched chats across
   all projects, above the projects → chats drill-down so it is visible on both pages;

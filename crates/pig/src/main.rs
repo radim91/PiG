@@ -639,20 +639,15 @@ impl Ui {
             render(self, &view, &project.id);
 
             // Already connected (switching back to this project): no
-            // Connection message will arrive, so restore here instead.
+            // Connection message will arrive, so refresh here instead.
+            //
+            // The last chat is highlighted but deliberately **not** opened.
+            // Loading one costs a parse and a widget rebuild on the UI thread
+            // (328ms for a 1736-message chat), and opening a project is not a
+            // request to read any particular chat — the user picks one, and
+            // pays that cost once, for the chat they actually wanted.
             if view == ProjectView::Chat {
                 self.refresh_models(&project.id);
-                let already = self
-                    .sessions
-                    .get(&project.id)
-                    .map(|s| s.session_path.borrow().is_some())
-                    .unwrap_or(false);
-                let restore = self
-                    .last_chat_index(&project.id)
-                    .and_then(|idx| self.chats.borrow().get(idx).cloned());
-                if let (false, Some(entry)) = (already, restore) {
-                    self.open_chat(&project.id, &entry);
-                }
             }
         }
     }
@@ -3545,19 +3540,6 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                     ui.refresh_models(&project_id);
                     ui.refresh_mcp_status(&project_id);
                     ui.refresh_commands(&project_id);
-                    let restore = ui
-                        .last_chat_index(&project_id)
-                        .and_then(|idx| ui.chats.borrow().get(idx).cloned());
-                    if let Some(entry) = restore {
-                        let already = ui
-                            .sessions
-                            .get(&project_id)
-                            .map(|s| s.session_path.borrow().is_some())
-                            .unwrap_or(false);
-                        if !already {
-                            ui.open_chat(&project_id, &entry);
-                        }
-                    }
                 }
             }
         }
