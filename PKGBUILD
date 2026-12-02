@@ -47,12 +47,13 @@ package() {
         "$pkgdir/usr/share/applications/dev.radim91.PiG.desktop"
     install -Dm0644 "data/dev.radim91.PiG.metainfo.xml" \
         "$pkgdir/usr/share/metainfo/dev.radim91.PiG.metainfo.xml"
-    # Without this the .desktop file's Icon= resolves to nothing.
-    install -Dm0644 "data/icons/dev.radim91.PiG.svg" \
-        "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.radim91.PiG.svg"
-    # Rasters alongside the SVG: librsvg no longer ships a gdk-pixbuf loader
-    # (2.63 dropped it), so a shell that renders icons through gdk-pixbuf
-    # cannot draw the SVG at all and shows a blank tile.
+    # Rasters only, no SVG. librsvg 2.63 stopped shipping a gdk-pixbuf loader,
+    # so a shell that rasterises icons through gdk-pixbuf cannot draw an SVG at
+    # all — and `scalable` outranks every pixel size, so merely *having* one in
+    # hicolor makes the icon come out blank even when the PNGs beside it are
+    # fine. Measured: removing the SVG is what made the icon appear.
+    #
+    # The SVG stays in data/icons as the source the PNGs are generated from.
     for size in 16 24 32 48 64 128 256; do
         install -Dm0644 "data/icons/${size}x${size}/dev.radim91.PiG.png" \
             "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/dev.radim91.PiG.png"

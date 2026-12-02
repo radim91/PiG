@@ -658,6 +658,19 @@ sidebar_scroll = 0
 - In-repo `PKGBUILD` for a native build linking the system GTK4/libadwaita; `pi` is a runtime
   dependency resolved from `PATH`.
 
+### Icons
+
+- **Install the PNGs, never the SVG.** `data/icons/dev.radim91.PiG.svg` is the source;
+  `data/icons/regenerate.sh` renders it to the sizes that actually ship. librsvg 2.63
+  stopped shipping a gdk-pixbuf loader, so a shell that rasterises icons through
+  gdk-pixbuf cannot draw an SVG — and hicolor's `scalable` outranks every pixel size, so
+  merely *having* one installed makes the icon blank even with correct PNGs beside it.
+  Measured on GNOME 51: deleting the SVG is what made the icon appear.
+- The window also needs `glib::set_prgname(APP_ID)`. On Wayland GTK derives the surface's
+  `app_id` from the program name, not from `application_id`, so without it the shell
+  looks for `pig.desktop` and cannot match `dev.radim91.PiG.desktop`. Confirmed from the
+  wire: `xdg_toplevel.set_app_id("dev.radim91.PiG")`.
+
 ## Conventions
 
 - Never write to `~/.pi/agent/sessions/` directly — including deleting files there. See
