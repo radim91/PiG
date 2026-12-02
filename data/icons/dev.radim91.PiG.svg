@@ -1,55 +1,36 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  PiG application icon.
+  PiG application icon: a pig's snout, head-on.
 
-  The pig *is* the pi: the animal's back is the glyph's bar and its two legs
-  are the glyph's legs, so the mark reads as both rather than as a pig placed
-  next to a symbol. Earlier attempts kept them separate (a pi in the snout, a
-  head sitting on top of a pi) and read as two stacked objects.
+  Deliberately the whole mark rather than a portrait. Earlier drafts drew a
+  full pig (an illustration, not an icon), then a complete head with eyes and
+  ears; both carried detail that dissolves at the sizes an icon is actually
+  used. This keeps one shape and two nostrils, which stays legible at 16px.
 
-  Drawn for 32px first. Strokes and limbs are deliberately heavy and the face
-  is high-contrast, because at that size thin outlines and subtle shading
-  dissolve into a pink smudge — checked by rendering, not assumed.
+  Rejected along the way, each after rendering rather than in the abstract:
+  pointed ears read as a cat's, a side profile read as a ghost, and ears drawn
+  as arcs above the eyes read as a surprised robot.
 
-  Note: gradients are not used on `stroke` for the horizontal body parts. An
-  objectBoundingBox gradient has zero height on a horizontal line, which made
-  the body disappear entirely in one revision.
+  Colours are GNOME-palette pinks; the snout is near-white so it holds its
+  contrast on both light and dark shell backgrounds.
 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#62a0ea"/>
-      <stop offset="1" stop-color="#1c71d8"/>
+      <stop offset="0" stop-color="#ffc4da"/>
+      <stop offset="1" stop-color="#e8639d"/>
     </linearGradient>
-    <linearGradient id="skin" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#ffd0e0"/>
-      <stop offset="1" stop-color="#ee7fae"/>
+    <linearGradient id="snout" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#ffe3ee"/>
     </linearGradient>
   </defs>
 
   <!-- GNOME HIG app tile: 112px of a 128px canvas, 26px corner radius. -->
   <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#bg)"/>
 
-  <g transform="translate(-6,6)">
-    <!-- curly tail -->
-    <path d="M30 58 c-11 -3 -14 9 -5 12 c7 2 9 -7 2 -9"
-          fill="none" stroke="#f9b4d0" stroke-width="7" stroke-linecap="round"/>
-
-    <!-- body: the pi's bar is the back, its legs are the pig's legs -->
-    <g fill="url(#skin)">
-      <rect x="26" y="48" width="70" height="20" rx="10"/>
-      <rect x="37" y="60" width="18" height="42" rx="9"/>
-      <rect x="70" y="60" width="18" height="42" rx="9"/>
-    </g>
-
-    <!-- head -->
-    <path d="M84 36 L81 20 L99 31 Z" fill="#f9b4d0"/>
-    <path d="M112 42 L116 26 L101 32 Z" fill="#f9b4d0"/>
-    <rect x="78" y="28" width="38" height="38" rx="16" fill="url(#skin)"/>
-    <circle cx="89" cy="43" r="4.2" fill="#3b2230"/>
-    <circle cx="105" cy="43" r="4.2" fill="#3b2230"/>
-    <ellipse cx="97" cy="56" rx="11" ry="7.5" fill="#df5f96"/>
-    <circle cx="93" cy="56" r="2.3" fill="#3b2230"/>
-    <circle cx="101" cy="56" r="2.3" fill="#3b2230"/>
-  </g>
+  <!-- The snout, oversized so the silhouette survives scaling down. -->
+  <rect x="26" y="36" width="76" height="56" rx="26" fill="url(#snout)"/>
+  <ellipse cx="50" cy="64" rx="7" ry="11" fill="#e8639d"/>
+  <ellipse cx="78" cy="64" rx="7" ry="11" fill="#e8639d"/>
 </svg>
