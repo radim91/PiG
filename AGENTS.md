@@ -515,6 +515,13 @@ sidebar_scroll = 0
   discards real answers. Parsing `/mcp`'s text into the MCP panel must not consume the
   notification: a command the user typed is owed a visible answer.
 
+  The converse also holds: a notification nobody asked for must not become a toast.
+  PiG sends `/mcp` on every connect, and a freshly spawned child announces its servers
+  unprompted as well, so with the MCP toggle restarting children that was a stream of
+  notifications. Replies to PiG's own commands are marked internal, and a starting
+  child's unprompted output is swallowed for a short window after every spawn — but
+  neither ever displaces a command the *user* typed.
+
   Typing `/` offers completions from the registry (substring, case-insensitive, so
   multi-word names are reachable). A name matching nothing shows an explicit "no
   matching command" rather than hiding the popover, since a silent popover looks exactly
@@ -553,9 +560,12 @@ sidebar_scroll = 0
     `enabled: true` → `connected` again). This is the same mechanism other MCP
     managers use. Exposure changes remain TUI-only.
 
+    The toggle lives in the details sidebar next to each server, not behind "Manage
+    servers…": it is what that panel is opened for.
+
     Two consequences. The flag is read at **startup**, so PiG restarts the project's
-    child after writing it — automatically, with the dialog stating up front that the
-    connection restarts and a running task is interrupted. And `mcp.json` is the one
+    child after writing it — automatically, with the switch and the connection
+    indicator showing the outcome, so no toast repeats what is already on screen. And `mcp.json` is the one
     file outside PiG's XDG directories that it writes (see Storage), so the edit is
     surgical: the raw JSON is modified through `serde_json::Value`, never round-tripped
     through PiG's typed struct, which would silently drop `env`, `headers`, `timeout`

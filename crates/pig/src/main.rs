@@ -816,6 +816,14 @@ impl Ui {
 
     /// Spawn a project's child, resolving project trust first.
     fn start_project(&self, project: &ProjectEntry) {
+        // A starting child announces its MCP servers unprompted, and answers
+        // the `/mcp` PiG sends once it is ready. Both are consequences of
+        // connecting rather than anything the user asked for, so they are
+        // swallowed for a short window after every spawn.
+        self.pending_commands
+            .borrow_mut()
+            .silence_startup(&project.id, std::time::Instant::now() + MCP_STARTUP_SILENCE);
+
         let ui = self.clone();
         let project = project.clone();
         self.resolve_trust(&project.clone(), move |decision| {
@@ -1035,6 +1043,10 @@ impl Ui {
 
         // Restart so pi re-reads the file. Status is cleared first: the old
         // parse describes a child that no longer exists.
+        //
+        // The fresh child announces its MCP servers unprompted, and that
+        // notification is a consequence of this restart rather than anything
+        // the user asked to see, so it is claimed in advance.
         self.mcp_status.borrow_mut().clear();
         self.host.borrow_mut().stop(project_id);
         self.state.borrow_mut().reset_for_reconnect(project_id);
@@ -1049,12 +1061,10 @@ impl Ui {
             render(self, &view, project_id);
         }
 
-        self.window.present(&Presentation::Toast {
-            message: format!(
-                "{server} {} — reconnecting",
-                if enabled { "enabled" } else { "disabled" }
-            ),
-        });
+        // No toast: the switch the user just flipped already shows the new
+        // state, and the reconnect shows in the connection indicator. A
+        // notification would only repeat what is on screen — and toggling a
+        // few servers in a row made that a pile of them.
     }
 
     /// Ask the child for MCP server status.
@@ -1062,6 +1072,12 @@ impl Ui {
     /// There is no structured command for this; `/mcp` replies with a
     /// fire-and-forget notify that [`handle_extension_ui`] parses.
     fn refresh_mcp_status(&self, project_id: &str) {
+        // PiG's own request: its reply updates the server list and must not
+        // be announced. Marked before sending, since the notify arrives
+        // before the command's response.
+        self.pending_commands
+            .borrow_mut()
+            .expect_internal(project_id);
         self.host
             .borrow()
             .send(project_id, ProjectCommand::Prompt("/mcp".into()));
@@ -1678,6 +1694,13 @@ impl Ui {
     }
 }
 
+/// How long a freshly spawned child's unprompted notifications are swallowed.
+///
+/// Long enough to cover the handshake and PiG's own follow-up `/mcp`, short
+/// enough that a genuinely unsolicited notification minutes later still
+/// reaches the user.
+const MCP_STARTUP_SILENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
 const APP_ID: &str = "dev.radim91.PiG";
 
 fn main() -> glib::ExitCode {
@@ -1963,6 +1986,19 @@ fn activate(
         #[strong]
         ui,
         move || ui.reconnect_current()
+    ));
+
+    // The sidebar's MCP switches. Toggling is what people open that panel
+    // for, so it is reachable without going through "Manage servers…".
+    window.connect_mcp_toggled(glib::clone!(
+        #[strong]
+        ui,
+        move |name, enabled| {
+            let Some(project_id) = ui.current.borrow().clone() else {
+                return;
+            };
+            ui.set_mcp_enabled(&project_id, &name, enabled);
+        }
     ));
 
     install_actions(app);
@@ -2832,6 +2868,15 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 enabled_now(&ui),
                 Some(before)
             );
+            // Toggling restarts the child, which re-sends /mcp. None of that
+            // is a notification the user asked for.
+            eprintln!("SELFTEST: mcp toggle toasts={}", ui.window.toast_count());
+            // The switch must be in the sidebar itself, not only behind
+            // "Manage servers…".
+            eprintln!(
+                "SELFTEST: mcp sidebar switches={}",
+                ui.window.details_switch_count()
+            );
             app.quit();
             return;
         }
@@ -3170,7 +3215,7 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // stale expectation must be dropped too, or it would claim an
             // unrelated notification after the user reconnects.
             if state.reason().is_some() {
-                ui.pending_commands.borrow_mut().clear(&project_id);
+                ui.pending_commands.borrow_mut().clear_user(&project_id);
             }
 
             // Only the focused project may repaint the content area; a
@@ -3590,6 +3635,9 @@ fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiReq
                 }
                 command_output::NotifyRoute::Toast { message } => {
                     ui.window.present(&Presentation::Toast { message });
+                }
+                command_output::NotifyRoute::Silent => {
+                    tracing::debug!(project_id, "notification consumed internally");
                 }
             }
         } else {

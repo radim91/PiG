@@ -27,6 +27,13 @@ pub struct MainWindow {
     details_content: gtk::Box,
     pub details_button: gtk::ToggleButton,
     pub split_view: adw::NavigationSplitView,
+    /// Handler for the MCP switches, set once and reused as the panel is
+    /// rebuilt. `set_details` is called from several places that have no
+    /// business knowing about the toggle, so it is not a parameter.
+    /// How many toasts have been shown, for the self-test.
+    toast_count: std::cell::Cell<u32>,
+    #[allow(clippy::type_complexity)]
+    on_mcp_toggled: std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<dyn Fn(String, bool)>>>>,
 }
 
 impl MainWindow {
@@ -253,6 +260,8 @@ impl MainWindow {
             content,
             content_title,
             details_content,
+            toast_count: std::cell::Cell::new(0),
+            on_mcp_toggled: std::rc::Rc::new(std::cell::RefCell::new(None)),
             details_button,
             split_view,
         }
@@ -263,6 +272,33 @@ impl MainWindow {
     ///
     /// Everything here is context rather than conversation: token usage now,
     /// and MCP servers or plugin state as those grow.
+    /// Toasts shown so far, for the self-test.
+    pub fn toast_count(&self) -> u32 {
+        self.toast_count.get()
+    }
+
+    /// How many switches the details panel is showing, for the self-test.
+    pub fn details_switch_count(&self) -> usize {
+        fn walk(widget: &gtk::Widget) -> usize {
+            let mut n = usize::from(widget.is::<gtk::Switch>());
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                n += walk(&c);
+                child = c.next_sibling();
+            }
+            n
+        }
+        walk(self.details_content.upcast_ref())
+    }
+
+    /// Run `f` when a server's switch in the details panel is flipped.
+    ///
+    /// Stored rather than passed to `set_details`, which is called from
+    /// several places that have no business knowing about the toggle.
+    pub fn connect_mcp_toggled<F: Fn(String, bool) + 'static>(&self, f: F) {
+        *self.on_mcp_toggled.borrow_mut() = Some(std::rc::Rc::new(f));
+    }
+
     pub fn set_details(
         &self,
         usage: Option<&crate::usage::UsageSummary>,
@@ -323,6 +359,31 @@ impl MainWindow {
                     .title(glib::markup_escape_text(&server.name))
                     .subtitle(glib::markup_escape_text(&server.state.label()))
                     .build();
+
+                // Toggling is the thing people come here to do, so it sits in
+                // the sidebar rather than behind "Manage servers…". Reflects
+                // the config file's `enabled` flag, not the live connection:
+                // the two differ until the child restarts.
+                let toggle = gtk::Switch::builder()
+                    .active(server.config.is_enabled())
+                    .valign(gtk::Align::Center)
+                    .tooltip_text(
+                        "Enable or disable this server.\n\
+                         Edits mcp.json (shared with the Pi terminal) and \
+                         restarts this project's connection.",
+                    )
+                    .build();
+                {
+                    let name = server.name.clone();
+                    let handler = self.on_mcp_toggled.clone();
+                    toggle.connect_state_set(move |_, enabled| {
+                        if let Some(f) = handler.borrow().clone() {
+                            f(name.clone(), enabled);
+                        }
+                        glib::Propagation::Proceed
+                    });
+                }
+                row.add_suffix(&toggle);
                 list.append(&row);
             }
             self.details_content
@@ -516,6 +577,8 @@ impl MainWindow {
     pub fn present(&self, presentation: &Presentation) {
         match presentation {
             Presentation::Toast { message } => {
+                self.toast_count.set(self.toast_count.get() + 1);
+                tracing::debug!(message, "toast");
                 self.toasts.add_toast(adw::Toast::new(message));
             }
             Presentation::Banner {
