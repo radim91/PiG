@@ -53,8 +53,29 @@ impl ModelPicker {
 
     /// Models grouped by provider, in display order.
     pub fn by_provider(&self) -> Vec<(&str, Vec<&Model>)> {
+        self.by_provider_matching("")
+    }
+
+    /// As [`Self::by_provider`], keeping only models matching `query`.
+    ///
+    /// Matched case-insensitively against the provider *and* the label, so
+    /// "anthropic" finds a whole provider and "sonnet" finds a model across
+    /// providers. Every whitespace-separated term must match somewhere, which
+    /// makes "claude son" narrow rather than widen.
+    ///
+    /// A provider with no surviving models is dropped, so filtering never
+    /// leaves a bare heading behind.
+    pub fn by_provider_matching(&self, query: &str) -> Vec<(&str, Vec<&Model>)> {
+        let terms: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
+
         let mut groups: Vec<(&str, Vec<&Model>)> = Vec::new();
         for model in &self.models {
+            if !terms.is_empty() {
+                let haystack = format!("{} {}", model.provider, model.label()).to_lowercase();
+                if !terms.iter().all(|t| haystack.contains(t.as_str())) {
+                    continue;
+                }
+            }
             match groups.last_mut() {
                 Some((provider, list)) if *provider == model.provider => list.push(model),
                 _ => groups.push((model.provider.as_str(), vec![model])),
@@ -176,6 +197,53 @@ mod tests {
                 "openai/gpt-5"
             ]
         );
+    }
+
+    #[test]
+    fn an_empty_query_keeps_every_model() {
+        let p = picker();
+        assert_eq!(p.by_provider_matching(""), p.by_provider());
+        assert_eq!(p.by_provider_matching("   "), p.by_provider());
+    }
+
+    #[test]
+    fn a_query_matches_the_label_across_providers() {
+        let p = picker();
+        let groups = p.by_provider_matching("claude");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, "anthropic");
+        assert_eq!(groups[0].1.len(), 2);
+    }
+
+    #[test]
+    fn a_query_matches_the_provider_too() {
+        let p = picker();
+        let groups = p.by_provider_matching("openai");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].1[0].qualified_id(), "openai/gpt-5");
+    }
+
+    #[test]
+    fn matching_ignores_case() {
+        let p = picker();
+        assert_eq!(p.by_provider_matching("SONNET").len(), 1);
+        assert_eq!(p.by_provider_matching("sOnNeT")[0].1.len(), 1);
+    }
+
+    #[test]
+    fn every_term_must_match() {
+        // Terms narrow rather than widen: "claude haiku" must not also match
+        // the sonnet entry just because it matches "claude".
+        let p = picker();
+        let groups = p.by_provider_matching("claude haiku");
+        assert_eq!(groups[0].1.len(), 1);
+        assert_eq!(groups[0].1[0].qualified_id(), "anthropic/claude-haiku-4-5");
+    }
+
+    #[test]
+    fn a_query_matching_nothing_leaves_no_empty_headings() {
+        let p = picker();
+        assert!(p.by_provider_matching("nonexistent-xyz").is_empty());
     }
 
     #[test]

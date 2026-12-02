@@ -19,6 +19,12 @@ const COMPOSER_LINE_HEIGHT: i32 = 34;
 /// Lines the composer grows to before it starts scrolling.
 const COMPOSER_MAX_LINES: i32 = 8;
 
+/// Vertical gap between the blocks of one turn.
+///
+/// Three code blocks in a row sat almost flush at the previous 6px, reading as
+/// a single run of text rather than separate blocks.
+const BLOCK_SPACING: i32 = 14;
+
 /// How far from the bottom the transcript must be before the jump-to-bottom
 /// button appears, in pixels.
 ///
@@ -485,6 +491,28 @@ impl ChatView {
         let mut out = Vec::new();
         for widget in self.rows.borrow().iter() {
             collect_labels(widget, &mut out);
+        }
+        out
+    }
+
+    /// Titles of every expander row in the transcript (tool calls, reasoning).
+    ///
+    /// `rendered_text` deliberately skips these to avoid double-counting, so
+    /// the self-test needs its own way to see them.
+    pub fn expander_titles(&self) -> Vec<String> {
+        fn walk(widget: &gtk::Widget, out: &mut Vec<String>) {
+            if let Some(row) = widget.downcast_ref::<adw::ExpanderRow>() {
+                out.push(row.title().to_string());
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                walk(&c, out);
+                child = c.next_sibling();
+            }
+        }
+        let mut out = Vec::new();
+        for widget in self.rows.borrow().iter() {
+            walk(widget, &mut out);
         }
         out
     }
@@ -981,22 +1009,25 @@ fn refresh_strip(attachments: &Attachments, strip: &gtk::Box) {
 
 /// Render one turn.
 fn turn_widget(turn: &Turn) -> gtk::Widget {
+    // Roomier than the 6px used elsewhere: consecutive code blocks, tool rows
+    // and paragraphs are all boxed, and at 6px they read as one block.
     let container = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(6)
+        .spacing(BLOCK_SPACING)
         .build();
 
-    let label = match turn.role {
-        Role::User => "You",
-        Role::Assistant => "Assistant",
-        Role::System => "System",
-    };
-    let header = gtk::Label::builder()
-        .label(label)
-        .xalign(0.0)
-        .css_classes(["heading", "dim-label"])
-        .build();
-    container.append(&header);
+    // "You" and "Assistant" are not labelled: the card styling and alignment
+    // already say whose turn it is, so the words were noise repeated down the
+    // whole transcript. "System" stays — that one is not obvious.
+    if turn.role == Role::System {
+        container.append(
+            &gtk::Label::builder()
+                .label("System")
+                .xalign(0.0)
+                .css_classes(["heading", "dim-label"])
+                .build(),
+        );
+    }
 
     for block in &turn.blocks {
         container.append(&block_widget(block));
@@ -1097,6 +1128,14 @@ fn tool_widget(call: &ToolCall) -> gtk::Widget {
         Some(ms) if call.status == ToolStatus::Ok => format!("{title} · {ms} ms"),
         _ => title,
     };
+
+    // How big the change was, for the tools that make one. Shown on the
+    // collapsed row so the size of an edit is visible without opening it.
+    let title =
+        match crate::edit_summary::summarize(&call.name, &call.arguments).and_then(|s| s.label()) {
+            Some(stat) => format!("{title} · {stat}"),
+            None => title,
+        };
 
     // Failures are expanded by default; successes stay out of the way.
     let row = expander(&title, &body, call.status == ToolStatus::Error);

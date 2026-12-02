@@ -10,6 +10,7 @@ mod chat_list;
 mod command_output;
 mod compaction;
 mod conversation;
+mod edit_summary;
 mod export;
 mod logging;
 mod markdown;
@@ -1269,12 +1270,81 @@ impl Ui {
         }
     }
 
+    /// The model chooser: a search box over the provider-grouped list.
+    ///
+    /// The list runs to dozens of entries across several providers, where
+    /// scrolling to a known name was the slow part.
     fn model_menu(&self, project_id: &str) -> gtk::Popover {
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        self.fill_model_list(&list, project_id, "");
+
+        let scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .max_content_height(420)
+            .propagate_natural_height(true)
+            .child(&list)
+            .build();
+
+        let search = gtk::SearchEntry::builder()
+            .placeholder_text("Search models")
+            .margin_top(6)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_bottom(6)
+            .build();
+        {
+            let ui = self.clone();
+            let id = project_id.to_string();
+            let list = list.clone();
+            search.connect_search_changed(move |entry| {
+                ui.fill_model_list(&list, &id, &entry.text());
+            });
+        }
+
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&search);
+        content.append(&scroller);
+
+        let popover = gtk::Popover::builder().child(&content).build();
+        // Typing should go to the search box the moment the menu opens,
+        // otherwise the feature is only discoverable by clicking it.
+        popover.connect_map(glib::clone!(
+            #[weak]
+            search,
+            move |_| {
+                search.grab_focus();
+            }
+        ));
+        popover
+    }
+
+    /// (Re)build the model list, filtered by `query`.
+    fn fill_model_list(&self, list: &gtk::Box, project_id: &str, query: &str) {
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+
         let picker = self.picker.borrow();
         let current = picker.current().map(str::to_owned);
+        let groups = picker.by_provider_matching(query);
 
-        for (provider, models) in picker.by_provider() {
+        if groups.is_empty() {
+            // Say so rather than showing an empty popover, which looks like a
+            // failure to load rather than a query that matched nothing.
+            list.append(
+                &gtk::Label::builder()
+                    .label("No matching model")
+                    .margin_top(12)
+                    .margin_bottom(12)
+                    .margin_start(12)
+                    .margin_end(12)
+                    .css_classes(["dim-label"])
+                    .build(),
+            );
+            return;
+        }
+
+        for (provider, models) in groups {
             list.append(
                 &gtk::Label::builder()
                     .label(glib::markup_escape_text(provider))
@@ -1315,15 +1385,6 @@ impl Ui {
                 list.append(&button);
             }
         }
-
-        let scroller = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
-            .max_content_height(420)
-            .propagate_natural_height(true)
-            .child(&list)
-            .build();
-
-        gtk::Popover::builder().child(&scroller).build()
     }
 
     fn thinking_menu(&self, project_id: &str) -> gtk::Popover {
@@ -2294,6 +2355,86 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            // Role headings are gone from the transcript, and edits carry a
+            // line count.
+            {
+                let text = session.view.rendered_text();
+                let roles = text
+                    .iter()
+                    .filter(|t| t.as_str() == "You" || t.as_str() == "Assistant")
+                    .count();
+                let titles = session.view.expander_titles();
+                let stats: Vec<&String> = titles
+                    .iter()
+                    .filter(|t| t.contains('\u{2212}') && t.contains('+'))
+                    .take(3)
+                    .collect();
+                eprintln!("SELFTEST: role headings = {roles}");
+                eprintln!("SELFTEST: edit stats = {stats:?}");
+                eprintln!(
+                    "SELFTEST: expander titles n={} sample={:?}",
+                    titles.len(),
+                    titles.iter().take(4).collect::<Vec<_>>()
+                );
+
+                // This session may contain no edits at all, so drive one
+                // through the real render path rather than only trusting the
+                // unit tests.
+                {
+                    use pi_client::rpc::Event;
+                    session.apply(&Event::MessageStart {
+                        message: serde_json::from_value(serde_json::json!({
+                            "role": "assistant", "content": []
+                        }))
+                        .unwrap(),
+                    });
+                    session.apply(&Event::MessageUpdate {
+                        usage: Default::default(),
+                        assistant_message_event: serde_json::from_value(serde_json::json!({
+                            "type": "toolcall_end",
+                            "contentIndex": 0,
+                            "toolCall": {
+                                "id": "c-edit",
+                                "name": "edit",
+                                "arguments": {
+                                    "path": "/tmp/a.rs",
+                                    "edits": [{"oldText": "one\ntwo", "newText": "uno\ndos\ntres"}]
+                                }
+                            }
+                        }))
+                        .unwrap(),
+                    });
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    let synthetic: Vec<String> = session
+                        .view
+                        .expander_titles()
+                        .into_iter()
+                        .filter(|t| t.starts_with("edit"))
+                        .collect();
+                    eprintln!("SELFTEST: synthetic edit title = {synthetic:?}");
+                }
+
+                // Model search: the filter must narrow the real list.
+                {
+                    let picker = ui.picker.borrow();
+                    let all: usize = picker.by_provider().iter().map(|(_, m)| m.len()).sum();
+                    let count = |q: &str| -> usize {
+                        picker
+                            .by_provider_matching(q)
+                            .iter()
+                            .map(|(_, m)| m.len())
+                            .sum()
+                    };
+                    eprintln!(
+                        "SELFTEST: model search all={all} claude={} gpt={} nonsense={}",
+                        count("claude"),
+                        count("gpt"),
+                        count("nonexistent-xyz")
+                    );
+                }
+            }
             // Jump-to-bottom: offered only when there is somewhere to jump to.
             {
                 // Let the deferred scroll settle before measuring; the

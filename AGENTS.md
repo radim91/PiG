@@ -422,6 +422,18 @@ sidebar_scroll = 0
   Sidebar: projects → chats. One `pi --mode rpc` child per project, chats via `switch_session`.
 - **Chat**: streaming assistant text, reasoning blocks, tool calls with collapsible
   input/output, queueing (steer / follow-up), abort.
+
+  Turns carry no "You"/"Assistant" heading — the card styling already says whose turn
+  it is, so the words were noise repeated down the transcript. "System" is kept, being
+  the one that is not self-evident.
+
+  A file-changing tool call shows `+added −removed` on its collapsed row
+  (`edit_summary.rs`), computed from the call's own arguments rather than from disk:
+  the file has usually changed again by the time a transcript is read, and a historical
+  session has no file to inspect. It is a line count, not a diff — `edit` reports the
+  exact blocks it replaced, so counting them needs no diff algorithm. A `write` reports
+  only additions, since the previous contents are not in the call and guessing zero
+  would be a claim rather than an omission.
 - **Models & reasoning**: per-chat model switching and thinking level via `get_available_models`,
   `set_model`, `get_available_thinking_levels`, `set_thinking_level`. Includes turning reasoning off.
 
