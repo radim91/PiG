@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use pi_client::project::{ConnectionState, DeadReason};
@@ -152,6 +153,14 @@ pub struct ProjectHost {
     template: SpawnConfig,
     children: HashMap<String, ChildHandle>,
     states: HashMap<String, ConnectionState>,
+    /// How many times each project has been spawned.
+    ///
+    /// A child's event pump carries the generation it was started with, so a
+    /// late message from a replaced child can be dropped instead of applied to
+    /// its successor. Without this, restarting a project races: the old
+    /// child's orderly `Exited` arrives *after* the new one is up and marks
+    /// the live project dead (measured while adding the MCP toggle).
+    generations: HashMap<String, Arc<AtomicU64>>,
 }
 
 impl ProjectHost {
@@ -162,6 +171,7 @@ impl ProjectHost {
                 runtime,
                 tx,
                 template,
+                generations: HashMap::new(),
                 children: HashMap::new(),
                 states: HashMap::new(),
             },
@@ -208,6 +218,15 @@ impl ProjectHost {
 
         self.set_state(project_id, ConnectionState::Connecting);
 
+        // A new generation: anything still in flight from a previous child of
+        // this project is now stale.
+        let generation = self
+            .generations
+            .entry(project_id.to_string())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone();
+        let spawned_as = generation.fetch_add(1, Ordering::SeqCst) + 1;
+
         let mut config = self.template.clone();
         config.cwd = cwd;
         config.extra_args.extend_from_slice(extra_args);
@@ -238,7 +257,7 @@ impl ProjectHost {
                                 state: ConnectionState::Ready,
                             })
                             .await;
-                        pump_events(id, events, tx).await;
+                        pump_events(id, events, tx, generation, spawned_as).await;
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "failed to start pi");
@@ -272,9 +291,22 @@ impl ProjectHost {
     /// keeps "no auto-restart on crash" true. Reconnecting is the explicit
     /// user action that opts back in.
     pub fn reset_for_reconnect(&mut self, project_id: &str) {
+        if let Some(generation) = self.generations.get(project_id) {
+            generation.fetch_add(1, Ordering::SeqCst);
+        }
         self.children.remove(project_id);
         self.states
             .insert(project_id.to_string(), ConnectionState::Idle);
+    }
+
+    /// This project's spawn-generation counter, for tests that need to drive
+    /// a child's event pump directly.
+    #[cfg(test)]
+    pub fn generation_for_test(&mut self, project_id: &str) -> Arc<AtomicU64> {
+        self.generations
+            .entry(project_id.to_string())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
     }
 
     /// Register a freshly spawned child so commands can reach it.
@@ -452,6 +484,11 @@ impl ProjectHost {
     /// kill it until the app quits.
     pub fn stop(&mut self, project_id: &str) {
         self.states.remove(project_id);
+        // Retire this child's generation: its shutdown is expected, so the
+        // `Exited` it is about to emit must not be reported as a failure.
+        if let Some(generation) = self.generations.get(project_id) {
+            generation.fetch_add(1, Ordering::SeqCst);
+        }
         let Some(child) = self.children.remove(project_id) else {
             return;
         };
@@ -498,8 +535,20 @@ async fn pump_events(
     project_id: String,
     mut events: tokio::sync::mpsc::UnboundedReceiver<TransportEvent>,
     tx: UiSender<UiMessage>,
+    generation: Arc<AtomicU64>,
+    spawned_as: u64,
 ) {
     while let Some(event) = events.recv().await {
+        // Replaced by a newer child: stop forwarding rather than reporting
+        // this one's events, and especially its exit, against its successor.
+        if generation.load(Ordering::SeqCst) != spawned_as {
+            tracing::debug!(
+                project_id,
+                spawned_as,
+                "dropping events from a replaced child"
+            );
+            break;
+        }
         let message = match event {
             TransportEvent::Event(e) => UiMessage::Event {
                 project_id: project_id.clone(),
@@ -854,6 +903,69 @@ mod tests {
         assert_eq!(host.state("p1"), ConnectionState::Idle);
         // Commands must no longer reach a stopped project.
         assert!(!host.send("p1", ProjectCommand::Abort));
+    }
+
+    /// A replaced child's exit must not be reported against its successor.
+    ///
+    /// Restarting a project (as the MCP toggle does) stops one child and
+    /// spawns another. The old child's `Exited` arrives afterwards, and
+    /// without the generation check it marked the freshly started project
+    /// dead — measured: the new child was alive and the UI showed
+    /// `Dead(Exited)`.
+    ///
+    /// Driven through `register_child` + `pump_events` directly so the exit is
+    /// guaranteed to land *after* the replacement, which a timing-based
+    /// version of this test could not promise.
+    #[test]
+    fn a_replaced_childs_exit_does_not_kill_its_successor() {
+        let rt = RuntimeHandle::new().unwrap();
+        let (mut host, mut rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
+
+        // Stand in for a child's event stream, so the exit can be delivered on
+        // demand rather than when a process happens to end.
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let generation = host.generation_for_test("p1");
+        let spawned_as = generation.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let tx = host.tx.clone();
+            let generation = generation.clone();
+            rt.spawn(async move {
+                pump_events("p1".into(), events_rx, tx, generation, spawned_as).await;
+            });
+        }
+
+        // The project is restarted: this pump now belongs to a stale child.
+        host.stop("p1");
+
+        // Only now does the old child report its exit.
+        let _ = events_tx.send(TransportEvent::Exited {
+            code: Some(0),
+            truncated_tail: None,
+        });
+
+        let seen = rt.handle().block_on(async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut seen = Vec::new();
+            loop {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(left, rx.recv()).await {
+                    Ok(Ok(UiMessage::Connection { state, .. })) => seen.push(state),
+                    Ok(Ok(_)) => {}
+                    _ => break,
+                }
+            }
+            seen
+        });
+
+        assert!(
+            !seen
+                .iter()
+                .any(|s| matches!(s, ConnectionState::Dead(DeadReason::Exited { .. }))),
+            "a replaced child's exit was reported against its successor: {seen:?}"
+        );
     }
 
     #[test]
