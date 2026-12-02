@@ -2183,6 +2183,20 @@ fn activate(
         }
     ));
 
+    // Reasoning visibility. The conversation does not change, only how it is
+    // drawn, so every open chat is redrawn rather than reloaded.
+    window.connect_thinking_toggled(glib::clone!(
+        #[strong]
+        ui,
+        move |shown| {
+            tracing::info!(shown, "reasoning visibility toggled");
+            ui::chat_view::set_thinking_shown(shown);
+            for session in ui.sessions.all() {
+                session.redraw();
+            }
+        }
+    ));
+
     install_actions(app);
 
     // Adding a project must show up immediately; previously it only appeared
@@ -2584,6 +2598,58 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            // Reasoning toggle: hiding must actually remove the rows.
+            {
+                let count_reasoning = || {
+                    session
+                        .view
+                        .expander_titles()
+                        .into_iter()
+                        .filter(|t| t == "Reasoning")
+                        .count()
+                };
+                // This chat may contain no reasoning at all, so inject one
+                // through the real event path rather than trusting the
+                // transcript to have some.
+                session.apply(&pi_client::rpc::Event::MessageStart {
+                    message: serde_json::from_value(serde_json::json!({
+                        "role": "assistant", "content": []
+                    }))
+                    .unwrap(),
+                });
+                session.apply(&pi_client::rpc::Event::MessageUpdate {
+                    usage: Default::default(),
+                    assistant_message_event: serde_json::from_value(serde_json::json!({
+                        "type": "thinking_start", "contentIndex": 0
+                    }))
+                    .unwrap(),
+                });
+                session.apply(&pi_client::rpc::Event::MessageUpdate {
+                    usage: Default::default(),
+                    assistant_message_event: serde_json::from_value(serde_json::json!({
+                        "type": "thinking_delta", "contentIndex": 0, "delta": "pondering"
+                    }))
+                    .unwrap(),
+                });
+                let shown = count_reasoning();
+                ui::chat_view::set_thinking_shown(false);
+                session.redraw();
+                let hidden = count_reasoning();
+                ui::chat_view::set_thinking_shown(true);
+                session.redraw();
+                eprintln!(
+                    "SELFTEST: reasoning shown={shown} hidden={hidden} restored={}",
+                    count_reasoning()
+                );
+            }
+            // Edit stats are a coloured suffix, not part of the title.
+            {
+                let s = crate::edit_summary::EditSummary {
+                    added: 3,
+                    removed: 1,
+                };
+                eprintln!("SELFTEST: edit parts = {:?}", s.parts());
+            }
             // The window must actually resolve an icon: a missing one shows
             // as a generic placeholder in the shell rather than failing.
             {

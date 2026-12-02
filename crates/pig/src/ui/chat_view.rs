@@ -33,6 +33,25 @@ const COMPOSER_MAX_LINES: i32 = 8;
 /// a single run of text rather than separate blocks.
 const BLOCK_SPACING: i32 = 14;
 
+thread_local! {
+    /// Whether reasoning blocks are rendered at all.
+    ///
+    /// Thread-local rather than threaded through every call: block rendering
+    /// is a free function reached from several places, and the setting is a
+    /// single global preference belonging to the one GTK thread.
+    static SHOW_THINKING: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Whether reasoning blocks are currently shown.
+pub fn thinking_shown() -> bool {
+    SHOW_THINKING.with(|c| c.get())
+}
+
+/// Show or hide reasoning blocks. Callers must rebuild the view afterwards.
+pub fn set_thinking_shown(shown: bool) {
+    SHOW_THINKING.with(|c| c.set(shown));
+}
+
 /// How many turns of a transcript are rendered.
 ///
 /// Building a turn costs a widget tree and a markdown pass, on the UI thread,
@@ -1097,6 +1116,9 @@ fn turn_widget(turn: &Turn) -> gtk::Widget {
     }
 
     for block in &turn.blocks {
+        if matches!(block, Block::Thinking(_)) && !thinking_shown() {
+            continue;
+        }
         container.append(&block_widget(block));
     }
 
@@ -1145,6 +1167,9 @@ fn block_widget(block: &Block) -> gtk::Widget {
         Block::Text(text) => markdown_widget(text),
 
         // Reasoning is collapsed by default: it is context, not the answer.
+        // Reasoning is hidden entirely when the user turns it off, rather
+        // than collapsed: a collapsed row is still a row, and a transcript
+        // full of them is what the toggle exists to get rid of.
         Block::Thinking(text) => {
             let body = gtk::Label::builder()
                 .label(text)
@@ -1196,18 +1221,34 @@ fn tool_widget(call: &ToolCall) -> gtk::Widget {
         _ => title,
     };
 
-    // How big the change was, for the tools that make one. Shown on the
-    // collapsed row so the size of an edit is visible without opening it.
-    let title =
-        match crate::edit_summary::summarize(&call.name, &call.arguments).and_then(|s| s.label()) {
-            Some(stat) => format!("{title} · {stat}"),
-            None => title,
-        };
-
     // Failures are expanded by default; successes stay out of the way.
     let row = expander(&title, &body, call.status == ToolStatus::Error);
     // `set_icon_name` is deprecated since libadwaita 1.3; add a prefix instead.
     row.add_prefix(&gtk::Image::from_icon_name(icon));
+
+    // How big the change was, for the tools that make one. A suffix rather
+    // than part of the title so it sits on the right, away from the tool
+    // name, and so each side can carry its own colour — markup in a row
+    // title is escaped, so one label could not be two colours.
+    if let Some((added, removed)) =
+        crate::edit_summary::summarize(&call.name, &call.arguments).and_then(|s| s.parts())
+    {
+        let stat = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
+        for (text, class) in [(added, "success"), (removed, "error")] {
+            let Some(text) = text else { continue };
+            stat.append(
+                &gtk::Label::builder()
+                    .label(text)
+                    .css_classes(["numeric", "caption", class])
+                    .build(),
+            );
+        }
+        row.add_suffix(&stat);
+    }
     boxed_list(&row).upcast()
 }
 

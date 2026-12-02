@@ -32,6 +32,24 @@ impl EditSummary {
         }
         Some(format!("+{} \u{2212}{}", self.added, self.removed))
     }
+
+    /// The two halves, for rendering each in its own colour.
+    ///
+    /// Returned separately rather than as one string because additions and
+    /// removals are drawn green and red: a single label cannot carry two
+    /// colours without markup, and markup in a widget title is escaped.
+    ///
+    /// A side with no lines is omitted — "+3" alone is clearer than
+    /// "+3 −0", which invites reading the zero as significant.
+    pub fn parts(&self) -> Option<(Option<String>, Option<String>)> {
+        if self.added == 0 && self.removed == 0 {
+            return None;
+        }
+        Some((
+            (self.added > 0).then(|| format!("+{}", self.added)),
+            (self.removed > 0).then(|| format!("\u{2212}{}", self.removed)),
+        ))
+    }
 }
 
 /// Lines in a replacement block.
@@ -154,6 +172,39 @@ mod tests {
         let summary = summarize("edit", r#"{"path":"a.rs","edits":[]}"#).unwrap();
         assert_eq!(summary, EditSummary::default());
         assert_eq!(summary.label(), None);
+    }
+
+    #[test]
+    fn parts_are_split_for_separate_colouring() {
+        let s = EditSummary {
+            added: 3,
+            removed: 1,
+        };
+        assert_eq!(
+            s.parts(),
+            Some((Some("+3".into()), Some("\u{2212}1".into())))
+        );
+    }
+
+    #[test]
+    fn a_side_with_no_lines_is_omitted() {
+        // "+3 −0" reads as though the zero means something.
+        let added_only = EditSummary {
+            added: 3,
+            removed: 0,
+        };
+        assert_eq!(added_only.parts(), Some((Some("+3".into()), None)));
+
+        let removed_only = EditSummary {
+            added: 0,
+            removed: 2,
+        };
+        assert_eq!(removed_only.parts(), Some((None, Some("\u{2212}2".into()))));
+    }
+
+    #[test]
+    fn no_change_has_no_parts() {
+        assert_eq!(EditSummary::default().parts(), None);
     }
 
     #[test]

@@ -35,6 +35,9 @@ pub struct MainWindow {
     /// business knowing about the toggle, so it is not a parameter.
     /// How many toasts have been shown, for the self-test.
     toast_count: std::cell::Cell<u32>,
+    /// Handler for the reasoning switch in the details panel.
+    #[allow(clippy::type_complexity)]
+    on_thinking_toggled: std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<dyn Fn(bool)>>>>,
     #[allow(clippy::type_complexity)]
     on_mcp_toggled: std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<dyn Fn(String, bool)>>>>,
 }
@@ -302,6 +305,7 @@ impl MainWindow {
             content_title,
             details_content,
             toast_count: std::cell::Cell::new(0),
+            on_thinking_toggled: std::rc::Rc::new(std::cell::RefCell::new(None)),
             on_mcp_toggled: std::rc::Rc::new(std::cell::RefCell::new(None)),
             details_button,
             split_view,
@@ -336,6 +340,11 @@ impl MainWindow {
     ///
     /// Stored rather than passed to `set_details`, which is called from
     /// several places that have no business knowing about the toggle.
+    /// Run `f` when the reasoning switch is flipped.
+    pub fn connect_thinking_toggled<F: Fn(bool) + 'static>(&self, f: F) {
+        *self.on_thinking_toggled.borrow_mut() = Some(std::rc::Rc::new(f));
+    }
+
     pub fn connect_mcp_toggled<F: Fn(String, bool) + 'static>(&self, f: F) {
         *self.on_mcp_toggled.borrow_mut() = Some(std::rc::Rc::new(f));
     }
@@ -347,6 +356,35 @@ impl MainWindow {
     ) {
         while let Some(child) = self.details_content.first_child() {
             self.details_content.remove(&child);
+        }
+
+        // Reasoning blocks dominate a transcript and most of the time are not
+        // what is being read, so whether they appear at all is a setting
+        // rather than a per-block choice.
+        {
+            let list = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .css_classes(["boxed-list"])
+                .build();
+            let row = adw::ActionRow::builder()
+                .title("Show reasoning")
+                .subtitle("Thinking blocks in the transcript")
+                .build();
+            let toggle = gtk::Switch::builder()
+                .active(crate::ui::chat_view::thinking_shown())
+                .valign(gtk::Align::Center)
+                .build();
+            let handler = self.on_thinking_toggled.clone();
+            toggle.connect_state_set(move |_, shown| {
+                if let Some(f) = handler.borrow().clone() {
+                    f(shown);
+                }
+                glib::Propagation::Proceed
+            });
+            row.add_suffix(&toggle);
+            list.append(&row);
+            self.details_content
+                .append(&details_section("View", list.upcast()));
         }
 
         match usage.filter(|u| !u.is_empty()) {

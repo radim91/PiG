@@ -69,6 +69,17 @@ impl ChatSession {
     }
 
     /// Replace the transcript, e.g. after switching chats.
+    /// Redraw the transcript from the model it already holds.
+    ///
+    /// Used when a display setting changes — the conversation is unchanged,
+    /// only how it is rendered.
+    pub fn redraw(&self) {
+        self.view.apply(
+            &self.conversation.borrow(),
+            &crate::conversation::Change::Reset,
+        );
+    }
+
     pub fn load(&self, messages: Vec<pi_client::rpc::Message>) {
         let change = self.conversation.borrow_mut().load(messages);
         self.view.apply(&self.conversation.borrow(), &change);
@@ -115,6 +126,11 @@ impl SessionRegistry {
 
     pub fn len(&self) -> usize {
         self.sessions.borrow().len()
+    }
+
+    /// Every open session, for settings that affect all of them.
+    pub fn all(&self) -> Vec<Rc<ChatSession>> {
+        self.sessions.borrow().values().cloned().collect()
     }
 
     pub fn is_empty(&self) -> bool {
