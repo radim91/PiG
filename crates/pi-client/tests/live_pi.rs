@@ -433,22 +433,51 @@ async fn abort_bash_interrupts_a_command_still_running() {
         .await
         .expect("pi should spawn");
     let transport = std::sync::Arc::new(transport);
-    tokio::spawn(async move { while events.recv().await.is_some() {} });
 
-    let started = std::time::Instant::now();
+    // Watch for the first sign the command is really executing, rather than
+    // sleeping a fixed interval and hoping: on a loaded machine the abort
+    // could otherwise arrive before pi had started the command, and get
+    // nothing to abort.
+    let (running_tx, running_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let mut running_tx = Some(running_tx);
+        while let Some(ev) = events.recv().await {
+            if let TransportEvent::Event(e) = ev {
+                if e.type_name() == "bash_execution_update" {
+                    if let Some(tx) = running_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        }
+    });
+
     let runner = {
         let t = transport.clone();
         tokio::spawn(async move {
             t.call(&Command::Bash {
-                command: "sleep 20".into(),
+                // Echo first: the readiness signal below is the command's
+                // own output, and a bare sleep produces none.
+                command: "echo running; sleep 20".into(),
                 exclude_from_context: None,
             })
             .await
         })
     };
 
-    // Let it get going, then interrupt it.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Wait until it is demonstrably running, then interrupt it.
+    //
+    // Generous: this bounds a setup step on a machine running several
+    // node-backed children at once, not the behaviour under test.
+    tokio::time::timeout(Duration::from_secs(90), running_rx)
+        .await
+        .expect("the command should start producing output")
+        .expect("event pump alive");
+
+    // Timed from here, not from spawn: under load the startup this test does
+    // not measure can itself outlast the sleep, which would fail the
+    // assertion without the abort having misbehaved.
+    let aborted_at = std::time::Instant::now();
     tokio::time::timeout(Duration::from_secs(10), transport.call(&Command::AbortBash))
         .await
         .expect("abort_bash must not wait for the command it aborts")
@@ -459,10 +488,12 @@ async fn abort_bash_interrupts_a_command_still_running() {
         .expect("the aborted command must finish promptly")
         .expect("task");
 
-    let elapsed = started.elapsed();
+    // The sleep still had most of its 20s left when the abort was sent, so
+    // anything close to that means the command was not actually cut short.
+    let elapsed = aborted_at.elapsed();
     assert!(
-        elapsed < Duration::from_secs(15),
-        "abort did not actually stop the command: took {elapsed:?} of a 20s sleep"
+        elapsed < Duration::from_secs(10),
+        "abort did not actually stop the command: it ran {elapsed:?} longer"
     );
 
     let _ = tokio::time::timeout(Duration::from_secs(10), transport.shutdown()).await;
