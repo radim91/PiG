@@ -50,5 +50,12 @@ package() {
     # Without this the .desktop file's Icon= resolves to nothing.
     install -Dm0644 "data/icons/dev.radim91.PiG.svg" \
         "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.radim91.PiG.svg"
+    # Rasters alongside the SVG: librsvg no longer ships a gdk-pixbuf loader
+    # (2.63 dropped it), so a shell that renders icons through gdk-pixbuf
+    # cannot draw the SVG at all and shows a blank tile.
+    for size in 16 24 32 48 64 128 256; do
+        install -Dm0644 "data/icons/${size}x${size}/dev.radim91.PiG.png" \
+            "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/dev.radim91.PiG.png"
+    done
     install -Dm0644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

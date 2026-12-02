@@ -62,6 +62,11 @@ modules:
       # Without this the .desktop file's Icon= resolves to nothing.
       - install -Dm0644 data/icons/dev.radim91.PiG.svg
         /app/share/icons/hicolor/scalable/apps/dev.radim91.PiG.svg
+      # Rasters too: librsvg 2.63 dropped its gdk-pixbuf loader, so a shell
+      # rendering icons through gdk-pixbuf cannot draw the SVG.
+      - for s in 16 24 32 48 64 128 256; do install -Dm0644
+        "data/icons/${s}x${s}/dev.radim91.PiG.png"
+        "/app/share/icons/hicolor/${s}x${s}/apps/dev.radim91.PiG.png"; done
     sources:
       - type: dir
         path: ../..
