@@ -5,6 +5,7 @@
 
 mod app_state;
 mod attachment;
+mod background_runs;
 mod branching;
 mod chat_list;
 mod command_output;
@@ -73,6 +74,8 @@ struct Ui {
     usage: Rc<RefCell<Option<usage::UsageSummary>>>,
     /// Latest MCP server state, parsed from `/mcp`'s notify output.
     mcp_status: Rc<RefCell<std::collections::BTreeMap<String, pi_client::project::ServerState>>>,
+    /// Chats still working after the user moved on, each on its own child.
+    background: Rc<RefCell<background_runs::BackgroundRuns>>,
     /// Commands the user submitted that are still expecting their output.
     pending_commands: Rc<RefCell<command_output::PendingCommands>>,
     /// Slash commands the connected project offers, from `get_commands`.
@@ -532,8 +535,11 @@ impl Ui {
                 let archive_id = project.id.clone();
                 let rename_ui = self.clone();
                 let rename_id = project.id.clone();
+                let background = self.background.borrow();
+                let running = background.in_project(&project.id);
                 self.window.populate_chats(
                     &list.entries,
+                    &running,
                     move |index| {
                         let Some(entry) = archive_ui.chats.borrow().entries.get(index).cloned()
                         else {
@@ -583,8 +589,83 @@ impl Ui {
         }
     }
 
+    /// Give the open chat its own child if it is still working, so leaving it
+    /// does not kill the run.
+    ///
+    /// Measured against pi 1.6.1: `switch_session` and `new_session` both end
+    /// work in progress — a running `bash` died 4s into a 40s sleep. Two
+    /// children in the same project directory, by contrast, take separate
+    /// session files and do not interfere, so the busy chat keeps a child of
+    /// its own while the project's main child follows the user.
+    ///
+    /// Returns the session id left running, if any.
+    fn detach_running_chat(&self, project_id: &str) -> Option<String> {
+        let session = self.sessions.get(project_id)?;
+        if !session.is_running() {
+            return None;
+        }
+
+        // The session id, not the path: a path is not stable across a switch.
+        let path = session.session_path.borrow().clone()?;
+        let session_id = self
+            .chats
+            .borrow()
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.session_id.clone())?;
+
+        // Already detached — the user left and came back without it settling.
+        if self.background.borrow().is_running(&session_id) {
+            return Some(session_id);
+        }
+
+        let project = self.project(project_id)?;
+        let key = background_runs::detached_key(project_id, &session_id);
+
+        // The project's current child *is* the one doing the work, so it is
+        // handed over as-is rather than spawning a second one and replaying
+        // anything: the run continues uninterrupted, and the project gets a
+        // fresh child for whatever the user does next.
+        if !self.host.borrow_mut().detach(project_id, &key) {
+            tracing::warn!(project_id, "no child to detach; run may be lost");
+            return None;
+        }
+
+        self.background
+            .borrow_mut()
+            .insert(project_id, &session_id, &key);
+        tracing::info!(
+            project_id,
+            session_id,
+            "chat left running in the background"
+        );
+
+        // Start the replacement immediately: the user is about to use it.
+        self.start_project(&project);
+        Some(session_id)
+    }
+
+    /// A background chat has stopped: release its child and repaint.
+    fn finish_background_run(&self, session_id: &str) {
+        let Some(run) = self.background.borrow().get(session_id).cloned() else {
+            return;
+        };
+        self.background.borrow_mut().remove(session_id);
+        // The child exists only to carry that run; keeping it alive would
+        // leak a pi process for the rest of the session.
+        self.host.borrow_mut().stop(&run.host_key);
+
+        if self.is_current(&run.project_id) {
+            self.refresh_chats_preserving(&run.project_id, None);
+        }
+    }
+
     /// Switch the project's child to a chat and load its transcript.
     fn open_chat(&self, project_id: &str, entry: &chat_list::ChatEntry) {
+        // Leaving a busy chat must not abort it.
+        self.detach_running_chat(project_id);
+
         let session = self.sessions.get_or_create(project_id);
         *session.session_path.borrow_mut() = Some(entry.path.clone());
 
@@ -750,7 +831,12 @@ impl Ui {
             }
 
             // Stop the child before forgetting the project, or it would run on
-            // with nothing able to reach or kill it until quit.
+            // with nothing able to reach or kill it until quit. Chats left
+            // running in the background own children of their own, which the
+            // project id does not reach.
+            for key in ui.background.borrow_mut().clear_project(&project.id) {
+                ui.host.borrow_mut().stop(&key);
+            }
             ui.host.borrow_mut().stop(&project.id);
 
             let file = ui.paths.projects_file();
@@ -1870,6 +1956,7 @@ fn activate(
         mcp_status: Rc::new(RefCell::new(Default::default())),
         commands: Rc::new(RefCell::new(Default::default())),
         pending_commands: Rc::new(RefCell::new(Default::default())),
+        background: Rc::new(RefCell::new(Default::default())),
     };
 
     if registry.is_empty() {
@@ -2050,6 +2137,9 @@ fn activate(
             let Some(project_id) = ui.current.borrow().clone() else {
                 return;
             };
+            // Starting a new chat must not abort the one in progress.
+            ui.detach_running_chat(&project_id);
+
             // Tracked: the new session writes a file the chat list must pick up.
             if !ui
                 .host
@@ -2881,6 +2971,100 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             return;
         }
 
+        // A chat left while it is working must keep running, not be aborted.
+        if std::env::var_os("PIG_SELFTEST_BACKGROUND").is_some() {
+            let session = ui.sessions.get_or_create(&project.id);
+
+            // Start something slow enough to still be running when we leave.
+            session
+                .view
+                .set_input("Run `sleep 45` with the bash tool, then reply done.");
+            session.view.emit_submit();
+            let mut started = false;
+            for _ in 0..1200 {
+                tick().await;
+                if session.is_running() {
+                    started = true;
+                    break;
+                }
+            }
+            eprintln!("SELFTEST: background run started={started}");
+
+            // Leave it: open another chat, exactly as a user would.
+            let other = ui
+                .chats
+                .borrow()
+                .entries
+                .iter()
+                .find(|e| Some(&e.path) != session.session_path.borrow().as_ref())
+                .cloned();
+            match other {
+                Some(entry) => {
+                    ui.open_chat(&project.id, &entry);
+                    for _ in 0..60 {
+                        tick().await;
+                    }
+                    let bg = ui.background.borrow();
+                    eprintln!(
+                        "SELFTEST: background runs={} in_project={:?}",
+                        bg.len(),
+                        bg.in_project(&project.id)
+                    );
+                }
+                None => eprintln!("SELFTEST: background no other chat to switch to"),
+            }
+
+            // The detached child must still be alive and working.
+            let alive = ui
+                .background
+                .borrow()
+                .in_project(&project.id)
+                .first()
+                .map(|id| background_runs::detached_key(&project.id, id))
+                .map(|key| ui.host.borrow().is_connected(&key));
+            eprintln!("SELFTEST: background child alive={alive:?}");
+
+            // Alive is not enough: the run must still be progressing. Ask the
+            // detached child directly, then wait for it to settle on its own.
+            // Cloned, not borrowed across the awaits below: the event
+            // handler takes this same RefCell mutably when the run settles,
+            // which would panic on an outstanding borrow.
+            let detached_key = {
+                let background = ui.background.borrow();
+                background
+                    .in_project(&project.id)
+                    .first()
+                    .map(|id| background_runs::detached_key(&project.id, id))
+            };
+            if let Some(key) = detached_key {
+                ui.host
+                    .borrow()
+                    .send_tracked(&key, ProjectCommand::GetState);
+                for _ in 0..40 {
+                    tick().await;
+                }
+                let still = ui.background.borrow().len();
+                eprintln!("SELFTEST: background still_tracked={still}");
+
+                // The run outlives the switch: it should settle later, on its
+                // own, and then release its child.
+                for _ in 0..3000 {
+                    tick().await;
+                    if ui.background.borrow().is_empty() {
+                        break;
+                    }
+                }
+                eprintln!(
+                    "SELFTEST: background after_settle runs={} child_alive={}",
+                    ui.background.borrow().len(),
+                    ui.host.borrow().is_connected(&key)
+                );
+            }
+
+            app.quit();
+            return;
+        }
+
         // Completion: typing `/` must reveal the registry, and a wrong name
         // must say so rather than silently looking valid.
         if std::env::var_os("PIG_SELFTEST_COMPLETE").is_some() {
@@ -3259,6 +3443,21 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
 
         UiMessage::Event { project_id, event } => {
             tracing::debug!(project_id = %project_id, event = event.type_name(), "event");
+
+            // A chat the user walked away from reports under its own key, not
+            // the project's. Its run is finished with: stop the child it was
+            // holding, and let the sidebar drop the running marker.
+            if let Some(run) = ui.background.borrow().by_host_key(&project_id).cloned() {
+                if event.is_settled() {
+                    tracing::info!(
+                        project_id = %run.project_id,
+                        session_id = %run.session_id,
+                        "background chat settled"
+                    );
+                    ui.finish_background_run(&run.session_id);
+                }
+                return;
+            }
 
             // `agent_end` is not idle; only `agent_settled` is.
             if event.is_settled() {

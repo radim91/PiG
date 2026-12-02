@@ -96,6 +96,19 @@ PiG talks to Pi over **RPC mode**, not the TypeScript SDK (the SDK is in-process
     all children only on app quit. Switching between already-opened projects must be
     instant in both directions, and an in-flight run keeps going while another project is
     focused (runs are not tied to being watched).
+  - **A chat that is still working keeps its own child when the user leaves it.**
+    Measured against pi 1.6.1, both `switch_session` and `new_session` end work in
+    progress: with `bash: sleep 40` running, each killed it after 4s. Since chats in a
+    project share one child, opening another chat therefore aborted the run. Two
+    children in the same project directory, by contrast, take separate session files
+    and do not interfere — one started a new session while the other's 40s command ran
+    untouched. So on leaving a busy chat its child is detached under its own host key
+    (`background_runs.rs`), the project starts a replacement, and the run continues.
+    The detached child is stopped as soon as the run settles, and the chat is marked
+    with a spinner in the sidebar meanwhile; a run that is invisible as well as
+    unwatched is indistinguishable from one that was silently dropped.
+
+    Consequence, accepted: several concurrent runs mean several `pi` processes.
   - On unexpected child exit, do not auto-restart. Mark the project's connection as dead
     with a reason, surface it as a user-visible, actionable error (per Conventions below),
     and offer an explicit reconnect action that respawns on demand.

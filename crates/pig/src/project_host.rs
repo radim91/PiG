@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pi_client::project::{ConnectionState, DeadReason};
 use pi_client::rpc::transport::{SpawnConfig, Transport, TransportEvent};
@@ -161,6 +161,13 @@ pub struct ProjectHost {
     /// child's orderly `Exited` arrives *after* the new one is up and marks
     /// the live project dead (measured while adding the MCP toggle).
     generations: HashMap<String, Arc<AtomicU64>>,
+    /// The id each child's event pump currently reports under.
+    ///
+    /// Shared with the pump so detaching a child re-routes its events in
+    /// place: the pump captured an id at spawn time, and without this a
+    /// backgrounded run's events would be applied to whatever chat the user
+    /// opened next.
+    routes: HashMap<String, Arc<Mutex<String>>>,
 }
 
 impl ProjectHost {
@@ -172,6 +179,7 @@ impl ProjectHost {
                 tx,
                 template,
                 generations: HashMap::new(),
+                routes: HashMap::new(),
                 children: HashMap::new(),
                 states: HashMap::new(),
             },
@@ -233,6 +241,8 @@ impl ProjectHost {
         config.env.extend_from_slice(env);
 
         let id = project_id.to_string();
+        let route = Arc::new(Mutex::new(id.clone()));
+        self.routes.insert(id.clone(), route.clone());
         let tx = self.tx.clone();
         let span = tracing::info_span!("project", project_id = %id);
 
@@ -257,7 +267,7 @@ impl ProjectHost {
                                 state: ConnectionState::Ready,
                             })
                             .await;
-                        pump_events(id, events, tx, generation, spawned_as).await;
+                        pump_events(route, events, tx, generation, spawned_as).await;
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "failed to start pi");
@@ -307,6 +317,35 @@ impl ProjectHost {
             .entry(project_id.to_string())
             .or_insert_with(|| Arc::new(AtomicU64::new(0)))
             .clone()
+    }
+
+    /// Move a project's child to another host key, leaving the project with
+    /// none.
+    ///
+    /// Used to park a chat that is still working: the child carrying the run
+    /// keeps running under its own key, and the project is free to start a
+    /// replacement. Nothing is sent to the child, so the run is not disturbed.
+    ///
+    /// The generation counter moves with it, or the old child's eventual exit
+    /// would be reported against the project's replacement.
+    ///
+    /// Returns `false` when the project has no child to move.
+    pub fn detach(&mut self, project_id: &str, new_key: &str) -> bool {
+        let Some(child) = self.children.remove(project_id) else {
+            return false;
+        };
+        self.children.insert(new_key.to_string(), child);
+        if let Some(state) = self.states.remove(project_id) {
+            self.states.insert(new_key.to_string(), state);
+        }
+        if let Some(generation) = self.generations.remove(project_id) {
+            self.generations.insert(new_key.to_string(), generation);
+        }
+        if let Some(route) = self.routes.remove(project_id) {
+            *route.lock().expect("route poisoned") = new_key.to_string();
+            self.routes.insert(new_key.to_string(), route);
+        }
+        true
     }
 
     /// Register a freshly spawned child so commands can reach it.
@@ -532,13 +571,16 @@ impl ProjectHost {
 
 /// Forward a child's event stream to the UI until it exits.
 async fn pump_events(
-    project_id: String,
+    route: Arc<Mutex<String>>,
     mut events: tokio::sync::mpsc::UnboundedReceiver<TransportEvent>,
     tx: UiSender<UiMessage>,
     generation: Arc<AtomicU64>,
     spawned_as: u64,
 ) {
     while let Some(event) = events.recv().await {
+        // Re-read every time: a child detached mid-run must stop reporting
+        // under the project it left.
+        let project_id = route.lock().expect("route poisoned").clone();
         // Replaced by a newer child: stop forwarding rather than reporting
         // this one's events, and especially its exit, against its successor.
         if generation.load(Ordering::SeqCst) != spawned_as {
@@ -919,7 +961,7 @@ mod tests {
     #[test]
     fn a_replaced_childs_exit_does_not_kill_its_successor() {
         let rt = RuntimeHandle::new().unwrap();
-        let (mut host, mut rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
+        let (mut host, rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
 
         // Stand in for a child's event stream, so the exit can be delivered on
         // demand rather than when a process happens to end.
@@ -930,7 +972,14 @@ mod tests {
             let tx = host.tx.clone();
             let generation = generation.clone();
             rt.spawn(async move {
-                pump_events("p1".into(), events_rx, tx, generation, spawned_as).await;
+                pump_events(
+                    Arc::new(Mutex::new("p1".to_string())),
+                    events_rx,
+                    tx,
+                    generation,
+                    spawned_as,
+                )
+                .await;
             });
         }
 
@@ -966,6 +1015,38 @@ mod tests {
                 .any(|s| matches!(s, ConnectionState::Dead(DeadReason::Exited { .. }))),
             "a replaced child's exit was reported against its successor: {seen:?}"
         );
+    }
+
+    /// Detaching hands the live child to a new key, leaving the project free
+    /// to start a replacement without touching the run in progress.
+    #[test]
+    fn detaching_moves_the_child_to_its_own_key() {
+        let rt = RuntimeHandle::new().unwrap();
+        let (mut host, _rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
+        let (transport, _events) = rt.handle().block_on(async {
+            let mut cfg = SpawnConfig::new(std::env::temp_dir());
+            cfg.binary = "sh".into();
+            cfg.extra_args = vec!["-c".into(), "sleep 2".into()];
+            Transport::spawn(&cfg).await.expect("spawn stub")
+        });
+        host.register_child("p1", Arc::new(transport));
+        host.set_state("p1", ConnectionState::Ready);
+
+        assert!(host.detach("p1", "p1#s1"));
+
+        // The project is free again; the run is reachable under its own key.
+        assert!(!host.is_connected("p1"));
+        assert!(host.is_connected("p1#s1"));
+        assert!(host.send("p1#s1", ProjectCommand::Abort));
+        assert!(!host.send("p1", ProjectCommand::Abort));
+    }
+
+    #[test]
+    fn detaching_a_project_with_no_child_reports_failure() {
+        // The caller must not record a background run that nothing is
+        // carrying, or the chat would show as running forever.
+        let (mut host, _rx) = host();
+        assert!(!host.detach("p1", "p1#s1"));
     }
 
     #[test]

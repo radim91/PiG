@@ -527,6 +527,7 @@ impl MainWindow {
     pub fn populate_chats<A, R>(
         &self,
         entries: &[crate::chat_list::ChatEntry],
+        running: &[&str],
         on_archive: A,
         on_rename: R,
     ) where
@@ -538,6 +539,17 @@ impl MainWindow {
         }
         for (index, entry) in entries.iter().enumerate() {
             let row = chat_row(&entry.title, &entry.subtitle);
+
+            // A chat still working after the user moved on. Without this the
+            // only sign of a background run is the chat list quietly changing
+            // later.
+            if running.contains(&entry.session_id.as_str()) {
+                let spinner = adw::Spinner::new();
+                spinner.set_size_request(16, 16);
+                spinner.set_valign(gtk::Align::Center);
+                spinner.set_tooltip_text(Some("Still running"));
+                row.add_prefix(&spinner);
+            }
 
             // Archive, not delete: Pi exposes no delete command and PiG must
             // never write to the session store. `view-conceal-symbolic` is in
