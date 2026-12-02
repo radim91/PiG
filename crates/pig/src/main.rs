@@ -1968,6 +1968,16 @@ fn main() -> glib::ExitCode {
         }
     };
 
+    // On Wayland, GTK derives the surface's `app_id` from the program name,
+    // **not** from `application_id`. Left alone that is the binary's name,
+    // `pig`, so the shell looks for `pig.desktop`, fails to match
+    // `dev.radim91.PiG.desktop`, and shows a blank icon in the dock —
+    // regardless of `icon_name` or what the icon theme can resolve.
+    //
+    // Measured: a GTK4 app whose prgname is `python3` reports exactly that as
+    // its app_id while `application_id` says otherwise.
+    glib::set_prgname(Some(APP_ID));
+
     let app = adw::Application::builder().application_id(APP_ID).build();
 
     // `PIG_SELFTEST=1` drives the UI without a user: open the first project,
