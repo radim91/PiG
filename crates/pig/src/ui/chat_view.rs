@@ -828,6 +828,20 @@ impl ChatView {
         self.scroll_down_button.is_visible()
     }
 
+    /// Where the jump-to-bottom button actually sits, for the self-test.
+    pub fn scroll_button_report(&self) -> String {
+        let b = &self.scroll_down_button;
+        let bounds = b.compute_bounds(&self.root);
+        format!(
+            "visible={} mapped={} w={} h={} bounds={:?}",
+            b.is_visible(),
+            b.is_mapped(),
+            b.width(),
+            b.height(),
+            bounds.map(|r| (r.x(), r.y()))
+        )
+    }
+
     /// Scroll the transcript, for the self-test (no pointer to drag with).
     pub fn scroll_to(&self, value: f64) {
         self.scroller.vadjustment().set_value(value);

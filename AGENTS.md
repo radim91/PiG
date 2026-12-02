@@ -287,7 +287,12 @@ Pi owns session storage. PiG is a reader and a commander, never a writer of sess
 
 ## Storage
 
-All PiG state is user-global under XDG, **never** inside the user's repositories:
+All PiG state is user-global under XDG, **never** inside the user's repositories. The
+one exception is `mcp.json` (`~/.pi/agent/mcp.json`, or a trusted project's
+`.pi/mcp.json`), whose `enabled` flag the MCP toggle writes because pi exposes no
+command for it — see Pi integration → MCP servers. That file belongs to pi and is shared
+with the Pi terminal, so it is edited surgically and never rewritten wholesale.
+
 
 - `$XDG_CONFIG_HOME/pig/config.toml` — app settings and global defaults (model, thinking
   level, permission policy) that project entries inherit unless overridden.
@@ -528,10 +533,21 @@ sidebar_scroll = 0
     server (`"everything: connected, 17 tools (codemode)"`). That is the only
     machine-readable server state RPC exposes.
   - `login`, `logout` and `reconnect` are reachable as `/mcp <verb> <server>`.
-    Enable/disable and exposure changes are **TUI-only** and cannot be offered.
-    Re-measured against pi 1.6.1: `/mcp enable|disable|toggle|on <server>` all answer
-    with the same usage string listing only `login`, `logout` and `reconnect`, so a
-    toggle in the sidebar is not implementable — it could only lie.
+    There is no `enable`/`disable` **verb**: `/mcp enable|disable|toggle|on <server>`
+    all answer with the same usage string listing only those three.
+  - Enabling and disabling is nevertheless implemented, just not over RPC. The
+    `enabled` flag in `mcp.json` is what pi reads, and writing it works both ways
+    (measured: no flag → `connected, 17 tools`; `enabled: false` → `disabled`;
+    `enabled: true` → `connected` again). This is the same mechanism other MCP
+    managers use. Exposure changes remain TUI-only.
+
+    Two consequences. The flag is read at **startup**, so PiG restarts the project's
+    child after writing it — automatically, with the dialog stating up front that the
+    connection restarts and a running task is interrupted. And `mcp.json` is the one
+    file outside PiG's XDG directories that it writes (see Storage), so the edit is
+    surgical: the raw JSON is modified through `serde_json::Value`, never round-tripped
+    through PiG's typed struct, which would silently drop `env`, `headers`, `timeout`
+    and anything else pi or another tool put there. Written atomically (temp + rename).
   - MCP *tools*, unlike servers, are fully structured via `pi.getAllTools()`, including
     real `annotations` (built-ins declare none). Server identity is recoverable from the
     `mcp__<server>__<tool>` naming rule.
@@ -541,9 +557,9 @@ sidebar_scroll = 0
 
   v1 therefore reads the documented `mcp.json` files for the server list, overlays live
   state parsed from the `/mcp` notify text (a parse failure means "state unknown", never
-  an error), and offers only Reconnect / Sign in / Sign out. Enable/disable and exposure
-  are out of scope until Pi exposes them over RPC. The notify text is never parsed for
-  anything load-bearing.
+  an error), and offers Reconnect / Sign in / Sign out over RPC plus an enable/disable
+  toggle that edits `mcp.json` and restarts the child. Exposure is out of scope until Pi
+  exposes it over RPC. The notify text is never parsed for anything load-bearing.
 
 ### Post-v1
 
@@ -599,6 +615,11 @@ sidebar_scroll = 0
   `abort_bash` interrupts just the running shell command and is the only per-tool
   interrupt pi exposes, so the two are separate controls rather than one button that
   changes meaning.
+- A child's event pump carries the generation it was spawned with, and the host drops
+  messages from a retired generation. Restarting a project otherwise races: the old
+  child's orderly `Exited` lands *after* its replacement is up and marks the live
+  project dead (measured while adding the MCP toggle — the new child was running and
+  the UI showed `Dead(Exited)`).
 - A command must be able to reach the child while another is still in flight. The
   transport serializes only its own stdin write and correlates responses by id;
   wrapping it in an outer mutex reintroduces head-of-line blocking and makes

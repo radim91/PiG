@@ -956,18 +956,103 @@ impl Ui {
         let ui = self.clone();
         let id = project_id.to_string();
         ui::mcp_dialog::present(&self.window.window, &servers, move |action| {
+            // Enabling and disabling is not an RPC verb — it is a config edit
+            // plus a restart, so it takes a different path entirely.
+            if let ui::mcp_dialog::McpAction::SetEnabled { name, enabled } = &action {
+                ui.set_mcp_enabled(&id, name, *enabled);
+                return;
+            }
+
             // The three verbs reachable outside the TUI run as prompts; their
             // output comes back as a notify, like `/mcp` itself.
-            tracing::info!(command = %action.command(), "mcp action");
-            if !ui
-                .host
-                .borrow()
-                .send(&id, ProjectCommand::Prompt(action.command()))
-            {
+            let Some(command) = action.command() else {
+                return;
+            };
+            tracing::info!(command, "mcp action");
+            if !ui.host.borrow().send(&id, ProjectCommand::Prompt(command)) {
                 ui.window.present(&Presentation::Toast {
                     message: "Not connected to Pi".into(),
                 });
             }
+        });
+    }
+
+    /// Enable or disable an MCP server, then restart the project's child.
+    ///
+    /// Pi reads `enabled` from `mcp.json` at startup and exposes no command to
+    /// change it, so the edit only takes effect on a fresh child. The restart
+    /// is therefore part of the action rather than something the user has to
+    /// know to do — but it does interrupt a running task, which is why the
+    /// dialog says so before the switch is touched.
+    fn set_mcp_enabled(&self, project_id: &str, server: &str, enabled: bool) {
+        let Some(project) = self.project(project_id) else {
+            return;
+        };
+
+        // Write to the file the server was actually defined in: a project
+        // entry must not be disabled by editing the user's global config, nor
+        // the reverse.
+        let servers = self.mcp_servers(project_id);
+        let scope = servers
+            .iter()
+            .find(|s| s.name == server)
+            .map(|s| s.scope)
+            .unwrap_or(pi_client::project::mcp::ConfigScope::User);
+        let path = match scope {
+            pi_client::project::mcp::ConfigScope::Project => {
+                pi_client::project::mcp::project_config_path(&project.path)
+            }
+            pi_client::project::mcp::ConfigScope::User => {
+                match pi_client::project::mcp::user_config_path() {
+                    Some(p) => p,
+                    None => {
+                        self.window.present(&Presentation::Toast {
+                            message: "Cannot locate ~/.pi/agent/mcp.json".into(),
+                        });
+                        return;
+                    }
+                }
+            }
+        };
+
+        if let Err(e) = pi_client::project::mcp::set_enabled(&path, server, enabled) {
+            // A failed write means the toggle did nothing; saying so beats a
+            // switch that silently springs back on the next refresh.
+            tracing::error!(error = %e, path = %path.display(), server, "cannot write mcp.json");
+            self.window.present(&Presentation::Toast {
+                message: format!("Could not update {}: {e}", path.display()),
+            });
+            return;
+        }
+
+        tracing::info!(
+            server,
+            enabled,
+            path = %path.display(),
+            "mcp server toggled; restarting the project"
+        );
+
+        // Restart so pi re-reads the file. Status is cleared first: the old
+        // parse describes a child that no longer exists.
+        self.mcp_status.borrow_mut().clear();
+        self.host.borrow_mut().stop(project_id);
+        self.state.borrow_mut().reset_for_reconnect(project_id);
+        self.host.borrow_mut().reset_for_reconnect(project_id);
+        self.start_project(&project);
+
+        let view = self
+            .state
+            .borrow_mut()
+            .set_connection(project_id, ConnectionState::Connecting);
+        if self.is_current(project_id) {
+            render(self, &view, project_id);
+        }
+
+        self.window.present(&Presentation::Toast {
+            message: format!(
+                "{server} {} — reconnecting",
+                if enabled { "enabled" } else { "disabled" }
+            ),
         });
     }
 
@@ -2545,6 +2630,67 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 session.view.stop_tool_visible()
             );
 
+            app.quit();
+            return;
+        }
+
+        // Toggling an MCP server must change the config pi reads, and the
+        // project must come back up afterwards.
+        if let Ok(server) = std::env::var("PIG_SELFTEST_MCP_TOGGLE") {
+            let enabled_now = |ui: &Ui| {
+                ui.mcp_servers(&project.id)
+                    .iter()
+                    .find(|s| s.name == server)
+                    .map(|s| s.config.is_enabled())
+            };
+            eprintln!(
+                "SELFTEST: mcp toggle {server} before={:?}",
+                enabled_now(&ui)
+            );
+
+            let Some(before) = enabled_now(&ui) else {
+                eprintln!("SELFTEST: mcp toggle no such server");
+                app.quit();
+                return;
+            };
+
+            ui.set_mcp_enabled(&project.id, &server, !before);
+            eprintln!(
+                "SELFTEST: mcp toggle after_write={:?} (expected {:?})",
+                enabled_now(&ui),
+                Some(!before)
+            );
+
+            // The restart is part of the action: wait for the project to be
+            // usable again, then confirm pi reports the new state.
+            let mut reconnected = false;
+            for _ in 0..2400 {
+                tick().await;
+                if ui.host.borrow().is_connected(&project.id) {
+                    reconnected = true;
+                    break;
+                }
+            }
+            let mut reported = None;
+            if reconnected {
+                ui.refresh_mcp_status(&project.id);
+                for _ in 0..1200 {
+                    tick().await;
+                    if let Some(state) = ui.mcp_status.borrow().get(&server) {
+                        reported = Some(state.label());
+                        break;
+                    }
+                }
+            }
+            eprintln!("SELFTEST: mcp toggle reconnected={reconnected} pi_reports={reported:?}");
+
+            // Put it back, so the probe leaves the user's config as it found it.
+            ui.set_mcp_enabled(&project.id, &server, before);
+            eprintln!(
+                "SELFTEST: mcp toggle restored={:?} (expected {:?})",
+                enabled_now(&ui),
+                Some(before)
+            );
             app.quit();
             return;
         }

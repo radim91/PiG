@@ -18,11 +18,13 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// One entry in an `mcp.json` file.
 ///
-/// Only the fields PiG displays are typed; the rest are preserved implicitly by
-/// never writing these files back. PiG does not edit MCP configuration.
+/// Only the fields PiG displays are typed. Unknown fields are **not** preserved
+/// by this struct, so it must never be used to write a config back — see
+/// [`set_enabled`], which edits the raw JSON for exactly that reason.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerConfig {
@@ -154,6 +156,64 @@ pub fn read_config(path: &Path) -> std::io::Result<McpConfig> {
         Err(e) => return Err(e),
     };
     serde_json::from_str(&text).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Enable or disable one server in an `mcp.json`, in place.
+///
+/// **This is the one file outside PiG's own XDG directories that it writes**,
+/// and it is deliberate: there is no RPC command to enable or disable a server
+/// (`/mcp enable` answers with a usage string listing only login, logout and
+/// reconnect — measured, pi 1.6.1). The `enabled` flag in `mcp.json` is the
+/// mechanism pi itself reads, and the one other MCP managers use, so writing it
+/// is the only way to offer the toggle at all.
+///
+/// Edited as a `serde_json::Value` rather than through [`McpConfig`]: that
+/// struct types only the fields PiG displays, so round-tripping a real config
+/// through it would silently drop `env`, `headers`, `timeout` and anything else
+/// pi or another tool put there.
+///
+/// Written atomically (temp file + rename) so a crash mid-write cannot leave
+/// the user with a truncated config and no MCP servers at all.
+pub fn set_enabled(path: &Path, server: &str, enabled: bool) -> std::io::Result<()> {
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+
+    let mut doc: Value = match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e),
+    };
+
+    let entry = doc
+        .as_object_mut()
+        .ok_or_else(|| invalid("mcp.json is not an object".into()))?
+        .entry("mcpServers")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .ok_or_else(|| invalid("mcpServers is not an object".into()))?
+        .entry(server)
+        .or_insert_with(|| serde_json::json!({}));
+
+    entry
+        .as_object_mut()
+        .ok_or_else(|| invalid(format!("server {server:?} is not an object")))?
+        .insert("enabled".into(), Value::Bool(enabled));
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    // Same directory, so the rename is atomic rather than a cross-device copy.
+    let temp = path.with_extension("json.pig-tmp");
+    let mut text = serde_json::to_string_pretty(&doc).map_err(|e| invalid(e.to_string()))?;
+    text.push('\n');
+    std::fs::write(&temp, text)?;
+    match std::fs::rename(&temp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(e)
+        }
+    }
 }
 
 /// Merge user and project configuration the way Pi does.
@@ -492,6 +552,83 @@ broken: failed (codemode)
     fn override_only_entry_displays_as_such() {
         let c = config(r#"{"mcpServers":{"a":{"enabled":false}}}"#);
         assert_eq!(c.mcp_servers["a"].transport(), "(override)");
+    }
+
+    #[test]
+    fn set_enabled_preserves_unknown_fields() {
+        // The typed struct knows nothing about `env` or `timeout`; writing
+        // through it would silently delete them from the user's config.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"a":{"command":"x","env":{"K":"V"},"timeout":30}},"other":1}"#,
+        )
+        .unwrap();
+
+        set_enabled(&path, "a", false).unwrap();
+
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["mcpServers"]["a"]["enabled"], Value::Bool(false));
+        assert_eq!(v["mcpServers"]["a"]["env"]["K"], "V");
+        assert_eq!(v["mcpServers"]["a"]["timeout"], 30);
+        assert_eq!(v["mcpServers"]["a"]["command"], "x");
+        // Unrelated top-level keys survive too.
+        assert_eq!(v["other"], 1);
+    }
+
+    #[test]
+    fn set_enabled_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, r#"{"mcpServers":{"a":{"command":"x"}}}"#).unwrap();
+
+        set_enabled(&path, "a", false).unwrap();
+        assert!(!read_config(&path).unwrap().mcp_servers["a"].is_enabled());
+
+        set_enabled(&path, "a", true).unwrap();
+        assert!(read_config(&path).unwrap().mcp_servers["a"].is_enabled());
+    }
+
+    #[test]
+    fn set_enabled_creates_a_missing_file() {
+        // A user who never wrote an mcp.json can still disable a server that
+        // a project config introduced.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/mcp.json");
+
+        set_enabled(&path, "a", false).unwrap();
+
+        assert!(!read_config(&path).unwrap().mcp_servers["a"].is_enabled());
+    }
+
+    #[test]
+    fn set_enabled_refuses_a_malformed_config() {
+        // Overwriting a file PiG could not parse would discard whatever the
+        // user actually had there.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, "{not json").unwrap();
+
+        assert!(set_enabled(&path, "a", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{not json");
+    }
+
+    #[test]
+    fn set_enabled_leaves_no_temp_file_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(&path, r#"{"mcpServers":{"a":{"command":"x"}}}"#).unwrap();
+
+        set_enabled(&path, "a", false).unwrap();
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "mcp.json")
+            .collect();
+        assert!(leftovers.is_empty(), "left behind {leftovers:?}");
     }
 
     #[test]

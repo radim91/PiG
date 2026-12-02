@@ -1,9 +1,14 @@
 //! The MCP servers dialog.
 //!
-//! Read-mostly by necessity: enabling, disabling and exposure changes are
-//! TUI-only (see `docs/mcp-feasibility.md`), so this lists configured servers
-//! with whatever live state is known and offers only the actions RPC exposes —
-//! Reconnect, Sign in, Sign out.
+//! Lists configured servers with whatever live state is known, and offers the
+//! actions that actually work: Reconnect, Sign in and Sign out over RPC, plus
+//! an enable/disable toggle.
+//!
+//! The toggle does **not** go through RPC — `/mcp enable` is not a command
+//! (measured, see `docs/mcp-feasibility.md`). It writes the `enabled` flag in
+//! `mcp.json`, which is what pi reads at startup, so the change only takes
+//! effect once the project's child is restarted. That restart is automatic,
+//! and the dialog says so rather than letting the toggle look instant.
 
 use adw::prelude::*;
 use gtk::glib;
@@ -16,16 +21,24 @@ pub enum McpAction {
     Reconnect(String),
     Login(String),
     Logout(String),
+    /// Write `enabled` to the server's own config file, then respawn the
+    /// project's child so pi re-reads it.
+    SetEnabled {
+        name: String,
+        enabled: bool,
+    },
 }
 
 impl McpAction {
     /// The `/mcp` subcommand this maps to. These three are the only verbs
     /// reachable outside the TUI.
-    pub fn command(&self) -> String {
+    pub fn command(&self) -> Option<String> {
         match self {
-            McpAction::Reconnect(name) => format!("/mcp reconnect {name}"),
-            McpAction::Login(name) => format!("/mcp login {name}"),
-            McpAction::Logout(name) => format!("/mcp logout {name}"),
+            McpAction::Reconnect(name) => Some(format!("/mcp reconnect {name}")),
+            McpAction::Login(name) => Some(format!("/mcp login {name}")),
+            McpAction::Logout(name) => Some(format!("/mcp logout {name}")),
+            // Not a command: pi exposes no verb for this.
+            McpAction::SetEnabled { .. } => None,
         }
     }
 }
@@ -72,12 +85,18 @@ where
         }
         list.append(&group);
 
+        // Say exactly what the toggle changes. It edits a file shared with
+        // the Pi terminal, and it restarts the project's connection — neither
+        // is guessable from a switch.
         list.append(
             &gtk::Label::builder()
                 .label(
-                    "Enabling, disabling and exposure are only available in \
-                     Pi's terminal UI (`/mcp`).",
+                    "Turning a server on or off edits its <tt>mcp.json</tt>, which \
+                     Pi also uses in the terminal, and restarts this project's \
+                     connection so Pi re-reads it. A running task is interrupted.\n\n\
+                     Tool exposure is only available in Pi's terminal UI (<tt>/mcp</tt>).",
                 )
+                .use_markup(true)
                 .xalign(0.0)
                 .wrap(true)
                 .css_classes(["dim-label", "caption"])
@@ -107,6 +126,27 @@ where
         .build();
 
     row.add_prefix(&gtk::Image::from_icon_name(state_icon(&server.state)));
+
+    // Reflects the config file's `enabled` flag, not the live connection: the
+    // two differ until the child restarts, and the flag is what the switch
+    // actually controls.
+    let toggle = gtk::Switch::builder()
+        .active(server.config.is_enabled())
+        .valign(gtk::Align::Center)
+        .tooltip_text("Enable or disable this server")
+        .build();
+    {
+        let name = server.name.clone();
+        let handler = on_action.clone();
+        toggle.connect_state_set(move |_, enabled| {
+            handler(McpAction::SetEnabled {
+                name: name.clone(),
+                enabled,
+            });
+            glib::Propagation::Proceed
+        });
+    }
+    row.add_suffix(&toggle);
 
     // Transport and scope, for identifying which entry this is.
     let detail = gtk::Box::builder()
@@ -216,13 +256,30 @@ mod tests {
     #[test]
     fn actions_map_to_the_three_reachable_verbs() {
         assert_eq!(
-            McpAction::Reconnect("docs".into()).command(),
-            "/mcp reconnect docs"
+            McpAction::Reconnect("docs".into()).command().as_deref(),
+            Some("/mcp reconnect docs")
         );
-        assert_eq!(McpAction::Login("docs".into()).command(), "/mcp login docs");
         assert_eq!(
-            McpAction::Logout("docs".into()).command(),
-            "/mcp logout docs"
+            McpAction::Login("docs".into()).command().as_deref(),
+            Some("/mcp login docs")
+        );
+        assert_eq!(
+            McpAction::Logout("docs".into()).command().as_deref(),
+            Some("/mcp logout docs")
+        );
+    }
+
+    #[test]
+    fn enabling_is_not_a_command() {
+        // There is no `/mcp enable`; it is a config edit plus a restart, and
+        // sending it as a prompt would reach the model as prose.
+        assert_eq!(
+            McpAction::SetEnabled {
+                name: "docs".into(),
+                enabled: true
+            }
+            .command(),
+            None
         );
     }
 }

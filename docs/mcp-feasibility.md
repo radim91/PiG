@@ -17,7 +17,7 @@ the form the sentence implies.
 | Structured per-server data | **No** | — |
 | Enumerate MCP *tools* | Yes, **structured** | `getAllTools()` in an extension |
 | Reconnect / login / logout | Yes | `prompt` `/mcp reconnect\|login\|logout <server>` |
-| Enable / disable a server | **No** | TUI-only |
+| Enable / disable a server | **Yes**, via config | `enabled` flag in `mcp.json` + restart |
 | Change exposure | **No** | TUI-only |
 | Read config directly | Yes | `~/.pi/agent/mcp.json`, `.pi/mcp.json` |
 
@@ -59,9 +59,36 @@ everything: connected, 17 tools (codemode, global)
 /mcp status          → same usage string
 ```
 
-So `enable` / `disable` / exposure changes — the things `/mcp`'s interactive
-selector offers — are **not reachable outside the TUI**. Only `login`, `logout`
-and `reconnect` are.
+So `enable` / `disable` / exposure changes are not reachable as `/mcp` **verbs**.
+Only `login`, `logout` and `reconnect` are.
+
+### …but enable/disable works through the config file
+
+Correcting an earlier conclusion in this document: "no verb" was measured
+correctly, but "cannot be offered" did not follow. Pi reads an `enabled` flag
+per server from `mcp.json`, which is the mechanism other MCP managers (and the
+author's own PI-Desktop plugin) use. Re-probed against pi 1.6.1 with a
+throwaway `HOME`, spawning a fresh child for each state:
+
+```
+no flag         -> "everything: connected, 17 tools (codemode)"
+enabled=false   -> "everything: disabled (codemode)"
+enabled=true    -> "everything: connected, 17 tools (codemode)"
+```
+
+The flag is read at **startup**, so a change only takes effect on a new child.
+PiG therefore restarts the project after writing it, and says so in the dialog
+rather than letting the switch look instantaneous.
+
+Two implementation constraints follow:
+
+- The edit must be surgical. PiG's `McpConfig` types only the fields it
+  displays, so serializing it back would silently drop `env`, `headers`,
+  `timeout` and anything else present. `set_enabled` edits the raw
+  `serde_json::Value` and writes atomically (temp file + rename).
+- The write targets the file the server was actually defined in — a project
+  entry must not be disabled by editing the user's global config, nor the
+  reverse.
 
 ### MCP *tools* are fully structured
 
