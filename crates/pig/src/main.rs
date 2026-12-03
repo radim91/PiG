@@ -2905,21 +2905,30 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 session.view.attachment_count()
             );
         }
-        eprintln!("SELFTEST: submitting prompt");
-        session.view.emit_submit();
+        // Sending a real prompt means waiting on a model, which is minutes.
+        // The layout and widget checks below need none of it, so
+        // `PIG_SELFTEST_FAST=1` skips the round trip — use it when verifying
+        // UI changes, and the full run when the transcript itself matters.
+        let fast = std::env::var_os("PIG_SELFTEST_FAST").is_some();
+        if fast {
+            eprintln!("SELFTEST: fast mode — skipping the prompt round trip");
+        } else {
+            eprintln!("SELFTEST: submitting prompt");
+            session.view.emit_submit();
 
-        // Wait for the run to settle.
-        let mut waited = 0;
-        while waited < 150 {
-            tick().await;
-            waited += 1;
-            if session.is_running() {
-                break;
+            // Wait for the run to settle.
+            let mut waited = 0;
+            while waited < 150 {
+                tick().await;
+                waited += 1;
+                if session.is_running() {
+                    break;
+                }
             }
-        }
-        while session.is_running() && waited < 300 {
-            tick().await;
-            waited += 1;
+            while session.is_running() && waited < 300 {
+                tick().await;
+                waited += 1;
+            }
         }
 
         // Report the new layout so it can be checked without a screenshot.
@@ -3278,12 +3287,16 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 session.view.rendered_rows(),
                 rendered.len()
             );
-            // The view renders a window of the tail, not the whole model, so
-            // this is a bound rather than an equality.
+            // The view renders a window of the tail, so this is a bound, not
+            // an equality: a rebuild caps the list at VISIBLE_TURNS, and
+            // every turn appended since then adds one more row on top of
+            // that. Demanding the exact cap failed as soon as anything was
+            // appended after the load.
             let model_turns = session.conversation.borrow().turns().len();
             let rendered_rows = session.view.rendered_rows();
             assert!(
-                rendered_rows == model_turns.min(crate::ui::chat_view::VISIBLE_TURNS),
+                rendered_rows <= model_turns
+                    && rendered_rows >= model_turns.min(crate::ui::chat_view::VISIBLE_TURNS),
                 "view rendered {rendered_rows} rows for {model_turns} turns"
             );
             for text in rendered.iter().filter(|t| t.len() < 120) {

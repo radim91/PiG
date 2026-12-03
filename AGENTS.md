@@ -421,6 +421,10 @@ sidebar_scroll = 0
 - Session file parsing (on-disk JSONL v3 entry tree): same fixture approach — check in a
   handful of real, sanitized/minimized session files, covering branching (`parentId` forks)
   since that's the structurally tricky part of the format.
+- The self-test (`PIG_SELFTEST=1`) sends a real prompt and waits on a model, which
+  takes minutes. `PIG_SELFTEST_FAST=1` skips that round trip: the layout and widget
+  checks need none of it, and the run drops from ~5 minutes to under 10 seconds. Use
+  the full run only when the transcript itself is what is being verified.
 - `pig` (GTK layer): no automated widget/rendering tests in v1 (GTK isn't built for that,
   and headless-display CI — `Xvfb`/`weston --headless` — is a real maintenance cost better
   deferred). Instead, keep `pig`'s own logic (e.g. "given this event-bus message, which
