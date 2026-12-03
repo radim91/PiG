@@ -295,35 +295,41 @@ impl ChatView {
             .css_classes(["dim-label", "caption"])
             .build();
 
-        // An always-present spacer: `status` is hidden most of the time, and a
-        // hidden widget claims no space, so it cannot push the right-hand
-        // group over on its own.
-        let controls_spacer = gtk::Box::builder()
-            .hexpand(true)
-            .orientation(gtk::Orientation::Horizontal)
-            .build();
-        controls_spacer.append(&status);
-
         // Controls sit on their own row inside the card, so they read as part
         // of the input rather than floating beside it.
         // Attach on the left; model, reasoning, then stop and send on the
         // right. `status` is the spacer that pushes the right-hand group over.
-        let controls = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(4)
+        let controls = gtk::CenterBox::builder()
             .margin_start(8)
             .margin_end(8)
             .margin_top(10)
             .margin_bottom(8)
             .build();
-        controls.append(&attach_button);
-        controls.append(&permission_button);
-        controls.append(&controls_spacer);
-        controls.append(&model_button);
-        controls.append(&thinking_button);
-        controls.append(&stop_tool_button);
-        controls.append(&stop_button);
-        controls.append(&send_button);
+        // Everything that describes the message sits together on the left —
+        // attach, approval, model, reasoning — and the actions that send or
+        // stop it stay on the right.
+        let controls_start = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .build();
+        controls_start.append(&attach_button);
+        controls_start.append(&permission_button);
+        controls_start.append(&model_button);
+        controls_start.append(&thinking_button);
+
+        let controls_end = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(4)
+            .build();
+        // `status` rides with the right-hand group: it describes the queue,
+        // which is what the send and stop buttons act on.
+        controls_end.append(&status);
+        controls_end.append(&stop_tool_button);
+        controls_end.append(&stop_button);
+        controls_end.append(&send_button);
+
+        controls.set_start_widget(Some(&controls_start));
+        controls.set_end_widget(Some(&controls_end));
 
         // Slash-command completions. Parented to the entry and explicitly
         // non-focusable: the list is a hint, and stealing focus mid-typing
