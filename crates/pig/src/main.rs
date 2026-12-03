@@ -1585,17 +1585,77 @@ impl Ui {
             return;
         }
 
+        // One collapsible section per provider. A flat list ran to dozens of
+        // rows across several providers, nearly all of them belonging to a
+        // provider the user is not switching to.
+        let provider_count = groups.len();
         for (provider, models) in groups {
-            list.append(
+            let section = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .build();
+
+            let expanded = model_picker::ModelPicker::section_expanded(
+                provider,
+                current.as_deref(),
+                provider_count,
+                !query.trim().is_empty(),
+            );
+
+            let header = gtk::Button::builder()
+                .halign(gtk::Align::Fill)
+                .css_classes(["flat"])
+                .build();
+            let header_box = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(6)
+                .build();
+            let arrow = gtk::Image::from_icon_name(if expanded {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            });
+            header_box.append(&arrow);
+            header_box.append(
                 &gtk::Label::builder()
                     .label(glib::markup_escape_text(provider))
                     .xalign(0.0)
-                    .margin_top(6)
-                    .margin_start(10)
-                    .margin_end(10)
-                    .css_classes(["heading", "dim-label", "caption"])
+                    .hexpand(true)
+                    .css_classes(["heading", "caption"])
                     .build(),
             );
+            // The count is what makes a collapsed section worth collapsing:
+            // without it there is no way to tell an empty provider from a
+            // large one.
+            header_box.append(
+                &gtk::Label::builder()
+                    .label(models.len().to_string())
+                    .css_classes(["dim-label", "caption", "numeric"])
+                    .build(),
+            );
+            header.set_child(Some(&header_box));
+
+            let body = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .visible(expanded)
+                .build();
+            {
+                let body = body.clone();
+                let arrow = arrow.clone();
+                header.connect_clicked(move |_| {
+                    let now = !body.is_visible();
+                    body.set_visible(now);
+                    arrow.set_icon_name(Some(if now {
+                        "pan-down-symbolic"
+                    } else {
+                        "pan-end-symbolic"
+                    }));
+                });
+            }
+
+            section.append(&header);
+            section.append(&body);
+            list.append(&section);
+            let list = &body;
 
             for model in models {
                 let qualified = model.qualified_id();
@@ -2599,6 +2659,27 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            {
+                // The model menu collapses providers rather than listing every
+                // model flat. Check the rule directly: the widget tree has
+                // boxes inside buttons, so counting them is ambiguous.
+                let picker = ui.picker.borrow();
+                let n = picker.by_provider().len();
+                let current = picker.current().map(str::to_owned);
+                let expanded: Vec<&str> = picker
+                    .by_provider()
+                    .iter()
+                    .map(|(p, _)| *p)
+                    .filter(|p| {
+                        model_picker::ModelPicker::section_expanded(p, current.as_deref(), n, false)
+                    })
+                    .collect();
+                eprintln!(
+                    "SELFTEST: model menu models={} providers={n} expanded={expanded:?}",
+                    picker.models().len()
+                );
+            }
+
             // Reasoning toggle: hiding must actually remove the rows.
             {
                 let count_reasoning = || {

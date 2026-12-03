@@ -149,6 +149,31 @@ impl ModelPicker {
         self.levels.iter().any(|l| l == level)
     }
 
+    /// Whether a provider's section should open when the menu is shown.
+    ///
+    /// Collapsed by default: with several providers the flat list ran to
+    /// dozens of rows, and most of them belong to providers the user is not
+    /// switching to. Three cases open anyway, because collapsing them hides
+    /// the thing the menu was opened for:
+    ///
+    /// - the provider holding the current model, so it is visible and marked;
+    /// - a lone provider, where collapsing adds a click and saves nothing;
+    /// - any provider while a search is active, since the user has already
+    ///   narrowed the list and expects to see what matched.
+    pub fn section_expanded(
+        provider: &str,
+        current: Option<&str>,
+        provider_count: usize,
+        searching: bool,
+    ) -> bool {
+        if searching || provider_count <= 1 {
+            return true;
+        }
+        current
+            .and_then(|c| c.split_once('/'))
+            .is_some_and(|(p, _)| p == provider)
+    }
+
     /// Human label for a thinking level.
     pub fn level_label(level: &str) -> &str {
         match level {
@@ -330,6 +355,52 @@ mod tests {
         assert_eq!(p.current_model().unwrap().label(), "GPT-5");
         p.set_current(Some("nope/nope".into()));
         assert!(p.current_model().is_none());
+    }
+
+    #[test]
+    fn the_current_models_provider_is_expanded() {
+        // Collapsing it would hide the selection the menu exists to show.
+        assert!(ModelPicker::section_expanded(
+            "anthropic",
+            Some("anthropic/claude-sonnet-5"),
+            3,
+            false
+        ));
+        assert!(!ModelPicker::section_expanded(
+            "openai",
+            Some("anthropic/claude-sonnet-5"),
+            3,
+            false
+        ));
+    }
+
+    #[test]
+    fn a_lone_provider_is_always_expanded() {
+        // Collapsing the only group adds a click and saves no space.
+        assert!(ModelPicker::section_expanded("anthropic", None, 1, false));
+    }
+
+    #[test]
+    fn searching_expands_everything() {
+        // The user already narrowed the list; hiding the matches defeats it.
+        assert!(ModelPicker::section_expanded("openai", None, 5, true));
+        assert!(ModelPicker::section_expanded(
+            "openai",
+            Some("anthropic/x"),
+            5,
+            true
+        ));
+    }
+
+    #[test]
+    fn other_providers_start_collapsed() {
+        assert!(!ModelPicker::section_expanded("openai", None, 5, false));
+        assert!(!ModelPicker::section_expanded(
+            "llamacpp-qwen",
+            None,
+            5,
+            false
+        ));
     }
 
     #[test]
