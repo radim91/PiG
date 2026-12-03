@@ -5,6 +5,7 @@ pub mod connection;
 pub mod mcp;
 pub mod permission_request;
 pub mod policy;
+pub mod providers;
 pub mod registry;
 pub mod trust;
 
@@ -16,5 +17,6 @@ pub use policy::{
     glob_escape, glob_match, needs_approval, Decision, DecisionLifetime, DefaultPolicy,
     PermissionPolicy, PolicyDocument, Rule, ToolAnnotations, Verdict, READ_ONLY_TOOLS,
 };
+pub use providers::{ModelEntry, NewProvider, Provider, ProviderError};
 pub use registry::{Project, ProjectRegistry, RegistryError};
 pub use trust::{ProtectedResources, TrustDecision, TrustStore};
