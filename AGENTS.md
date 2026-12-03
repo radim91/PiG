@@ -670,9 +670,20 @@ sidebar_scroll = 0
   to fill in a form nobody has submitted is a side effect the user did not ask for, so
   the test then only proves the endpoint is reachable.
 
-  Editing and removing are out of scope for now. Removal needs reference checking: a
-  project can pin a model in `projects.toml`, and deleting it leaves that project
-  pointing at nothing — which has already happened once by hand.
+  Editing merges rather than replaces, at both levels. A provider entry carries
+  `compat`, `headers` and `authHeader`; a *model* entry carries `maxTokens`,
+  `samplingParams`, `cost` and `thinkingLevelMap`. Rebuilding either from the typed
+  view deletes all of it — measured on a real provider, where an edit that changed
+  nothing about a model still dropped `maxTokens: 16384`.
+
+  A provider cannot be renamed through an edit. The id is half of every
+  `provider/model` reference, and those live in three places: each project's entry in
+  `projects.toml`, PiG's own `config.toml` default, and pi's `settings.json`.
+
+  Removal checks all three and **refuses** while anything still points at the provider.
+  Refusing rather than warning, because pi resolves a dangling `provider/model`
+  silently: the user would discover it as a run on the wrong model rather than as an
+  error.
 - **MCP servers**: configured through Pi settings and surfaced in the PiG UI. MCP is a built-in
   Pi extension in CLI mode, so no client-side MCP implementation is written.
 

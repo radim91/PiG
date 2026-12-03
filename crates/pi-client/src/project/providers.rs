@@ -278,6 +278,175 @@ pub fn add(path: &Path, new: &NewProvider) -> std::io::Result<()> {
     write_atomically(path, &doc)
 }
 
+/// Replace a provider's editable fields, keeping everything else.
+///
+/// The id cannot change: it is half of every `provider/model` reference, in
+/// `projects.toml`, PiG's `config.toml` and pi's `settings.json`. Renaming
+/// would silently orphan all of them, so a rename is an add plus a delete the
+/// user performs deliberately.
+pub fn update(path: &Path, id: &str, edited: &NewProvider) -> std::io::Result<()> {
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+
+    if edited.id.trim() != id {
+        return Err(invalid(
+            "a provider cannot be renamed; add a new one and delete the old".into(),
+        ));
+    }
+
+    // Validate against the others, so the provider being edited does not
+    // count as a duplicate of itself.
+    let others: Vec<Provider> = read(path)?.into_iter().filter(|p| p.id != id).collect();
+    validate(edited, &others).map_err(|e| invalid(e.to_string()))?;
+
+    let mut doc = read_doc(path)?;
+    let providers = doc
+        .as_object_mut()
+        .ok_or_else(|| invalid("models.json is not an object".into()))?
+        .get_mut("providers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| invalid("no providers to edit".into()))?;
+
+    let entry = providers
+        .get_mut(id)
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| invalid(format!("no provider called {id:?}")))?;
+
+    // Edited in place: fields PiG does not model — compat, modelOverrides,
+    // authHeader, headers — belong to the user and must survive.
+    entry.insert(
+        "baseUrl".into(),
+        Value::String(edited.base_url.trim().into()),
+    );
+    entry.insert("api".into(), Value::String(edited.api.trim().into()));
+    if edited.api_key.trim().is_empty() {
+        entry.remove("apiKey");
+    } else {
+        entry.insert("apiKey".into(), Value::String(edited.api_key.trim().into()));
+    }
+    // Merged, not replaced. A model entry carries fields this struct does
+    // not model — `maxTokens`, `samplingParams`, `cost`, `thinkingLevelMap` —
+    // and rebuilding the array from the typed view deletes them. Measured on
+    // a real provider: editing it dropped `maxTokens: 16384` silently.
+    let previous: Vec<Value> = entry
+        .get("models")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    entry.insert(
+        "models".into(),
+        Value::Array(
+            edited
+                .models
+                .iter()
+                .map(|m| merge_model(&previous, m))
+                .collect(),
+        ),
+    );
+
+    write_atomically(path, &doc)
+}
+
+/// Apply an edited model over whatever was already recorded for that id.
+///
+/// A model the user added in this edit has no previous entry and is written
+/// fresh; one that was already there keeps every field PiG does not show.
+fn merge_model(previous: &[Value], edited: &ModelEntry) -> Value {
+    let id = edited.id.trim();
+    let Some(existing) = previous
+        .iter()
+        .find(|m| m.get("id").and_then(Value::as_str) == Some(id))
+        .and_then(Value::as_object)
+    else {
+        return model_value(edited);
+    };
+
+    let mut merged = existing.clone();
+    merged.insert("id".into(), Value::String(id.into()));
+    match edited
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        Some(name) => {
+            merged.insert("name".into(), Value::String(name.into()));
+        }
+        None => {
+            merged.remove("name");
+        }
+    }
+    match edited.context_window {
+        Some(ctx) => {
+            merged.insert("contextWindow".into(), Value::Number(ctx.into()));
+        }
+        None => {
+            merged.remove("contextWindow");
+        }
+    }
+    match edited.reasoning {
+        Some(r) => {
+            merged.insert("reasoning".into(), Value::Bool(r));
+        }
+        None => {
+            merged.remove("reasoning");
+        }
+    }
+    Value::Object(merged)
+}
+
+/// Somewhere a provider or one of its models is still referenced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reference {
+    /// Human-readable location, e.g. a project name or a config file.
+    pub where_used: String,
+    /// The `provider/model` string found there.
+    pub model: String,
+}
+
+/// Find references to a provider among `provider/model` strings.
+///
+/// Deleting a provider that something still points at leaves that thing
+/// pointing at nothing — pi then falls back silently, so the user would not
+/// learn about it until a run used the wrong model. The caller supplies the
+/// places to search, since this crate knows nothing about PiG's own config.
+pub fn references<'a, I>(provider_id: &str, places: I) -> Vec<Reference>
+where
+    I: IntoIterator<Item = (&'a str, Option<&'a str>)>,
+{
+    let prefix = format!("{provider_id}/");
+    places
+        .into_iter()
+        .filter_map(|(where_used, model)| {
+            let model = model?;
+            model.starts_with(&prefix).then(|| Reference {
+                where_used: where_used.to_string(),
+                model: model.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Remove a provider.
+///
+/// Checking references is the caller's job — see [`references`] — because
+/// what counts as a reference lives in PiG's configuration, not here.
+pub fn remove(path: &Path, id: &str) -> std::io::Result<()> {
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+
+    let mut doc = read_doc(path)?;
+    let providers = doc
+        .as_object_mut()
+        .ok_or_else(|| invalid("models.json is not an object".into()))?
+        .get_mut("providers")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| invalid("no providers to remove".into()))?;
+
+    if providers.remove(id).is_none() {
+        return Err(invalid(format!("no provider called {id:?}")));
+    }
+    write_atomically(path, &doc)
+}
+
 fn model_value(model: &ModelEntry) -> Value {
     let mut m = Map::new();
     m.insert("id".into(), Value::String(model.id.trim().into()));
@@ -767,6 +936,232 @@ mod tests {
             matches!(got, Reachability::Unreachable { .. }),
             "got {got:?}"
         );
+    }
+
+    #[test]
+    fn editing_keeps_fields_pig_does_not_model() {
+        // compat, headers and modelOverrides belong to the user; an edit of
+        // the base URL must not take them with it.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            r#"{"providers":{"local":{"baseUrl":"http://old/v1","api":"openai-completions",
+               "apiKey":"$OLD","compat":{"toolCalls":false},"authHeader":true,
+               "headers":{"X-Tag":"pig"},"models":[{"id":"a"}]}}}"#,
+        );
+
+        let edited = NewProvider {
+            id: "local".into(),
+            base_url: "http://new/v1".into(),
+            api: "openai-responses".into(),
+            api_key: "$NEW".into(),
+            models: vec![model("b"), model("c")],
+        };
+        update(&p, "local", &edited).unwrap();
+
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let entry = &doc["providers"]["local"];
+        assert_eq!(entry["baseUrl"], "http://new/v1");
+        assert_eq!(entry["api"], "openai-responses");
+        assert_eq!(entry["apiKey"], "$NEW");
+        assert_eq!(entry["models"].as_array().unwrap().len(), 2);
+        // Untouched:
+        assert_eq!(entry["compat"]["toolCalls"], false);
+        assert_eq!(entry["authHeader"], true);
+        assert_eq!(entry["headers"]["X-Tag"], "pig");
+    }
+
+    #[test]
+    fn editing_keeps_model_fields_pig_does_not_model() {
+        // maxTokens, cost and samplingParams belong to the user. Measured on
+        // a real provider before this merge existed: an edit that changed
+        // nothing about a model still dropped maxTokens.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            r#"{"providers":{"local":{"baseUrl":"http://x/v1","api":"openai-completions",
+               "models":[{"id":"a","maxTokens":16384,"contextWindow":4096,
+               "samplingParams":{"temperature":0.1},
+               "cost":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0}}]}}}"#,
+        );
+
+        let edited = NewProvider {
+            id: "local".into(),
+            base_url: "http://x/v1".into(),
+            api: "openai-completions".into(),
+            api_key: String::new(),
+            models: vec![ModelEntry {
+                id: "a".into(),
+                name: Some("Renamed".into()),
+                context_window: Some(8192),
+                reasoning: None,
+            }],
+        };
+        update(&p, "local", &edited).unwrap();
+
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let m = &doc["providers"]["local"]["models"][0];
+        // Changed:
+        assert_eq!(m["name"], "Renamed");
+        assert_eq!(m["contextWindow"], 8192);
+        // Kept:
+        assert_eq!(m["maxTokens"], 16384);
+        assert_eq!(m["samplingParams"]["temperature"], 0.1);
+        assert_eq!(m["cost"]["input"], 1);
+    }
+
+    #[test]
+    fn a_model_added_by_an_edit_is_written_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            r#"{"providers":{"local":{"baseUrl":"http://x/v1","api":"openai-completions",
+               "models":[{"id":"a","maxTokens":99}]}}}"#,
+        );
+        let mut edited = valid();
+        edited.id = "local".into();
+        edited.models = vec![model("a"), model("b")];
+        update(&p, "local", &edited).unwrap();
+
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let models = doc["providers"]["local"]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 2);
+        // The old one keeps its extras, the new one has only what was given.
+        assert_eq!(models[0]["maxTokens"], 99);
+        assert!(models[1].get("maxTokens").is_none());
+    }
+
+    #[test]
+    fn a_model_dropped_by_an_edit_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            r#"{"providers":{"local":{"baseUrl":"http://x/v1","api":"openai-completions",
+               "models":[{"id":"a"},{"id":"b"}]}}}"#,
+        );
+        let mut edited = valid();
+        edited.id = "local".into();
+        edited.models = vec![model("a")];
+        update(&p, "local", &edited).unwrap();
+
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        let models = doc["providers"]["local"]["models"].as_array().unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "a");
+    }
+
+    #[test]
+    fn clearing_the_key_removes_the_field() {
+        // An empty apiKey is not the same as no apiKey to pi.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            r#"{"providers":{"local":{"baseUrl":"http://x/v1","api":"openai-completions",
+               "apiKey":"$OLD","models":[{"id":"a"}]}}}"#,
+        );
+        let edited = NewProvider {
+            id: "local".into(),
+            base_url: "http://x/v1".into(),
+            api: "openai-completions".into(),
+            api_key: String::new(),
+            models: vec![model("a")],
+        };
+        update(&p, "local", &edited).unwrap();
+
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(doc["providers"]["local"].get("apiKey").is_none());
+    }
+
+    #[test]
+    fn an_edit_may_not_rename() {
+        // The id is half of every provider/model reference elsewhere.
+        let dir = tempfile::tempdir().unwrap();
+        let original = r#"{"providers":{"local":{"baseUrl":"http://x/v1","api":"openai-completions","models":[{"id":"a"}]}}}"#;
+        let p = write(dir.path(), original);
+
+        let mut renamed = valid();
+        renamed.id = "elsewhere".into();
+        assert!(update(&p, "local", &renamed).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+    }
+
+    #[test]
+    fn an_edit_does_not_collide_with_itself() {
+        // Validation must not treat the provider being edited as a duplicate.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            r#"{"providers":{"local":{"baseUrl":"http://x/v1","api":"openai-completions","models":[{"id":"a"}]}}}"#,
+        );
+        let mut edited = valid();
+        edited.id = "local".into();
+        assert!(update(&p, "local", &edited).is_ok());
+    }
+
+    #[test]
+    fn an_invalid_edit_never_reaches_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = r#"{"providers":{"local":{"baseUrl":"http://x/v1","api":"openai-completions","models":[{"id":"a"}]}}}"#;
+        let p = write(dir.path(), original);
+
+        let mut bad = valid();
+        bad.id = "local".into();
+        bad.models.clear();
+        assert!(update(&p, "local", &bad).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), original);
+    }
+
+    #[test]
+    fn removing_takes_only_the_named_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(
+            dir.path(),
+            r#"{"providers":{"gone":{"baseUrl":"http://a/v1","api":"openai-completions","models":[{"id":"x"}]},
+               "kept":{"baseUrl":"http://b/v1","api":"openai-completions","models":[{"id":"y"}]}},
+               "somethingElse":7}"#,
+        );
+        remove(&p, "gone").unwrap();
+
+        let doc: Value = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(doc["providers"].get("gone").is_none());
+        assert_eq!(doc["providers"]["kept"]["baseUrl"], "http://b/v1");
+        assert_eq!(doc["somethingElse"], 7);
+    }
+
+    #[test]
+    fn removing_something_absent_is_an_error() {
+        // Silently succeeding would tell the user something was deleted when
+        // whatever they meant is still there, perhaps under another name.
+        let dir = tempfile::tempdir().unwrap();
+        let p = write(dir.path(), r#"{"providers":{}}"#);
+        assert!(remove(&p, "nope").is_err());
+    }
+
+    #[test]
+    fn references_find_every_place_a_provider_is_pinned() {
+        let places = vec![
+            ("project PiG", Some("anthropic/claude")),
+            ("project games", Some("doomed/model-a")),
+            ("PiG defaults", Some("doomed/model-b")),
+            ("pi settings", None),
+            // A provider whose name merely starts the same must not match.
+            ("project other", Some("doomed-too/model-c")),
+        ];
+        let found = references("doomed", places);
+        assert_eq!(
+            found
+                .iter()
+                .map(|r| r.where_used.as_str())
+                .collect::<Vec<_>>(),
+            vec!["project games", "PiG defaults"]
+        );
+        assert_eq!(found[0].model, "doomed/model-a");
+    }
+
+    #[test]
+    fn an_unreferenced_provider_reports_nothing() {
+        let places = vec![("project PiG", Some("anthropic/claude"))];
+        assert!(references("local", places).is_empty());
     }
 
     #[test]

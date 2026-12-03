@@ -4,9 +4,13 @@
 //! providers. Reached from the primary menu rather than the details panel:
 //! providers are global configuration, not a property of the open project.
 //!
-//! Editing and removing are deliberately absent for now. Removal in
-//! particular needs care — a project can pin a model in `projects.toml`, and
-//! deleting it out from under one leaves that project pointing at nothing.
+//! Only providers defined here can be edited or removed. A built-in's entry
+//! merely overrides parts of a provider pi already knows, so "removing" it
+//! would mean something else entirely.
+//!
+//! Removal asks the caller to check references first: a project can pin a
+//! model in `projects.toml`, and deleting it leaves that project pointing at
+//! nothing, which pi resolves silently.
 
 use adw::prelude::*;
 use gtk::glib;
@@ -19,6 +23,12 @@ pub enum ProviderAction {
     /// Write this provider and restart the project's child so pi re-reads the
     /// file, which it only does at startup.
     Add(Box<NewProvider>),
+    /// Replace a provider's fields. The id cannot change — it is half of
+    /// every `provider/model` reference elsewhere.
+    Update(Box<NewProvider>),
+    /// Remove a provider, after the caller has checked what still points at
+    /// it.
+    Remove(String),
     /// Ask whether the endpoint is reachable and the key accepted, before
     /// committing to a write and a restart.
     Test { base_url: String, api_key: String },
@@ -44,7 +54,7 @@ where
         .margin_end(12)
         .build();
 
-    page.append(&existing_section(providers));
+    page.append(&existing_section(&dialog, providers, on_action.clone()));
     let (form, status) = add_section(&dialog, providers, on_action);
     page.append(&form);
 
@@ -91,8 +101,11 @@ impl Status {
     }
 }
 
-/// The providers already configured, read-only.
-fn existing_section(providers: &[Provider]) -> gtk::Widget {
+/// The providers already configured, each with its own controls.
+fn existing_section<F>(dialog: &adw::Dialog, providers: &[Provider], on_action: F) -> gtk::Widget
+where
+    F: Fn(ProviderAction) + Clone + 'static,
+{
     let group = adw::PreferencesGroup::builder()
         .title("Configured")
         .description("Defined in ~/.pi/agent/models.json, shared with the Pi terminal")
@@ -145,9 +158,214 @@ fn existing_section(providers: &[Provider]) -> gtk::Widget {
             row.add_row(&detail_row(&format!("{} · {label}", model.id)));
         }
 
+        // Only a provider defined here can be changed. A built-in's entry
+        // overrides parts of something pi already knows, so editing it as if
+        // it were a whole provider would write nonsense.
+        if provider.custom {
+            let buttons = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(6)
+                .valign(gtk::Align::Center)
+                .build();
+
+            let edit = gtk::Button::builder()
+                .icon_name("document-edit-symbolic")
+                .tooltip_text("Edit")
+                .css_classes(["flat", "circular"])
+                .build();
+            {
+                let (dialog, provider, on_action) =
+                    (dialog.clone(), provider.clone(), on_action.clone());
+                edit.connect_clicked(move |_| {
+                    edit_dialog(&dialog, &provider, on_action.clone());
+                });
+            }
+
+            let remove = gtk::Button::builder()
+                .icon_name("user-trash-symbolic")
+                .tooltip_text("Remove")
+                .css_classes(["flat", "circular"])
+                .build();
+            {
+                let (dialog, id, on_action) =
+                    (dialog.clone(), provider.id.clone(), on_action.clone());
+                remove.connect_clicked(move |_| {
+                    on_action(ProviderAction::Remove(id.clone()));
+                    dialog.close();
+                });
+            }
+
+            buttons.append(&edit);
+            buttons.append(&remove);
+            row.add_suffix(&buttons);
+        }
+
         group.add(&row);
     }
     group.upcast()
+}
+
+/// A sheet for changing one provider.
+///
+/// The id is shown but not editable: it is half of every `provider/model`
+/// reference in projects.toml, PiG's defaults and pi's settings, so a rename
+/// would orphan all of them silently.
+fn edit_dialog<F>(parent: &adw::Dialog, provider: &Provider, on_action: F)
+where
+    F: Fn(ProviderAction) + Clone + 'static,
+{
+    let sheet = adw::Dialog::builder()
+        .title(format!("Edit {}", provider.id))
+        .content_width(560)
+        .build();
+
+    let group = adw::PreferencesGroup::builder().build();
+
+    let id_row = adw::ActionRow::builder()
+        .title("Name")
+        .subtitle(glib::markup_escape_text(&provider.id))
+        .build();
+    id_row.set_sensitive(false);
+
+    let base_url = adw::EntryRow::builder()
+        .title("Base URL")
+        .text(provider.base_url.clone().unwrap_or_default())
+        .build();
+
+    let api = adw::ComboRow::builder()
+        .title("API")
+        .model(&gtk::StringList::new(APIS))
+        .build();
+    if let Some(current) = provider.api.as_deref() {
+        if let Some(i) = APIS.iter().position(|a| *a == current) {
+            api.set_selected(i as u32);
+        }
+    }
+
+    // Pre-selected from what is already there, so an edit that does not touch
+    // the key leaves it exactly as it was.
+    let key_kind = adw::ComboRow::builder()
+        .title("API key")
+        .model(&gtk::StringList::new(&[
+            "None (local server)",
+            "From an environment variable",
+            "Stored in models.json",
+        ]))
+        .build();
+    let key_value = adw::EntryRow::builder().title("Variable name").build();
+    match provider.api_key.as_deref() {
+        None | Some("") => {
+            key_kind.set_selected(0);
+            key_value.set_visible(false);
+        }
+        Some(key) if key.starts_with('$') => {
+            key_kind.set_selected(1);
+            key_value.set_text(key.trim_start_matches('$'));
+        }
+        Some(key) => {
+            key_kind.set_selected(2);
+            key_value.set_title("Key");
+            key_value.set_text(key);
+        }
+    }
+    {
+        let key_value = key_value.clone();
+        key_kind.connect_selected_notify(move |row| match row.selected() {
+            0 => key_value.set_visible(false),
+            1 => {
+                key_value.set_title("Variable name");
+                key_value.set_visible(true);
+            }
+            _ => {
+                key_value.set_title("Key");
+                key_value.set_visible(true);
+            }
+        });
+    }
+
+    let models = adw::EntryRow::builder()
+        .title("Model ids")
+        .text(
+            provider
+                .models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+        .build();
+
+    group.add(&id_row);
+    group.add(&base_url);
+    group.add(&api);
+    group.add(&key_kind);
+    group.add(&key_value);
+    group.add(&models);
+
+    let error = gtk::Label::builder()
+        .xalign(0.0)
+        .wrap(true)
+        .visible(false)
+        .css_classes(["error", "caption"])
+        .build();
+
+    let save = gtk::Button::builder()
+        .label("Save")
+        .halign(gtk::Align::End)
+        .margin_top(6)
+        .css_classes(["suggested-action"])
+        .build();
+    {
+        let (sheet, parent, id) = (sheet.clone(), parent.clone(), provider.id.clone());
+        let (base_url, api, key_kind, key_value, models, error) = (
+            base_url.clone(),
+            api.clone(),
+            key_kind.clone(),
+            key_value.clone(),
+            models.clone(),
+            error.clone(),
+        );
+        save.connect_clicked(move |_| {
+            let edited = NewProvider {
+                id: id.clone(),
+                base_url: base_url.text().trim().to_string(),
+                api: APIS
+                    .get(api.selected() as usize)
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string(),
+                api_key: compose_key(key_kind.selected(), &key_value.text()),
+                models: parse_models(&models.text()),
+            };
+            // Validated against nothing: the id is unchanged, so the only
+            // rules that can fail here are the shape ones.
+            if let Err(e) = pi_client::project::providers::validate(&edited, &[]) {
+                error.set_label(&e.to_string());
+                error.set_visible(true);
+                return;
+            }
+            on_action(ProviderAction::Update(Box::new(edited)));
+            sheet.close();
+            parent.close();
+        });
+    }
+
+    let body = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(0)
+        .margin_top(12)
+        .margin_bottom(12)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    body.append(&group);
+    body.append(&error);
+    body.append(&save);
+
+    let toolbar = adw::ToolbarView::builder().content(&body).build();
+    toolbar.add_top_bar(&adw::HeaderBar::new());
+    sheet.set_child(Some(&toolbar));
+    sheet.present(Some(parent));
 }
 
 fn detail_row(text: &str) -> adw::ActionRow {

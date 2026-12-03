@@ -1254,6 +1254,10 @@ impl Ui {
                 &providers,
                 move |action| match action {
                     ui::provider_dialog::ProviderAction::Add(new) => ui.add_provider(&new),
+                    ui::provider_dialog::ProviderAction::Update(edited) => {
+                        ui.update_provider(&edited)
+                    }
+                    ui::provider_dialog::ProviderAction::Remove(id) => ui.remove_provider(&id),
                     ui::provider_dialog::ProviderAction::Test { base_url, api_key } => {
                         let Some(status) = slot.borrow().clone() else {
                             return;
@@ -1289,44 +1293,90 @@ impl Ui {
         });
     }
 
-    /// Write a new provider and restart so pi picks it up.
-    fn add_provider(&self, new: &pi_client::project::NewProvider) {
+    /// Apply an edit, then restart so pi re-reads the file.
+    fn update_provider(&self, edited: &pi_client::project::NewProvider) {
         let Some(path) = pi_client::project::providers::models_file() else {
             return;
         };
+        if !self.back_up_models(&path) {
+            return;
+        }
+        if let Err(e) = pi_client::project::providers::update(&path, &edited.id, edited) {
+            tracing::error!(error = %e, provider = %edited.id, "cannot edit the provider");
+            self.window.present(&Presentation::Toast {
+                message: format!("Could not edit {}: {e}", edited.id),
+            });
+            return;
+        }
+        tracing::info!(provider = %edited.id, "provider edited");
+        self.reload_models(&format!("{} updated", edited.id));
+    }
 
-        // Back up first. A mistake here costs every custom provider, and pi
-        // reports nothing when it ignores a file it cannot read.
-        match pi_client::project::providers::back_up(&path) {
+    /// Remove a provider, refusing while anything still points at it.
+    fn remove_provider(&self, id: &str) {
+        // Refuse rather than warn: pi resolves a dangling provider/model
+        // silently, so the user would discover it as a run on the wrong
+        // model rather than as an error.
+        let used = self.provider_references(id);
+        if !used.is_empty() {
+            let where_used: Vec<&str> = used.iter().map(|r| r.where_used.as_str()).collect();
+            tracing::info!(
+                provider = id,
+                ?where_used,
+                "refusing to remove a provider in use"
+            );
+            self.window.present(&Presentation::Toast {
+                message: format!(
+                    "{id} is still selected in {} — change those first",
+                    where_used.join(", ")
+                ),
+            });
+            return;
+        }
+
+        let Some(path) = pi_client::project::providers::models_file() else {
+            return;
+        };
+        if !self.back_up_models(&path) {
+            return;
+        }
+        if let Err(e) = pi_client::project::providers::remove(&path, id) {
+            tracing::error!(error = %e, provider = id, "cannot remove the provider");
+            self.window.present(&Presentation::Toast {
+                message: format!("Could not remove {id}: {e}"),
+            });
+            return;
+        }
+        tracing::info!(provider = id, "provider removed");
+        self.reload_models(&format!("{id} removed"));
+    }
+
+    /// Copy models.json aside. Returns false when the caller must stop.
+    fn back_up_models(&self, path: &std::path::Path) -> bool {
+        match pi_client::project::providers::back_up(path) {
             Ok(Some(backup)) => {
-                tracing::info!(backup = %backup.display(), "models.json backed up")
+                tracing::info!(backup = %backup.display(), "models.json backed up");
+                true
             }
-            Ok(None) => {}
+            Ok(None) => true,
             Err(e) => {
                 tracing::error!(error = %e, "cannot back up models.json");
                 self.window.present(&Presentation::Toast {
                     message: format!("Could not back up models.json: {e}"),
                 });
-                return;
+                false
             }
         }
+    }
 
-        if let Err(e) = pi_client::project::providers::add(&path, new) {
-            tracing::error!(error = %e, provider = %new.id, "cannot add the provider");
-            self.window.present(&Presentation::Toast {
-                message: format!("Could not add {}: {e}", new.id),
-            });
-            return;
-        }
-
-        tracing::info!(provider = %new.id, models = new.models.len(), "provider added");
-
-        // pi reads models.json only at startup, so the open project has to be
-        // restarted for the new models to appear. Measured: a provider added
-        // to a live child is still invisible to it minutes later.
+    /// Restart the open project so pi re-reads models.json.
+    ///
+    /// Shared by add, edit and remove: pi reads that file only at startup, so
+    /// every change to it needs the same restart.
+    fn reload_models(&self, what: &str) {
         let Some(project_id) = self.current.borrow().clone() else {
             self.window.present(&Presentation::Toast {
-                message: format!("{} added — open a project to use it", new.id),
+                message: format!("{what} — open a project to use it"),
             });
             return;
         };
@@ -1349,8 +1399,81 @@ impl Ui {
         }
 
         self.window.present(&Presentation::Toast {
-            message: format!("{} added — reconnecting", new.id),
+            message: format!("{what} — reconnecting"),
         });
+    }
+
+    /// Everywhere a `provider/model` string is pinned.
+    ///
+    /// Deleting a provider something still points at leaves that thing
+    /// pointing at nothing, and pi falls back silently — the user would only
+    /// find out when a run used the wrong model. Three places pin one:
+    /// each project, PiG's own defaults, and pi's `settings.json`.
+    fn provider_references(
+        &self,
+        provider_id: &str,
+    ) -> Vec<pi_client::project::providers::Reference> {
+        let mut places: Vec<(String, Option<String>)> = Vec::new();
+
+        if let Ok(registry) = pi_client::project::ProjectRegistry::load(&self.paths.projects_file())
+        {
+            for project in registry.iter() {
+                places.push((
+                    format!("project {}", project.display_name),
+                    project.model.clone(),
+                ));
+            }
+        }
+
+        let config = Config::load(&self.paths.config_file()).unwrap_or_default();
+        places.push(("PiG defaults".to_string(), config.defaults.model.clone()));
+
+        // pi's own default, which PiG does not own but a deletion would
+        // break just as thoroughly.
+        if let Some(home) = std::env::var_os("HOME") {
+            let settings = std::path::PathBuf::from(home)
+                .join(".pi")
+                .join("agent")
+                .join("settings.json");
+            if let Some(pinned) = std::fs::read_to_string(&settings)
+                .ok()
+                .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                .and_then(|v| {
+                    let provider = v.get("defaultProvider")?.as_str()?.to_string();
+                    let model = v.get("defaultModel")?.as_str()?.to_string();
+                    Some(format!("{provider}/{model}"))
+                })
+            {
+                places.push(("Pi's default model".to_string(), Some(pinned)));
+            }
+        }
+
+        pi_client::project::providers::references(
+            provider_id,
+            places
+                .iter()
+                .map(|(w, m)| (w.as_str(), m.as_deref()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Write a new provider and restart so pi picks it up.
+    fn add_provider(&self, new: &pi_client::project::NewProvider) {
+        let Some(path) = pi_client::project::providers::models_file() else {
+            return;
+        };
+        if !self.back_up_models(&path) {
+            return;
+        }
+        if let Err(e) = pi_client::project::providers::add(&path, new) {
+            tracing::error!(error = %e, provider = %new.id, "cannot add the provider");
+            self.window.present(&Presentation::Toast {
+                message: format!("Could not add {}: {e}", new.id),
+            });
+            return;
+        }
+        tracing::info!(provider = %new.id, models = new.models.len(), "provider added");
+        self.reload_models(&format!("{} added", new.id));
     }
 
     /// Enable or disable an MCP server, then restart the project's child.
@@ -2957,6 +3080,29 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            // Providers: the menu action exists, the real file parses, and
+            // reference checking — what stands between a delete and a project
+            // pinned to a model that no longer exists — reports correctly.
+            {
+                use gtk::prelude::ActionGroupExt;
+                let path = pi_client::project::providers::models_file().unwrap();
+                let read = pi_client::project::providers::read(&path);
+                eprintln!(
+                    "SELFTEST: providers action={} readable={} count={}",
+                    app.list_actions().iter().any(|a| a == "model-providers"),
+                    read.is_ok(),
+                    read.as_ref().map(|v| v.len()).unwrap_or(0)
+                );
+                for id in ["llamacpp-inkling", "einfra", "nonexistent-xyz"] {
+                    let used = ui.provider_references(id);
+                    eprintln!(
+                        "SELFTEST: provider refs {id} -> {:?}",
+                        used.iter()
+                            .map(|r| r.where_used.as_str())
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
             // Jumping to the start of a finished reply. The decision rules
             // live in chat_view and are unit tested; this checks the widget
             // path actually moves the view, using a scratch session so the
