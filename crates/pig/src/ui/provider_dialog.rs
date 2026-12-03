@@ -19,10 +19,13 @@ pub enum ProviderAction {
     /// Write this provider and restart the project's child so pi re-reads the
     /// file, which it only does at startup.
     Add(Box<NewProvider>),
+    /// Ask whether the endpoint is reachable and the key accepted, before
+    /// committing to a write and a restart.
+    Test { base_url: String, api_key: String },
 }
 
 /// Show the dialog. `on_action` fires once the user confirms a new provider.
-pub fn present<F>(parent: &impl IsA<gtk::Widget>, providers: &[Provider], on_action: F)
+pub fn present<F>(parent: &impl IsA<gtk::Widget>, providers: &[Provider], on_action: F) -> Status
 where
     F: Fn(ProviderAction) + Clone + 'static,
 {
@@ -42,7 +45,8 @@ where
         .build();
 
     page.append(&existing_section(providers));
-    page.append(&add_section(&dialog, providers, on_action));
+    let (form, status) = add_section(&dialog, providers, on_action);
+    page.append(&form);
 
     let scroller = gtk::ScrolledWindow::builder()
         .hscrollbar_policy(gtk::PolicyType::Never)
@@ -54,6 +58,37 @@ where
     toolbar.add_top_bar(&adw::HeaderBar::new());
     dialog.set_child(Some(&toolbar));
     dialog.present(Some(parent));
+    status
+}
+
+/// A handle for reporting a connection test back into the open dialog.
+///
+/// The test is asynchronous and runs off the UI thread, so the caller needs a
+/// way to answer a dialog that may since have been closed. Updating a
+/// detached widget is harmless, which is why no liveness check is needed.
+#[derive(Clone)]
+pub struct Status {
+    label: gtk::Label,
+    button: gtk::Button,
+}
+
+impl Status {
+    /// Show that a test is running.
+    pub fn testing(&self) {
+        self.button.set_sensitive(false);
+        self.label.set_css_classes(&["dim-label", "caption"]);
+        self.label.set_label("Testing…");
+        self.label.set_visible(true);
+    }
+
+    /// Show the outcome.
+    pub fn result(&self, ok: bool, message: &str) {
+        self.button.set_sensitive(true);
+        self.label
+            .set_css_classes(&[if ok { "success" } else { "error" }, "caption"]);
+        self.label.set_label(message);
+        self.label.set_visible(true);
+    }
 }
 
 /// The providers already configured, read-only.
@@ -123,7 +158,11 @@ fn detail_row(text: &str) -> adw::ActionRow {
 }
 
 /// The form for adding one.
-fn add_section<F>(dialog: &adw::Dialog, existing: &[Provider], on_action: F) -> gtk::Widget
+fn add_section<F>(
+    dialog: &adw::Dialog,
+    existing: &[Provider],
+    on_action: F,
+) -> (gtk::Widget, Status)
 where
     F: Fn(ProviderAction) + Clone + 'static,
 {
@@ -208,12 +247,54 @@ where
         .css_classes(["error", "caption"])
         .build();
 
+    // Testing before writing matters because the write is followed by a
+    // child restart: without it a typo in the URL only shows up at the next
+    // prompt, after the connection has already been torn down and rebuilt.
+    let test = gtk::Button::builder()
+        .label("Test Connection")
+        .css_classes(["flat"])
+        .build();
+
     let add = gtk::Button::builder()
         .label("Add Provider")
-        .halign(gtk::Align::End)
-        .margin_top(6)
         .css_classes(["suggested-action"])
         .build();
+
+    let status = Status {
+        label: gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .hexpand(true)
+            .visible(false)
+            .build(),
+        button: test.clone(),
+    };
+
+    {
+        let (base_url, key_kind, key_value, on_action) = (
+            base_url.clone(),
+            key_kind.clone(),
+            key_value.clone(),
+            on_action.clone(),
+        );
+        let status = status.clone();
+        test.connect_clicked(move |_| {
+            status.testing();
+            on_action(ProviderAction::Test {
+                base_url: base_url.text().trim().to_string(),
+                api_key: compose_key(key_kind.selected(), &key_value.text()),
+            });
+        });
+    }
+
+    let actions = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .margin_top(6)
+        .build();
+    actions.append(&status.label);
+    actions.append(&test);
+    actions.append(&add);
 
     {
         let existing = existing.to_vec();
@@ -228,11 +309,7 @@ where
             error.clone(),
         );
         add.connect_clicked(move |_| {
-            let api_key = match key_kind.selected() {
-                0 => String::new(),
-                1 => format!("${}", key_value.text().trim().trim_start_matches('$')),
-                _ => key_value.text().trim().to_string(),
-            };
+            let api_key = compose_key(key_kind.selected(), &key_value.text());
             let candidate = NewProvider {
                 id: id.text().trim().to_string(),
                 base_url: base_url.text().trim().to_string(),
@@ -265,8 +342,27 @@ where
     body.append(&group);
     body.append(&note);
     body.append(&error);
-    body.append(&add);
-    body.upcast()
+    body.append(&actions);
+    (body.upcast(), status)
+}
+
+/// Turn the key-kind choice and its field into an `apiKey` value.
+///
+/// Kept separate so the exact spelling — including the `$` a user may or may
+/// not type themselves — can be tested without a dialog.
+pub fn compose_key(kind: u32, value: &str) -> String {
+    match kind {
+        0 => String::new(),
+        1 => {
+            let name = value.trim().trim_start_matches('$');
+            if name.is_empty() {
+                String::new()
+            } else {
+                format!("${name}")
+            }
+        }
+        _ => value.trim().to_string(),
+    }
 }
 
 /// Split the model-ids field into entries.
@@ -310,5 +406,26 @@ mod tests {
     #[test]
     fn surrounding_whitespace_is_trimmed() {
         assert_eq!(parse_models("  spaced  ")[0].id, "spaced");
+    }
+
+    #[test]
+    fn a_variable_key_gets_exactly_one_dollar() {
+        // The user may or may not type the $ themselves.
+        assert_eq!(compose_key(1, "MY_KEY"), "$MY_KEY");
+        assert_eq!(compose_key(1, "$MY_KEY"), "$MY_KEY");
+        assert_eq!(compose_key(1, "  MY_KEY  "), "$MY_KEY");
+    }
+
+    #[test]
+    fn no_key_and_an_empty_variable_both_mean_no_key() {
+        // A lone "$" would be written to the file and resolve to nothing.
+        assert_eq!(compose_key(0, "ignored"), "");
+        assert_eq!(compose_key(1, ""), "");
+        assert_eq!(compose_key(1, "$"), "");
+    }
+
+    #[test]
+    fn a_literal_key_is_passed_through() {
+        assert_eq!(compose_key(2, " sk-abc "), "sk-abc");
     }
 }

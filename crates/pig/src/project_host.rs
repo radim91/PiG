@@ -187,6 +187,14 @@ impl ProjectHost {
         )
     }
 
+    /// The tokio runtime, for work that is neither a command nor a child.
+    ///
+    /// Testing a provider endpoint is network I/O with no child involved, and
+    /// it still must not run on the UI thread.
+    pub fn runtime(&self) -> &RuntimeHandle {
+        &self.runtime
+    }
+
     pub fn state(&self, project_id: &str) -> ConnectionState {
         self.states
             .get(project_id)

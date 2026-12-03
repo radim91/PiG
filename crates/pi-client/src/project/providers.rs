@@ -21,6 +21,7 @@
 //! would delete everything it does not know about.
 
 use std::collections::BTreeMap;
+use std::error::Error as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -330,6 +331,129 @@ pub fn back_up(path: &Path) -> std::io::Result<Option<PathBuf>> {
     Ok(Some(backup))
 }
 
+/// What a connection test found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reachability {
+    /// The endpoint answered and accepted the credentials.
+    Ok { models: usize },
+    /// It answered, but refused the key (401/403).
+    Unauthorized,
+    /// It answered with something else.
+    HttpError { status: u16 },
+    /// Nothing answered: wrong host, wrong port, server down.
+    Unreachable { detail: String },
+}
+
+impl Reachability {
+    /// A sentence to put next to the form.
+    pub fn message(&self) -> String {
+        match self {
+            Reachability::Ok { models } if *models > 0 => {
+                format!("Connected — the endpoint lists {models} models")
+            }
+            Reachability::Ok { .. } => {
+                // A 200 with no list still proves the endpoint and key work;
+                // plenty of servers do not implement /models usefully.
+                "Connected — the endpoint answered".to_string()
+            }
+            Reachability::Unauthorized => "The endpoint rejected the API key".to_string(),
+            Reachability::HttpError { status } => {
+                format!("The endpoint answered with HTTP {status}")
+            }
+            Reachability::Unreachable { detail } => {
+                format!("Could not reach the endpoint: {detail}")
+            }
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        matches!(self, Reachability::Ok { .. })
+    }
+}
+
+/// Resolve an `apiKey` field the way pi does.
+///
+/// `$NAME` reads the environment and `!command` is a command to run; only the
+/// first is resolved here, because running a command to fill in a form the
+/// user has not submitted yet is a side effect they did not ask for. An
+/// unresolved `!command` tests as having no key, which is honest: the test
+/// then only proves the endpoint is reachable.
+pub fn resolve_key(api_key: &str) -> Option<String> {
+    let key = api_key.trim();
+    if key.is_empty() || key.starts_with('!') {
+        return None;
+    }
+    match key.strip_prefix('$') {
+        Some(var) => std::env::var(var).ok(),
+        None => Some(key.to_string()),
+    }
+}
+
+/// The URL a connection test queries.
+///
+/// `/models` is the OpenAI-compatible discovery endpoint, and the one that
+/// tells apart "wrong URL" from "wrong key" without spending tokens.
+pub fn probe_url(base_url: &str) -> String {
+    format!("{}/models", base_url.trim().trim_end_matches('/'))
+}
+
+/// Ask an endpoint whether it is there and whether it accepts the key.
+///
+/// Deliberately not a chat request: this must not cost anything or depend on
+/// a model id the user may have typed wrong.
+pub async fn test_connection(base_url: &str, api_key: &str) -> Reachability {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Reachability::Unreachable {
+                detail: e.to_string(),
+            }
+        }
+    };
+
+    let mut request = client.get(probe_url(base_url));
+    if let Some(key) = resolve_key(api_key) {
+        request = request.bearer_auth(key);
+    }
+
+    let response = match request.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            // Walk to the innermost cause. reqwest's own message is a
+            // category ("client error (Connect)"), while the useful part —
+            // "connection refused", "dns error" — is further down the chain.
+            let mut detail = e.to_string();
+            let mut cause: Option<&(dyn std::error::Error + 'static)> = e.source();
+            while let Some(c) = cause {
+                detail = c.to_string();
+                cause = c.source();
+            }
+            return Reachability::Unreachable { detail };
+        }
+    };
+
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Reachability::Unauthorized;
+    }
+    if !status.is_success() {
+        return Reachability::HttpError {
+            status: status.as_u16(),
+        };
+    }
+
+    let models = response
+        .json::<Value>()
+        .await
+        .ok()
+        .and_then(|v| v.get("data").and_then(Value::as_array).map(Vec::len))
+        .unwrap_or(0);
+    Reachability::Ok { models }
+}
+
 /// Providers grouped by id, for a quick lookup.
 pub fn by_id(providers: &[Provider]) -> BTreeMap<&str, &Provider> {
     providers.iter().map(|p| (p.id.as_str(), p)).collect()
@@ -586,6 +710,63 @@ mod tests {
             .filter(|n| n != "models.json")
             .collect();
         assert!(leftovers.is_empty(), "left behind {leftovers:?}");
+    }
+
+    #[test]
+    fn probe_url_is_the_models_endpoint() {
+        assert_eq!(probe_url("http://x/v1"), "http://x/v1/models");
+        // A trailing slash is easy to paste and must not double up.
+        assert_eq!(probe_url("http://x/v1/"), "http://x/v1/models");
+        assert_eq!(probe_url("  http://x/v1  "), "http://x/v1/models");
+    }
+
+    #[test]
+    fn a_key_resolves_the_way_pi_reads_it() {
+        // SAFETY: single-threaded within this test.
+        unsafe { std::env::set_var("PIG_TEST_KEY", "from-env") };
+
+        assert_eq!(resolve_key("literal").as_deref(), Some("literal"));
+        assert_eq!(resolve_key("$PIG_TEST_KEY").as_deref(), Some("from-env"));
+        assert_eq!(resolve_key("$PIG_TEST_MISSING"), None);
+        assert_eq!(resolve_key(""), None);
+        assert_eq!(resolve_key("   "), None);
+
+        // A command is not run to fill in a form that has not been submitted.
+        assert_eq!(resolve_key("!pass show key"), None);
+
+        unsafe { std::env::remove_var("PIG_TEST_KEY") };
+    }
+
+    #[test]
+    fn every_outcome_says_something_useful() {
+        assert!(Reachability::Ok { models: 3 }
+            .message()
+            .contains("3 models"));
+        // A 200 with no list still proves the endpoint works.
+        assert!(Reachability::Ok { models: 0 }.is_ok());
+        assert!(!Reachability::Ok { models: 0 }.message().contains('0'));
+
+        assert!(!Reachability::Unauthorized.is_ok());
+        assert!(Reachability::Unauthorized.message().contains("key"));
+        assert!(Reachability::HttpError { status: 500 }
+            .message()
+            .contains("500"));
+        assert!(Reachability::Unreachable {
+            detail: "refused".into()
+        }
+        .message()
+        .contains("refused"));
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_is_not_there_is_unreachable() {
+        // Nothing listens here; this must report a reachability problem
+        // rather than hanging or claiming success.
+        let got = test_connection("http://127.0.0.1:1/v1", "").await;
+        assert!(
+            matches!(got, Reachability::Unreachable { .. }),
+            "got {got:?}"
+        );
     }
 
     #[test]

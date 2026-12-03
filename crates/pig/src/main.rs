@@ -1240,10 +1240,52 @@ impl Ui {
             }
         };
 
+        // The dialog hands back a handle for reporting an asynchronous test
+        // into a form that may since have been closed; updating a detached
+        // widget is harmless, so no liveness check is needed.
+        let status: std::rc::Rc<std::cell::RefCell<Option<ui::provider_dialog::Status>>> =
+            std::rc::Rc::new(std::cell::RefCell::new(None));
+
         let ui = self.clone();
-        ui::provider_dialog::present(&self.window.window, &providers, move |action| {
-            let ui::provider_dialog::ProviderAction::Add(new) = action;
-            ui.add_provider(&new);
+        let slot = status.clone();
+        let handle =
+            ui::provider_dialog::present(
+                &self.window.window,
+                &providers,
+                move |action| match action {
+                    ui::provider_dialog::ProviderAction::Add(new) => ui.add_provider(&new),
+                    ui::provider_dialog::ProviderAction::Test { base_url, api_key } => {
+                        let Some(status) = slot.borrow().clone() else {
+                            return;
+                        };
+                        ui.test_provider(base_url, api_key, status);
+                    }
+                },
+            );
+        *status.borrow_mut() = Some(handle);
+    }
+
+    /// Ask an endpoint whether it is reachable and the key accepted.
+    ///
+    /// Runs on the tokio runtime — it is network I/O and must not block the
+    /// UI thread — and reports back through the dialog's status handle.
+    fn test_provider(
+        &self,
+        base_url: String,
+        api_key: String,
+        status: ui::provider_dialog::Status,
+    ) {
+        let (tx, rx) = async_channel::bounded(1);
+        self.host.borrow().runtime().spawn(async move {
+            let outcome = pi_client::project::providers::test_connection(&base_url, &api_key).await;
+            let _ = tx.send(outcome).await;
+        });
+
+        glib::spawn_future_local(async move {
+            if let Ok(outcome) = rx.recv().await {
+                tracing::info!(outcome = ?outcome, "provider connection tested");
+                status.result(outcome.is_ok(), &outcome.message());
+            }
         });
     }
 

@@ -634,6 +634,19 @@ sidebar_scroll = 0
   typed round-trip would delete the rest. `models.json` is backed up before the first
   write.
 
+  The form can test a provider before committing to it: a `GET {baseUrl}/models`,
+  which tells "wrong URL" apart from "wrong key" without spending tokens or depending
+  on a model id. This matters because the write is followed by a child restart, so
+  without it a typo surfaces only at the next prompt, after the connection has already
+  been torn down and rebuilt. Verified against real endpoints: a reachable one reports
+  its model count, a missing key reports 401, and a dead port reports the OS error
+  rather than reqwest's category ("client error (Connect)"), which required walking to
+  the innermost cause.
+
+  `$NAME` keys are resolved for the test; `!command` keys are not — running a command
+  to fill in a form nobody has submitted is a side effect the user did not ask for, so
+  the test then only proves the endpoint is reachable.
+
   Editing and removing are out of scope for now. Removal needs reference checking: a
   project can pin a model in `projects.toml`, and deleting it leaves that project
   pointing at nothing — which has already happened once by hand.
