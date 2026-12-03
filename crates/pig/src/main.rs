@@ -2037,9 +2037,19 @@ fn main() -> glib::ExitCode {
     //
     // Measured: a GTK4 app whose prgname is `python3` reports exactly that as
     // its app_id while `application_id` says otherwise.
-    glib::set_prgname(Some(APP_ID));
+    // The self-test registers under its own id. GTK is single-instance per
+    // application id, so without this a self-test run started while a real
+    // PiG is open merely activates that window and exits — reporting nothing
+    // and, worse, disturbing the session being used for actual work.
+    let app_id = if std::env::var_os("PIG_SELFTEST").is_some() {
+        concat!("dev.radim91.PiG", ".SelfTest")
+    } else {
+        APP_ID
+    };
 
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    glib::set_prgname(Some(app_id));
+
+    let app = adw::Application::builder().application_id(app_id).build();
 
     // `PIG_SELFTEST=1` drives the UI without a user: open the first project,
     // open its newest chat, submit a prompt, and quit once the run settles.
