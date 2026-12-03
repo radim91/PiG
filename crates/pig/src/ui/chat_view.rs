@@ -106,6 +106,8 @@ pub struct ChatView {
     pub thinking_button: gtk::MenuButton,
     /// Chooses how tool calls are approved.
     pub permission_button: gtk::MenuButton,
+    /// The label inside `permission_button`; the button itself holds a box.
+    permission_label: gtk::Label,
     status: gtk::Label,
     /// Slash-command completions, anchored under the composer.
     command_popover: gtk::Popover,
@@ -251,13 +253,26 @@ impl ChatView {
 
         // How tool calls are approved. Previously only reachable by answering
         // each dialog, which meant a long run was a stream of popups.
+        // Shield plus label: the word alone ("Ask") does not say what it is
+        // about, and this sits next to the attachment button where the icon
+        // carries the meaning. `shield-symbolic` is not in Adwaita;
+        // `security-high-symbolic` is the shield it ships.
+        let permission_icon = gtk::Image::from_icon_name("security-high-symbolic");
+        let permission_label = gtk::Label::new(Some("Ask"));
+        let permission_content = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        permission_content.append(&permission_icon);
+        permission_content.append(&permission_label);
+
         let permission_button = gtk::MenuButton::builder()
-            .label("Ask")
             .tooltip_text("How tool calls are approved")
             .valign(gtk::Align::Center)
             .direction(gtk::ArrowType::Up)
             .css_classes(["flat"])
             .build();
+        permission_button.set_child(Some(&permission_content));
 
         let status = gtk::Label::builder()
             .xalign(1.0)
@@ -288,8 +303,8 @@ impl ChatView {
             .margin_bottom(8)
             .build();
         controls.append(&attach_button);
-        controls.append(&controls_spacer);
         controls.append(&permission_button);
+        controls.append(&controls_spacer);
         controls.append(&model_button);
         controls.append(&thinking_button);
         controls.append(&stop_tool_button);
@@ -426,6 +441,7 @@ impl ChatView {
             model_button,
             thinking_button,
             permission_button,
+            permission_label,
             status,
             command_popover,
             command_list,
@@ -751,8 +767,9 @@ impl ChatView {
             }
         };
         format!(
-            "{} {} {} {}",
+            "{} {} {} {} {}",
             at(self.attach_button.upcast_ref(), "attach"),
+            at(self.permission_button.upcast_ref(), "policy"),
             at(self.model_button.upcast_ref(), "model"),
             at(self.stop_button.upcast_ref(), "stop"),
             at(self.send_button.upcast_ref(), "send"),
@@ -893,6 +910,40 @@ impl ChatView {
     /// Run `f` when the user asks to interrupt the running shell command.
     pub fn connect_stop_tool<F: Fn() + 'static>(&self, f: F) {
         self.stop_tool_button.connect_clicked(move |_| f());
+    }
+
+    /// Set the approval control's text, leaving its shield in place.
+    ///
+    /// `MenuButton::set_label` replaces the whole child, which would discard
+    /// the icon; the label is held separately for that reason.
+    pub fn set_permission_label(&self, text: &str) {
+        self.permission_label.set_text(text);
+    }
+
+    /// Whether the approval control still shows its shield.
+    ///
+    /// Checked because setting the label the obvious way replaces the whole
+    /// child and silently drops the icon.
+    pub fn permission_has_icon(&self) -> bool {
+        fn walk(w: &gtk::Widget) -> bool {
+            if w.downcast_ref::<gtk::Image>().is_some() {
+                return true;
+            }
+            let mut c = w.first_child();
+            while let Some(x) = c {
+                if walk(&x) {
+                    return true;
+                }
+                c = x.next_sibling();
+            }
+            false
+        }
+        self.permission_button.child().is_some_and(|c| walk(&c))
+    }
+
+    /// The approval control's current text, for the self-test.
+    pub fn permission_label(&self) -> String {
+        self.permission_label.text().to_string()
     }
 
     /// Whether the interrupt-command button is offered.

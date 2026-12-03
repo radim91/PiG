@@ -1832,7 +1832,7 @@ impl Ui {
         }
         let mode = self.permission_mode(project_id);
         let session = self.sessions.get_or_create(project_id);
-        session.view.permission_button.set_label(mode.label());
+        session.view.set_permission_label(mode.label());
         session
             .view
             .permission_button
@@ -2820,11 +2820,7 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 }
                 eprintln!(
                     "SELFTEST: permission label={:?} stored={:?} extension_sees={:?}",
-                    session
-                        .view
-                        .permission_button
-                        .label()
-                        .map(|s| s.to_string()),
+                    session.view.permission_label(),
                     ui.permission_mode(&project.id).as_str(),
                     on_disk()
                 );
@@ -2836,6 +2832,11 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     "SELFTEST: permission restored={:?} extension_sees={:?}",
                     ui.permission_mode(&project.id).as_str(),
                     on_disk()
+                );
+                eprintln!(
+                    "SELFTEST: permission has_icon={} controls {}",
+                    session.view.permission_has_icon(),
+                    session.view.control_positions()
                 );
                 eprintln!(
                     "SELFTEST: popover directions permission={:?} model={:?} thinking={:?}",
