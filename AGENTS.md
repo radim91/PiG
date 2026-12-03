@@ -611,6 +611,32 @@ sidebar_scroll = 0
   the stream (10 of 28 models on a test machine declare `input: ["text"]`). PiG therefore
   checks the model's declared `input` itself and, when images are unsupported, names them
   in the text and toasts instead of letting the attachment vanish.
+- **Model providers**: adding an OpenAI-compatible provider from the UI, reached from
+  the primary menu — providers are global configuration, not a property of a project.
+
+  **Measured constraints (pi 1.6.1):**
+  - `models.json` is read **once, at child startup**. A provider added 4s after launch
+    was still missing from `get_available_models` at 8s, so adding one restarts the
+    project's child exactly as the MCP toggle does. (A probe that added it at 3s *did*
+    see it — the child was still starting. Worth knowing before concluding the file is
+    watched.)
+  - A **malformed `models.json` does not stop pi**; it silently drops every custom
+    provider. A broken file took the list from 27 models to the 18 built-in Anthropic
+    ones with no error anywhere. Validation before writing is therefore load-bearing,
+    and *reading* a malformed file is an error rather than an empty list — the latter
+    would hide exactly that failure.
+  - `apiKey` accepts `"$NAME"` (environment) and `"!command"` (command output), so the
+    form offers the variable first: a literal key would sit in a plain-text file the Pi
+    CLI also reads.
+
+  Writes edit the raw JSON and are atomic, for the same reason as `mcp.json`: the typed
+  view covers a fraction of the schema (`compat`, `samplingParams`, `cost.tiers`) and a
+  typed round-trip would delete the rest. `models.json` is backed up before the first
+  write.
+
+  Editing and removing are out of scope for now. Removal needs reference checking: a
+  project can pin a model in `projects.toml`, and deleting it leaves that project
+  pointing at nothing — which has already happened once by hand.
 - **MCP servers**: configured through Pi settings and surfaced in the PiG UI. MCP is a built-in
   Pi extension in CLI mode, so no client-side MCP implementation is written.
 

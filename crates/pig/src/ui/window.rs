@@ -214,6 +214,7 @@ impl MainWindow {
         menu.append(Some("Compact Automatically"), Some("app.auto-compaction"));
         menu.append(Some("Export Chat…"), Some("app.export-chat"));
         menu.append(Some("MCP Servers…"), Some("app.mcp-servers"));
+        menu.append(Some("Model Providers…"), Some("app.model-providers"));
         menu.append(Some("Quit"), Some("app.quit"));
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")

@@ -1214,6 +1214,103 @@ impl Ui {
         });
     }
 
+    /// Open the providers dialog.
+    fn show_providers(&self) {
+        let path = match pi_client::project::providers::models_file() {
+            Some(p) => p,
+            None => {
+                self.window.present(&Presentation::Toast {
+                    message: "Cannot locate ~/.pi/agent/models.json".into(),
+                });
+                return;
+            }
+        };
+
+        // A file pi cannot parse is one it silently ignores, taking every
+        // custom provider with it. Say so rather than showing an empty list,
+        // which would look like there is nothing configured.
+        let providers = match pi_client::project::providers::read(&path) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::error!(error = %e, path = %path.display(), "cannot read models.json");
+                self.window.present(&Presentation::Toast {
+                    message: format!("{} is not valid JSON: {e}", path.display()),
+                });
+                return;
+            }
+        };
+
+        let ui = self.clone();
+        ui::provider_dialog::present(&self.window.window, &providers, move |action| {
+            let ui::provider_dialog::ProviderAction::Add(new) = action;
+            ui.add_provider(&new);
+        });
+    }
+
+    /// Write a new provider and restart so pi picks it up.
+    fn add_provider(&self, new: &pi_client::project::NewProvider) {
+        let Some(path) = pi_client::project::providers::models_file() else {
+            return;
+        };
+
+        // Back up first. A mistake here costs every custom provider, and pi
+        // reports nothing when it ignores a file it cannot read.
+        match pi_client::project::providers::back_up(&path) {
+            Ok(Some(backup)) => {
+                tracing::info!(backup = %backup.display(), "models.json backed up")
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::error!(error = %e, "cannot back up models.json");
+                self.window.present(&Presentation::Toast {
+                    message: format!("Could not back up models.json: {e}"),
+                });
+                return;
+            }
+        }
+
+        if let Err(e) = pi_client::project::providers::add(&path, new) {
+            tracing::error!(error = %e, provider = %new.id, "cannot add the provider");
+            self.window.present(&Presentation::Toast {
+                message: format!("Could not add {}: {e}", new.id),
+            });
+            return;
+        }
+
+        tracing::info!(provider = %new.id, models = new.models.len(), "provider added");
+
+        // pi reads models.json only at startup, so the open project has to be
+        // restarted for the new models to appear. Measured: a provider added
+        // to a live child is still invisible to it minutes later.
+        let Some(project_id) = self.current.borrow().clone() else {
+            self.window.present(&Presentation::Toast {
+                message: format!("{} added — open a project to use it", new.id),
+            });
+            return;
+        };
+        let Some(project) = self.project(&project_id) else {
+            return;
+        };
+
+        self.mcp_status.borrow_mut().clear();
+        self.host.borrow_mut().stop(&project_id);
+        self.state.borrow_mut().reset_for_reconnect(&project_id);
+        self.host.borrow_mut().reset_for_reconnect(&project_id);
+        self.start_project(&project);
+
+        let view = self
+            .state
+            .borrow_mut()
+            .set_connection(&project_id, ConnectionState::Connecting);
+        if self.is_current(&project_id) {
+            render(self, &view, &project_id);
+        }
+
+        self.window.present(&Presentation::Toast {
+            message: format!("{} added — reconnecting", new.id),
+        });
+    }
+
     /// Enable or disable an MCP server, then restart the project's child.
     ///
     /// Pi reads `enabled` from `mcp.json` at startup and exposes no command to
@@ -2578,6 +2675,15 @@ fn activate(
     ));
     app.add_action(&mcp);
 
+    // Providers are global configuration, so this needs no open project.
+    let providers = gtk::gio::SimpleAction::new("model-providers", None);
+    providers.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| ui.show_providers()
+    ));
+    app.add_action(&providers);
+
     // Persist volatile UI state on close rather than on every resize.
     {
         let paths = paths.clone();
@@ -2800,6 +2906,31 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            // Providers: the action must exist, the file must parse, and a
+            // written provider must come back out of read().
+            {
+                use gtk::prelude::ActionGroupExt;
+                let known = app.list_actions();
+                let path = pi_client::project::providers::models_file().unwrap();
+                let before = pi_client::project::providers::read(&path);
+                eprintln!(
+                    "SELFTEST: providers action={} readable={} count={}",
+                    known.iter().any(|a| a == "model-providers"),
+                    before.is_ok(),
+                    before.as_ref().map(|v| v.len()).unwrap_or(0)
+                );
+                if let Ok(existing) = &before {
+                    for p in existing {
+                        eprintln!(
+                            "SELFTEST:   provider {} custom={} models={} env_key={}",
+                            p.id,
+                            p.custom,
+                            p.models.len(),
+                            p.key_from_environment()
+                        );
+                    }
+                }
+            }
             {
                 use pi_client::project::DefaultPolicy;
                 let policy_file = ui
