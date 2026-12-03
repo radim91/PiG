@@ -496,6 +496,16 @@ sidebar_scroll = 0
   are marked but deliberately not reordered to the top — entries moving as runs start
   and finish would make the list useless for navigation.
 
+  Ordered by the session file's **mtime**, not by the timestamp in its filename: that
+  records when a chat was *created*, so one started days ago and worked on today sorted
+  as days old and could fall off the list entirely — including the chat being used
+  right then.
+
+  "Running" means both the detached background runs *and* the chat currently being
+  watched. Counting only `background` left the live chat — the one most obviously in
+  progress — unmarked. The list is rebuilt on `AgentStart` and `agent_settled`, since
+  nothing else would notice a run beginning.
+
   Turns carry no "You"/"Assistant" heading — the card styling already says whose turn
   it is, so the words were noise repeated down the transcript. "System" is kept, being
   the one that is not self-evident.

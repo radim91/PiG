@@ -34,21 +34,35 @@ pub struct ChatEntry {
     /// Token usage for this chat, summed from its session file. The only
     /// source for chats with no running child, which is most of them.
     pub usage: pi_client::rpc::Usage,
+    /// When the session file was last written.
+    ///
+    /// Separate from `timestamp`, which comes from the filename and records
+    /// when the chat was *created*. A chat started days ago and worked on
+    /// today sorts as days old by that measure, which made the Recent section
+    /// miss the chat actually in use.
+    pub modified: std::time::SystemTime,
 }
 
 impl ChatEntry {
     fn from_summary(summary: SessionSummary, file_id: String) -> Self {
         let title = SessionFile::title_from(&summary);
+        let path = summary.path;
         Self {
             session_id: summary.session_id,
             file_id,
-            path: summary.path,
+            path: path.clone(),
             title,
             subtitle: subtitle_for(&summary.model, summary.entry_count),
             timestamp: summary.timestamp,
             malformed_records: summary.malformed_records,
             usage: summary.usage,
             archived: false,
+            modified: std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                // No mtime (a filesystem without one, a file removed between
+                // the scan and here): fall back to the epoch so it sorts
+                // last rather than first.
+                .unwrap_or(std::time::UNIX_EPOCH),
         }
     }
 

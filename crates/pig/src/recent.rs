@@ -16,8 +16,10 @@ pub struct RecentChat {
     pub session_id: String,
     pub path: std::path::PathBuf,
     pub title: String,
-    /// Filename timestamp, which is what orders the list.
+    /// Filename timestamp — when the chat was created.
     pub timestamp: String,
+    /// When its session file was last written, which is what orders the list.
+    pub modified: std::time::SystemTime,
     /// Still working, on its own child.
     pub running: bool,
 }
@@ -50,17 +52,23 @@ where
                 path: entry.path.clone(),
                 title: entry.title.clone(),
                 timestamp: entry.timestamp.clone(),
+                modified: entry.modified,
                 running: running.contains(&entry.session_id.as_str()),
             });
         }
     }
 
-    // Newest first. The filename timestamp sorts lexicographically because it
-    // is a fixed-width ISO-8601 stamp; the session id breaks ties so the
+    // Most recently *worked on* first, not most recently created. Ordering by
+    // the filename timestamp put a chat started days ago and used today below
+    // newer but idle ones, so the chat actually in use could be missing from
+    // the list entirely.
+    //
+    // The filename stamp breaks ties, and the session id after that, so the
     // order is stable rather than dependent on directory iteration.
     all.sort_by(|a, b| {
-        b.timestamp
-            .cmp(&a.timestamp)
+        b.modified
+            .cmp(&a.modified)
+            .then_with(|| b.timestamp.cmp(&a.timestamp))
             .then_with(|| b.session_id.cmp(&a.session_id))
     });
     all.truncate(limit);
@@ -72,7 +80,23 @@ mod tests {
     use super::*;
     use crate::chat_list::ChatEntry;
 
+    /// An entry whose mtime tracks its filename stamp, which is the ordinary
+    /// case: a chat created later was usually also touched later.
     fn entry(id: &str, timestamp: &str, archived: bool) -> ChatEntry {
+        // Derived from the stamp so the two agree; `modified_at` is for the
+        // case where they deliberately disagree.
+        let seconds: u64 = timestamp
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .unwrap_or(0);
+        let mut e = modified_at(id, timestamp, archived, seconds);
+        e.archived = archived;
+        e
+    }
+
+    fn modified_at(id: &str, timestamp: &str, archived: bool, seconds: u64) -> ChatEntry {
         ChatEntry {
             session_id: id.into(),
             file_id: id.into(),
@@ -83,6 +107,7 @@ mod tests {
             malformed_records: 0,
             archived,
             usage: Default::default(),
+            modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds),
         }
     }
 
@@ -116,6 +141,36 @@ mod tests {
         assert_eq!(picked.len(), 10);
         // The newest survived the cap, not the first ten scanned.
         assert_eq!(picked[0].session_id, "s19");
+    }
+
+    #[test]
+    fn a_chat_worked_on_today_outranks_a_newer_idle_one() {
+        // The bug this ordering exists for: a chat created days ago but used
+        // today sorted as days old, so the chat actually in use could fall
+        // off the list entirely.
+        let entries = vec![
+            modified_at("old-but-active", "2026-01-01", false, 9_000),
+            modified_at("new-but-idle", "2026-06-01", false, 1_000),
+        ];
+        let picked = pick([("p1", "One", entries.as_slice())], &[], 10);
+        assert_eq!(
+            picked
+                .iter()
+                .map(|c| c.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["old-but-active", "new-but-idle"]
+        );
+    }
+
+    #[test]
+    fn the_filename_stamp_breaks_a_tie() {
+        // Two files written in the same second still need a stable order.
+        let entries = vec![
+            modified_at("older", "2026-01-01", false, 5_000),
+            modified_at("newer", "2026-06-01", false, 5_000),
+        ];
+        let picked = pick([("p1", "One", entries.as_slice())], &[], 10);
+        assert_eq!(picked[0].session_id, "newer");
     }
 
     #[test]

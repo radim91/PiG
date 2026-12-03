@@ -544,7 +544,11 @@ impl Ui {
             })
             .collect();
 
-        let running: Vec<String> = {
+        // Both kinds of running chat. `background` holds the ones detached
+        // when the user walked away; the chat being watched right now is not
+        // among them, and marking only the former left the live chat — the
+        // one most obviously in progress — with no indicator at all.
+        let mut running: Vec<String> = {
             let background = self.background.borrow();
             projects
                 .iter()
@@ -552,6 +556,26 @@ impl Ui {
                 .map(str::to_owned)
                 .collect()
         };
+        for (project_id, name, entries) in &scanned {
+            let Some(session) = self.sessions.get(project_id) else {
+                continue;
+            };
+            if !session.is_running() {
+                continue;
+            }
+            // Match on the open session file: a project's live chat is
+            // whichever one its child is currently on.
+            let open = session.session_path.borrow().clone();
+            if let Some(id) = open
+                .and_then(|path| entries.iter().find(|e| e.path == path).cloned())
+                .map(|e| e.session_id)
+            {
+                tracing::trace!(project = name, session = %id, "live chat is running");
+                running.push(id);
+            }
+        }
+        running.sort();
+        running.dedup();
         let running: Vec<&str> = running.iter().map(String::as_str).collect();
 
         let recent = recent::pick(
@@ -3093,6 +3117,40 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     read.is_ok(),
                     read.as_ref().map(|v| v.len()).unwrap_or(0)
                 );
+                {
+                    // The live chat must be in Recent and marked while it
+                    // runs: it was previously missing from both, because the
+                    // list ordered by creation time and the marker counted
+                    // only detached runs.
+                    let session = ui.sessions.get_or_create(&project.id);
+                    let open = session.session_path.borrow().clone();
+                    let listed = ui
+                        .chats
+                        .borrow()
+                        .entries
+                        .iter()
+                        .find(|e| Some(&e.path) == open.as_ref())
+                        .map(|e| e.session_id.clone());
+                    let in_recent = listed
+                        .as_ref()
+                        .map(|id| ui.recent.borrow().iter().any(|c| &c.session_id == id));
+
+                    session.apply(&pi_client::rpc::Event::AgentStart);
+                    ui.refresh_recent();
+                    let marked = listed.as_ref().map(|id| {
+                        ui.recent
+                            .borrow()
+                            .iter()
+                            .any(|c| &c.session_id == id && c.running)
+                    });
+                    session.apply(&pi_client::rpc::Event::AgentSettled { aborted: false });
+                    ui.refresh_recent();
+
+                    eprintln!(
+                        "SELFTEST: live chat listed={:?} in_recent={in_recent:?} marked_running={marked:?}",
+                        listed.is_some()
+                    );
+                }
                 for id in ["llamacpp-inkling", "einfra", "nonexistent-xyz"] {
                     let used = ui.provider_references(id);
                     eprintln!(
@@ -4232,8 +4290,13 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // `agent_end` is not idle; only `agent_settled` is.
             if event.is_settled() {
                 ui.state.borrow_mut().set_running(&project_id, false);
+                // The Recent section marks running chats, so it has to be
+                // told when one starts or stops. Without this the marker only
+                // appeared once something else happened to rebuild the list.
+                ui.refresh_recent();
             } else if matches!(*event, pi_client::rpc::Event::AgentStart) {
                 ui.state.borrow_mut().set_running(&project_id, true);
+                ui.refresh_recent();
             }
 
             // Automatic compaction happens without PiG asking, so the events
