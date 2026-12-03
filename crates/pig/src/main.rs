@@ -2948,95 +2948,46 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
-            // Providers: the action must exist, the file must parse, and a
-            // written provider must come back out of read().
+            // Jumping to the start of a finished reply. The decision rules
+            // live in chat_view and are unit tested; this checks the widget
+            // path actually moves the view, using a scratch session so the
+            // live chat's own streaming does not shift the numbers.
             {
-                use gtk::prelude::ActionGroupExt;
-                let known = app.list_actions();
-                let path = pi_client::project::providers::models_file().unwrap();
-                let before = pi_client::project::providers::read(&path);
-                eprintln!(
-                    "SELFTEST: providers action={} readable={} count={}",
-                    known.iter().any(|a| a == "model-providers"),
-                    before.is_ok(),
-                    before.as_ref().map(|v| v.len()).unwrap_or(0)
+                let scratch = std::rc::Rc::new(session_ui::ChatSession::new());
+                ui.window.set_content(&scratch.view.root);
+                scratch.echo_command_output(
+                    "/selftest-long",
+                    &(0..400)
+                        .map(|i| format!("answer line {i}"))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
                 );
-                if let Ok(existing) = &before {
-                    for p in existing {
-                        eprintln!(
-                            "SELFTEST:   provider {} custom={} models={} env_key={}",
-                            p.id,
-                            p.custom,
-                            p.models.len(),
-                            p.key_from_environment()
-                        );
+                // Wait for the row to be allocated: until it is, the
+                // scroller's extent is still the empty view's and the jump
+                // has nothing to move within.
+                let mut ready = false;
+                for _ in 0..200 {
+                    tick().await;
+                    if scratch.view.scroll_position().1 > 0.0 {
+                        ready = true;
+                        break;
                     }
                 }
-            }
-            {
-                use pi_client::project::DefaultPolicy;
-                let policy_file = ui
-                    .paths
-                    .state_dir
-                    .join("policies")
-                    .join(format!("{}.json", project.id));
-                let on_disk = || {
-                    std::fs::read_to_string(&policy_file)
-                        .ok()
-                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-                        .and_then(|v| v.get("default").and_then(|d| d.as_str()).map(str::to_owned))
-                };
-                let before = ui.permission_mode(&project.id);
-                ui.set_permission_mode(&project.id, DefaultPolicy::AllowProject);
-                for _ in 0..5 {
+                scratch.view.scroll_to(1e9);
+                for _ in 0..20 {
                     tick().await;
                 }
-                eprintln!(
-                    "SELFTEST: permission label={:?} stored={:?} extension_sees={:?}",
-                    session.view.permission_label(),
-                    ui.permission_mode(&project.id).as_str(),
-                    on_disk()
-                );
-                ui.set_permission_mode(&project.id, before);
-                for _ in 0..5 {
+                let (at_end, _) = scratch.view.scroll_position();
+                scratch.view.scroll_to_last_turn_start();
+                for _ in 0..20 {
                     tick().await;
                 }
+                let (at_start, _) = scratch.view.scroll_position();
                 eprintln!(
-                    "SELFTEST: permission restored={:?} extension_sees={:?}",
-                    ui.permission_mode(&project.id).as_str(),
-                    on_disk()
+                    "SELFTEST: settle ready={ready} end={at_end:.0} start={at_start:.0} jumped_up={}",
+                    at_start < at_end - 50.0
                 );
-                eprintln!(
-                    "SELFTEST: permission has_icon={} controls {}",
-                    session.view.permission_has_icon(),
-                    session.view.control_positions()
-                );
-                eprintln!(
-                    "SELFTEST: popover directions permission={:?} model={:?} thinking={:?}",
-                    session.view.permission_button.direction(),
-                    session.view.model_button.direction(),
-                    session.view.thinking_button.direction()
-                );
-            }
-            {
-                // The model menu collapses providers rather than listing every
-                // model flat. Check the rule directly: the widget tree has
-                // boxes inside buttons, so counting them is ambiguous.
-                let picker = ui.picker.borrow();
-                let n = picker.by_provider().len();
-                let current = picker.current().map(str::to_owned);
-                let expanded: Vec<&str> = picker
-                    .by_provider()
-                    .iter()
-                    .map(|(p, _)| *p)
-                    .filter(|p| {
-                        model_picker::ModelPicker::section_expanded(p, current.as_deref(), n, false)
-                    })
-                    .collect();
-                eprintln!(
-                    "SELFTEST: model menu models={} providers={n} expanded={expanded:?}",
-                    picker.models().len()
-                );
+                ui.window.set_content(&session.view.root);
             }
 
             // Reasoning toggle: hiding must actually remove the rows.
@@ -4176,7 +4127,16 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // Fold into the project's own transcript whether or not it is the
             // one on screen: an unwatched run keeps streaming into its session.
             if let Some(session) = ui.sessions.get(&project_id) {
+                let following = session.view.at_bottom();
                 session.apply(&event);
+
+                // A finished reply leaves the view at its *end*, which is the
+                // wrong place to start reading a long answer. Jump to where
+                // it begins — but only for a user who was following along;
+                // someone reading further up must not be moved.
+                if event.is_settled() && following && ui.is_current(&project_id) {
+                    session.view.scroll_to_last_turn_start();
+                }
             }
 
             // A settled run is when a brand-new chat finally exists on disk

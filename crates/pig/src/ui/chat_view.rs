@@ -79,6 +79,20 @@ fn is_at_bottom(value: f64, upper: f64, page_size: f64) -> bool {
     upper - page_size - value <= SCROLL_BUTTON_THRESHOLD
 }
 
+/// Whether a deferred scroll should keep chasing the bottom.
+///
+/// Separated from the widget so the rule can be tested without a display.
+///
+/// `last_set` is where the previous pass left the view, and the comparison is
+/// against *that*, not against the bottom. Comparing to the bottom made the
+/// retry cancel itself: content added since the last pass reads as a gap by
+/// that measure, and a block arriving in one piece — a collapsed reasoning
+/// row is 72px — aborted the very scroll meant to follow it, which is why
+/// following stopped as soon as the model started thinking.
+fn user_moved_away(value: f64, last_set: f64) -> bool {
+    !last_set.is_nan() && (value - last_set).abs() > SCROLL_BUTTON_THRESHOLD
+}
+
 /// How far from the bottom the transcript must be before the jump-to-bottom
 /// button appears, in pixels.
 ///
@@ -957,6 +971,13 @@ impl ChatView {
 
     /// Apply one incremental change from the conversation model.
     pub fn apply(&self, conversation: &Conversation, change: &Change) {
+        // Sampled *before* the change: adding a row grows the extent, so
+        // asking afterwards reports the new content as a gap and concludes
+        // the user has scrolled away. Measured: the first reasoning block
+        // added 72px at once, past the tolerance, and following stopped for
+        // the rest of the reply.
+        let was_following = self.at_bottom();
+
         match change {
             Change::None => return,
             Change::Reset => self.rebuild(conversation),
@@ -977,13 +998,13 @@ impl ChatView {
         // reply while it was still being written: every delta yanked the view
         // down again. A reset is the exception — a different chat opens at
         // its end, wherever the previous one was scrolled to.
-        if matches!(change, Change::Reset) || self.at_bottom() {
+        if matches!(change, Change::Reset) || was_following {
             self.scroll_to_bottom();
         }
     }
 
     /// Whether the transcript is scrolled to (or very near) its end.
-    fn at_bottom(&self) -> bool {
+    pub fn at_bottom(&self) -> bool {
         let adj = self.scroller.vadjustment();
         is_at_bottom(adj.value(), adj.upper(), adj.page_size())
     }
@@ -1109,6 +1130,39 @@ impl ChatView {
         (adj.value(), adj.upper() - adj.page_size())
     }
 
+    /// Bring the top of the last turn into view.
+    ///
+    /// Used when a reply finishes: following the output leaves the view at
+    /// the *end* of a long answer, which is the wrong place to start reading
+    /// it. Does nothing when the turn already fits on screen, so a short
+    /// reply is not pushed around for no reason.
+    pub fn scroll_to_last_turn_start(&self) {
+        let Some(row) = self.rows.borrow().last().cloned() else {
+            return;
+        };
+        let adj = self.scroller.vadjustment();
+        let list = self.list.clone();
+
+        // Deferred for the same reason as scroll_to_bottom: the row has no
+        // allocation until the next layout pass.
+        //
+        // Measured against the list rather than the viewport, because the
+        // list is the scrolled content: a row's y there *is* its scroll
+        // offset, whereas against the viewport it is only where the row
+        // currently happens to sit on screen.
+        glib::idle_add_local_once(move || {
+            let Some(bounds) = row.compute_bounds(&list) else {
+                return;
+            };
+            // Already fits: leave the view where it is rather than pushing a
+            // short reply around.
+            if (bounds.height() as f64) <= adj.page_size() {
+                return;
+            }
+            adj.set_value((bounds.y() as f64).clamp(adj.lower(), adj.upper() - adj.page_size()));
+        });
+    }
+
     fn scroll_to_bottom(&self) {
         // Defer: the new row has no allocation until the next layout pass, so
         // scrolling now would land short of the true bottom.
@@ -1124,16 +1178,23 @@ impl ChatView {
         //
         // The retry also has to let go: if the user scrolls up while it is
         // still running, continuing would drag them straight back down.
+        //
+        // "Scrolled away" is judged against where this scroll left the view,
+        // not against the bottom. Comparing to the bottom made the retry
+        // abandon itself: content added since the last pass is a gap by that
+        // measure, so a block arriving in one piece — a collapsed reasoning
+        // row is 72px — cancelled the very scroll meant to follow it.
         let adj = self.scroller.vadjustment();
         let attempts = std::cell::Cell::new(0u8);
+        let last_set = std::cell::Cell::new(f64::NAN);
         glib::idle_add_local(move || {
             let target = adj.upper() - adj.page_size();
-            if target - adj.value() > SCROLL_BUTTON_THRESHOLD {
-                // Moved away deliberately between passes: stop chasing.
+            if user_moved_away(adj.value(), last_set.get()) {
                 return glib::ControlFlow::Break;
             }
             let settled = (adj.value() - target).abs() < 1.0;
             adj.set_value(target);
+            last_set.set(adj.value());
             attempts.set(attempts.get() + 1);
             if settled || attempts.get() >= 4 {
                 glib::ControlFlow::Break
@@ -1644,6 +1705,33 @@ fn monospace_block(text: &str) -> gtk::Widget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_retry_never_thinks_the_user_moved() {
+        // The first pass has nothing to compare against.
+        assert!(!user_moved_away(0.0, f64::NAN));
+        assert!(!user_moved_away(9999.0, f64::NAN));
+    }
+
+    #[test]
+    fn content_arriving_between_passes_does_not_cancel_the_scroll() {
+        // The bug this exists for: a collapsed reasoning row appears in one
+        // piece (72px measured), and judging against the bottom read that as
+        // the user scrolling away. Judged against where the last pass left
+        // the view, it is no movement at all.
+        assert!(!user_moved_away(1391.0, 1391.0));
+        assert!(!user_moved_away(1391.0 + SCROLL_BUTTON_THRESHOLD, 1391.0));
+    }
+
+    #[test]
+    fn scrolling_away_between_passes_cancels_the_scroll() {
+        // Otherwise the retry drags a reader back down mid-pass.
+        assert!(user_moved_away(0.0, 1391.0));
+        assert!(user_moved_away(
+            1391.0 - SCROLL_BUTTON_THRESHOLD - 1.0,
+            1391.0
+        ));
+    }
 
     #[test]
     fn a_view_with_nothing_to_scroll_is_at_the_bottom() {

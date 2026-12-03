@@ -453,6 +453,25 @@ sidebar_scroll = 0
   messages is stated rather than silently dropped. `rows` is the visible tail, so
   conversation indices must be offset by `first_row` before indexing it.
 
+  Two rules govern following, and both are free functions so they can be tested
+  without a display — a self-test driving the real widget proved unreliable here,
+  because a live session keeps streaming and the scroll extent moves between samples.
+
+  `is_at_bottom` is sampled **before** a change is applied. Adding a row grows the
+  extent, so asking afterwards reports the new content as a gap and concludes the user
+  scrolled away.
+
+  `user_moved_away` governs the deferred retry, and compares against where the previous
+  pass left the view rather than against the bottom. Comparing to the bottom made the
+  retry cancel itself: a collapsed reasoning row appears in one piece (72px measured),
+  which reads as a gap past the tolerance — so following stopped the moment the model
+  started thinking, for the rest of the reply.
+
+  When a reply settles and the user was following, the view jumps to the **start** of
+  that turn (`scroll_to_last_turn_start`): following leaves it at the end of a long
+  answer, which is the wrong place to begin reading. A turn that already fits on screen
+  is left alone.
+
   Streaming output follows the view **only when it is already at the bottom**
   (`is_at_bottom`). Scrolling unconditionally made it impossible to read back over a
   reply while it was still being written — every delta yanked the view down. The
