@@ -128,6 +128,9 @@ impl Ui {
             self.connect_composer(project_id, &session);
         }
         self.window.set_content(&session.view.root);
+        // The approval mode is per project and needs no child, so it is set
+        // up here rather than waiting for the connection.
+        self.refresh_permission_control(project_id);
         session.view.focus_input();
     }
 
@@ -1764,6 +1767,134 @@ impl Ui {
         }
     }
 
+    /// The approval mode a project is currently using.
+    fn permission_mode(&self, project_id: &str) -> pi_client::project::DefaultPolicy {
+        pi_client::project::ProjectRegistry::load(&self.paths.projects_file())
+            .ok()
+            .and_then(|r| r.get(project_id).cloned())
+            .and_then(|p| p.permission_policy)
+            .and_then(|p| p.default)
+            .unwrap_or_else(|| permissions::inherited_default(&self.permission_default))
+    }
+
+    /// Change how a project approves tool calls.
+    ///
+    /// Written to `projects.toml` and re-synced to the policy file the
+    /// extension reads. The extension re-reads that file on every call, so
+    /// the change applies to the run already in progress — no restart, and no
+    /// dialog for the calls that follow.
+    fn set_permission_mode(&self, project_id: &str, mode: pi_client::project::DefaultPolicy) {
+        let registry_file = self.paths.projects_file();
+        let mut registry = match pi_client::project::ProjectRegistry::load(&registry_file) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read project registry to set the mode");
+                return;
+            }
+        };
+        let Some(project) = registry.get_mut(project_id) else {
+            tracing::error!(project_id, "no such project when setting the mode");
+            return;
+        };
+        project
+            .permission_policy
+            .get_or_insert_with(Default::default)
+            .default = Some(mode);
+
+        let project = project.clone();
+        if let Err(e) = registry.save(&registry_file) {
+            tracing::error!(error = %e, "failed to persist the permission mode");
+            self.window.present(&Presentation::Toast {
+                message: format!("Could not save the permission mode: {e}"),
+            });
+            return;
+        }
+
+        let inherited = permissions::inherited_default(&self.permission_default);
+        if let Err(e) = permissions::write_policy(&self.paths, &project, inherited) {
+            // The registry says one thing and the extension still reads the
+            // old file: say so rather than leaving the control lying.
+            tracing::error!(error = %e, "failed to re-sync policy to the extension");
+            self.window.present(&Presentation::Toast {
+                message: format!("Mode saved, but the agent still has the old one: {e}"),
+            });
+            return;
+        }
+
+        tracing::info!(project_id, mode = mode.as_str(), "permission mode changed");
+        self.refresh_permission_control(project_id);
+    }
+
+    /// Rebuild the composer's permission control from the stored mode.
+    fn refresh_permission_control(&self, project_id: &str) {
+        if !self.is_current(project_id) {
+            return;
+        }
+        let mode = self.permission_mode(project_id);
+        let session = self.sessions.get_or_create(project_id);
+        session.view.permission_button.set_label(mode.label());
+        session
+            .view
+            .permission_button
+            .set_tooltip_text(Some(mode.description()));
+        session
+            .view
+            .permission_button
+            .set_popover(Some(&self.permission_menu(project_id, mode)));
+    }
+
+    /// The approval-mode menu.
+    fn permission_menu(
+        &self,
+        project_id: &str,
+        current: pi_client::project::DefaultPolicy,
+    ) -> gtk::Popover {
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for mode in pi_client::project::DefaultPolicy::ALL {
+            let row = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .build();
+            row.append(
+                &gtk::Label::builder()
+                    .label(mode.label())
+                    .xalign(0.0)
+                    .css_classes(["heading", "caption"])
+                    .build(),
+            );
+            row.append(
+                &gtk::Label::builder()
+                    .label(mode.description())
+                    .xalign(0.0)
+                    .css_classes(["dim-label", "caption"])
+                    .build(),
+            );
+
+            let button = gtk::Button::builder()
+                .child(&row)
+                .halign(gtk::Align::Fill)
+                .css_classes(if mode == current {
+                    vec!["flat", "suggested-action"]
+                } else {
+                    vec!["flat"]
+                })
+                .build();
+
+            let ui = self.clone();
+            let id = project_id.to_string();
+            button.connect_clicked(move |b| {
+                if let Some(popover) = b
+                    .ancestor(gtk::Popover::static_type())
+                    .and_downcast::<gtk::Popover>()
+                {
+                    popover.popdown();
+                }
+                ui.set_permission_mode(&id, mode);
+            });
+            list.append(&button);
+        }
+        gtk::Popover::builder().child(&list).build()
+    }
+
     /// Persist which chat a project was last viewing, keyed by project id so a
     /// rename or move does not orphan the entry.
     fn remember_chat(&self, project_id: &str, session_id: Option<&str>) {
@@ -2669,6 +2800,50 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            {
+                use pi_client::project::DefaultPolicy;
+                let policy_file = ui
+                    .paths
+                    .state_dir
+                    .join("policies")
+                    .join(format!("{}.json", project.id));
+                let on_disk = || {
+                    std::fs::read_to_string(&policy_file)
+                        .ok()
+                        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                        .and_then(|v| v.get("default").and_then(|d| d.as_str()).map(str::to_owned))
+                };
+                let before = ui.permission_mode(&project.id);
+                ui.set_permission_mode(&project.id, DefaultPolicy::AllowProject);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: permission label={:?} stored={:?} extension_sees={:?}",
+                    session
+                        .view
+                        .permission_button
+                        .label()
+                        .map(|s| s.to_string()),
+                    ui.permission_mode(&project.id).as_str(),
+                    on_disk()
+                );
+                ui.set_permission_mode(&project.id, before);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: permission restored={:?} extension_sees={:?}",
+                    ui.permission_mode(&project.id).as_str(),
+                    on_disk()
+                );
+                eprintln!(
+                    "SELFTEST: popover directions permission={:?} model={:?} thinking={:?}",
+                    session.view.permission_button.direction(),
+                    session.view.model_button.direction(),
+                    session.view.thinking_button.direction()
+                );
+            }
             {
                 // The model menu collapses providers rather than listing every
                 // model flat. Check the rule directly: the widget tree has

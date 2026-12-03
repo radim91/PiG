@@ -207,6 +207,16 @@ enforces anything itself.
   `projects.toml` (for `project` lifetime) or kept in-memory only (for `once`/`session`),
   then re-synced to the extension.
 
+The composer carries the approval mode as a control of its own (Ask / Auto / Deny),
+because reaching it only through the dialogs meant a long run was a stream of popups.
+Changing it writes `projects.toml` and re-syncs the policy file; the extension re-reads
+that file on every call, so the new mode applies to the run already in progress rather
+than at the next spawn.
+
+All three composer menus open upwards (`ArrowType::Up`). They sit at the bottom of the
+window, where GTK's automatic placement flips them above or below depending on the space
+left, and a menu that moves between clicks is hard to aim at.
+
 #### Policy shape
 
 Granularity: per tool name plus an optional match pattern against the tool's `input`

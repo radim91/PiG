@@ -104,6 +104,8 @@ pub struct ChatView {
     /// Model and reasoning controls, under the composer.
     pub model_button: gtk::MenuButton,
     pub thinking_button: gtk::MenuButton,
+    /// Chooses how tool calls are approved.
+    pub permission_button: gtk::MenuButton,
     status: gtk::Label,
     /// Slash-command completions, anchored under the composer.
     command_popover: gtk::Popover,
@@ -225,11 +227,17 @@ impl ChatView {
 
         // Model and reasoning controls live inside the card on the left: they
         // describe what you are about to send.
+        //
+        // All three open upwards. The controls sit at the bottom of the
+        // window, so GTK's automatic placement flips them above or below
+        // depending on the space left, and a menu that moves between clicks
+        // is hard to aim at.
         let model_button = gtk::MenuButton::builder()
             .label("Model")
             .tooltip_text("Switch model")
             .visible(false)
             .valign(gtk::Align::Center)
+            .direction(gtk::ArrowType::Up)
             .css_classes(["flat"])
             .build();
         let thinking_button = gtk::MenuButton::builder()
@@ -237,6 +245,17 @@ impl ChatView {
             .tooltip_text("Reasoning effort")
             .visible(false)
             .valign(gtk::Align::Center)
+            .direction(gtk::ArrowType::Up)
+            .css_classes(["flat"])
+            .build();
+
+        // How tool calls are approved. Previously only reachable by answering
+        // each dialog, which meant a long run was a stream of popups.
+        let permission_button = gtk::MenuButton::builder()
+            .label("Ask")
+            .tooltip_text("How tool calls are approved")
+            .valign(gtk::Align::Center)
+            .direction(gtk::ArrowType::Up)
             .css_classes(["flat"])
             .build();
 
@@ -270,6 +289,7 @@ impl ChatView {
             .build();
         controls.append(&attach_button);
         controls.append(&controls_spacer);
+        controls.append(&permission_button);
         controls.append(&model_button);
         controls.append(&thinking_button);
         controls.append(&stop_tool_button);
@@ -405,6 +425,7 @@ impl ChatView {
             attachments_box,
             model_button,
             thinking_button,
+            permission_button,
             status,
             command_popover,
             command_list,

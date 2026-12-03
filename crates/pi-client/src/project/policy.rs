@@ -51,6 +51,31 @@ impl DefaultPolicy {
             DefaultPolicy::Deny => "deny",
         }
     }
+
+    /// Short label for the composer's permission control.
+    pub fn label(self) -> &'static str {
+        match self {
+            DefaultPolicy::Ask => "Ask",
+            DefaultPolicy::AllowProject => "Auto",
+            DefaultPolicy::Deny => "Deny",
+        }
+    }
+
+    /// What the mode does, for a tooltip or a menu subtitle.
+    pub fn description(self) -> &'static str {
+        match self {
+            DefaultPolicy::Ask => "Ask before each tool call",
+            DefaultPolicy::AllowProject => "Run tool calls without asking",
+            DefaultPolicy::Deny => "Refuse tool calls not allowed by a rule",
+        }
+    }
+
+    /// Every mode, in the order the control offers them.
+    pub const ALL: [DefaultPolicy; 3] = [
+        DefaultPolicy::Ask,
+        DefaultPolicy::AllowProject,
+        DefaultPolicy::Deny,
+    ];
 }
 
 /// How long a decision made in a live dialog lasts.
@@ -368,6 +393,27 @@ pub fn glob_match(pattern: &str, subject: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_mode_round_trips_through_its_wire_name() {
+        // The composer writes `as_str` into the policy document and the
+        // extension parses it back; a mismatch would silently fall back to
+        // `ask` and make the Auto mode look broken.
+        for mode in DefaultPolicy::ALL {
+            assert_eq!(DefaultPolicy::parse(mode.as_str()), Some(mode));
+        }
+    }
+
+    #[test]
+    fn every_mode_is_labelled() {
+        for mode in DefaultPolicy::ALL {
+            assert!(!mode.label().is_empty());
+            assert!(!mode.description().is_empty());
+        }
+        // The one people will look for by name.
+        assert_eq!(DefaultPolicy::AllowProject.label(), "Auto");
+    }
+
     use serde_json::json;
 
     fn bash(cmd: &str) -> Value {
