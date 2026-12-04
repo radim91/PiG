@@ -407,33 +407,6 @@ impl MainWindow {
         self.details_revealer.height()
     }
 
-    /// Height of the Git section specifically.
-    pub fn details_git_height(&self) -> i32 {
-        let mut child = self.details_content.first_child();
-        let mut seen_git = false;
-        while let Some(c) = child {
-            let mut labels = Vec::new();
-            fn walk(w: &gtk::Widget, out: &mut Vec<String>) {
-                if let Some(l) = w.downcast_ref::<gtk::Label>() {
-                    out.push(l.text().to_string());
-                }
-                let mut c = w.first_child();
-                while let Some(child) = c {
-                    walk(&child, out);
-                    c = child.next_sibling();
-                }
-            }
-            walk(&c, &mut labels);
-            if labels.first().map(String::as_str) == Some("Git") {
-                seen_git = true;
-                return c.height();
-            }
-            child = c.next_sibling();
-        }
-        let _ = seen_git;
-        -1
-    }
-
     /// Replace the details panel contents.
     ///
     /// Everything here is context rather than conversation: token usage now,
@@ -475,7 +448,6 @@ impl MainWindow {
         usage: Option<&crate::usage::UsageSummary>,
         mcp: &[pi_client::project::McpServer],
         bridge: Option<gtk::Widget>,
-        git: Option<gtk::Widget>,
     ) {
         while let Some(child) = self.details_content.first_child() {
             self.details_content.remove(&child);
@@ -603,16 +575,16 @@ impl MainWindow {
         // Above usage: it is a control, and controls are what the panel is
         // opened for; statistics are read on the way past.
 
-        // Last, and in this order. Usage is the thing read in passing while
-        // working, so it goes first; the bridge is set up once and then
-        // ignored; git is a block of controls wanted only when the user has
-        // deliberately come looking for it, and at the top it pushed the
-        // statistics off the first screenful.
+        // Usage first: it is what gets read in passing while working. The
+        // bridge is set up once and then ignored, so it goes last.
+        //
+        // Git is deliberately **not** here. Managing a repository is a task
+        // of its own — Builder and gitg exist for it — and the panel is
+        // context rather than controls. What the agent changed during a run
+        // is reported in the transcript instead, where it belongs: it is an
+        // event, not a standing piece of state.
         if let Some(bridge) = bridge {
             self.details_content.append(&bridge);
-        }
-        if let Some(git) = git {
-            self.details_content.append(&git);
         }
     }
 

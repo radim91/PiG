@@ -1801,6 +1801,33 @@ fn block_widget(block: &Block) -> gtk::Widget {
         // lists and emphasis unreadable.
         Block::Text(text) => markdown_widget(text),
 
+        // Collapsed: the count answers the question most of the time, and
+        // the list is as long as the run was busy. Deliberately a list, not
+        // a diff — reading a diff is a task for a tool built for it.
+        Block::FileChanges(files) => {
+            let list = gtk::Box::builder()
+                .orientation(gtk::Orientation::Vertical)
+                .spacing(2)
+                .build();
+            for file in files {
+                let row = gtk::Label::builder()
+                    .label(format!("{}  \u{2014}  {}", file.path, file.kind))
+                    .xalign(0.0)
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .selectable(true)
+                    .css_classes(["caption", "monospace"])
+                    .build();
+                list.append(&row);
+            }
+            let title = format!(
+                "Agent changed {} {}",
+                files.len(),
+                if files.len() == 1 { "file" } else { "files" }
+            );
+            boxed_list(&expander(&title, &list, false)).upcast()
+        }
+
         // Reasoning is collapsed by default: it is context, not the answer.
         // Reasoning is hidden entirely when the user turns it off, rather
         // than collapsed: a collapsed row is still a row, and a transcript

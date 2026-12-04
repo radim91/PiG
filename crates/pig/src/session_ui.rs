@@ -136,6 +136,19 @@ impl ChatSession {
         self.view.apply(&self.conversation.borrow(), &change);
     }
 
+    /// Show what the agent changed during the run that just settled.
+    pub fn echo_file_changes(&self, touched: &[crate::agent_changes::Touched]) {
+        let files = touched
+            .iter()
+            .map(|t| crate::conversation::ChangedFile {
+                path: t.path.clone(),
+                kind: crate::agent_changes::describe(t).to_string(),
+            })
+            .collect();
+        let change = self.conversation.borrow_mut().push_file_changes(files);
+        self.view.apply(&self.conversation.borrow(), &change);
+    }
+
     /// Replace the transcript, e.g. after switching chats.
     /// Redraw the transcript from the model it already holds.
     ///

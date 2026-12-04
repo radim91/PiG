@@ -733,49 +733,33 @@ strip.
   `stop()` awaits the listener's release. Signalling alone leaves the port bound for a
   moment, and changing exposure re-binds the same port immediately — measured as
   `EADDRINUSE`, and covered by a test that fails when the await is removed.
-- **Git**: branch and tracking state, changed files with staging, commit, fetch, pull
-  and push, in the details panel (`pi-client`'s `git/`, `ui/git_panel.rs`,
-  `git_actions.rs`).
+- **Agent file changes**: when a run settles, a collapsed row in the transcript names
+  the files it touched (`agent_changes.rs`, `pi-client`'s `git/`).
 
-  Driven through the `git` **binary**, not `git2`/`gix`. The library would be a large
-  dependency for a handful of commands, and — more to the point — credentials, SSH
-  agent, signing keys, hooks and `includeIf` are all things real `git` already honours
-  and a library would have to be taught one at a time. `git status --porcelain=v2
-  --branch` is the documented machine-readable format and measured at 4ms on this
-  repository.
+  **Not a git panel.** Managing a repository is a task of its own, with applications
+  built for it; a chat client offering commit, push and `pull --rebase` beside a token
+  counter is two applications in one window, and a destructive button in a place meant
+  for reading. What belongs here is feedback about the run — the same kind of thing as
+  the token counter — and that is an *event*, so it goes in the transcript rather than
+  into standing state in a panel.
 
-  `GIT_TERMINAL_PROMPT=0` on every call: a terminal prompt from a GUI child hangs
-  forever with nobody to answer it, so a credential helper needing input fails visibly
-  instead. Network operations are deliberately not time-bounded — a fetch over a slow
-  link is not a failure.
+  Answered by comparing a working-tree snapshot taken at `agent_start` against one
+  taken when the run settles. That is what makes it "what this run touched" rather than
+  "what is uncommitted", which would fold the user's own work into a list headed
+  *Agent changed*. Measured: a file the user had edited before the run appears in both
+  snapshots and is correctly left out.
 
-  Pull is `--rebase`: a merge commit created by a button the user pressed without being
-  asked how to integrate is a decision made for them, and an awkward one to undo. Push
-  sets an upstream when the branch has none, since git otherwise refuses a first push
-  with advice to act on elsewhere.
+  Deliberately **under-reports**: a file already modified before the run and still
+  modified after is not listed, since nothing about its status changed and claiming the
+  agent touched it would be a guess. Over-reporting is the one way this could mislead.
 
-  Commit messages go through a file in `.git`, not `-m`, so a multi-line message
-  survives unescaped. In `.git` rather than a shared temp directory: concurrent commits
-  sharing one pid-named temp file failed erratically in tests, and the file holds the
-  user's prose meanwhile.
+  A list, not a diff — reading a diff is a task for a tool built for it. No row at all
+  when nothing changed, rather than "0 files" after every answer to a question.
 
-  Conflicts block a commit before git is asked. Committing over conflict markers
-  records them, which is hard to notice and expensive to undo; the button says which of
-  the three blockers applies. Rules like that live in `git_actions.rs` as free
-  functions, so the part that can be wrong in a damaging way is testable without a
-  display.
-
-  The changed-file list lives in a **popover**, behind a button summarising it ("7
-  changed files, 2 staged"); the panel itself carries only the branch row, that button,
-  the commit message and the buttons. Inline, the list is as long as the working tree
-  is dirty, and the panel is a fixed-width sidebar shared with usage, MCP and the
-  bridge — a hundred changed files would push all of it off screen. The popover is also
-  wider than the sidebar, so paths are not ellipsised.
-
-  A directory that is not a repository shows **no section at all**, rather than an
-  empty one: most directories are not repositories and a permanent "no git here" is
-  noise. Status is refreshed when a project is opened, a chat is switched, and a run
-  settles — the moment the working tree has most likely just changed.
+  Status comes from `git status --porcelain=v2`, run through the `git` binary rather
+  than `git2`/`gix`: credentials, SSH agent, signing keys, hooks and `includeIf` are
+  things real git already honours. `GIT_TERMINAL_PROMPT=0`, since a prompt from a GUI
+  child hangs with nobody to answer it. 4ms on this repository.
 
 - **Token usage statistics**: per chat and per project, from `get_session_stats` and message usage.
 - **Compaction**: manual `compact` plus a `set_auto_compaction` toggle, paired with the

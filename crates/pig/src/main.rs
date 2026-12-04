@@ -3,6 +3,7 @@
 //! PiG never reimplements the agent: it drives real `pi` processes over RPC mode
 //! and renders real Pi sessions.
 
+mod agent_changes;
 mod app_state;
 mod attachment;
 mod background_runs;
@@ -15,7 +16,6 @@ mod conversation;
 mod edit_summary;
 mod export;
 mod file_complete;
-mod git_actions;
 mod highlight;
 mod logging;
 mod long_text;
@@ -95,6 +95,8 @@ struct Ui {
     /// cheap (124 entries in 0.4ms in this repository) but not free, and it
     /// touches the filesystem on the UI thread.
     project_files: Rc<RefCell<std::collections::HashMap<String, Vec<file_complete::Candidate>>>>,
+    /// Working-tree snapshot taken when each project's run started.
+    tree_before: Rc<RefCell<std::collections::HashMap<String, agent_changes::Snapshot>>>,
     /// Tokio handle, for the bridge's server tasks.
     runtime: Rc<RuntimeHandle>,
     /// The phone bridge, when running, and what the panel shows about it.
@@ -102,8 +104,6 @@ struct Ui {
     /// Read-only by construction: `Mirror` has no command channel, so the
     /// phone can watch and nothing else.
     bridge: Rc<RefCell<BridgeState>>,
-    /// Git state per project, as last refreshed.
-    git: Rc<RefCell<std::collections::HashMap<String, ui::git_panel::GitUi>>>,
     /// Whether a finished run raises a desktop notification.
     notify_on_finish: Rc<bool>,
     /// Slash commands the connected project offers, from `get_commands`.
@@ -311,24 +311,12 @@ impl Ui {
         );
     }
 
-    /// The git section of the details panel, wired to its actions.
-    fn git_section(&self, project_id: &str) -> Option<gtk::Widget> {
-        let state = self
-            .git
-            .borrow()
-            .get(project_id)
-            .cloned()
-            .unwrap_or_default();
-
-        let ui = self.clone();
-        let id = project_id.to_string();
-        ui::git_panel::section(&state, move |action| {
-            ui.run_git_action(&id, action);
-        })
-    }
-
-    /// Re-read a project's git status and repaint the panel.
-    fn refresh_git(&self, project_id: &str) {
+    /// Record what the working tree looks like, to compare against later.
+    ///
+    /// Taken when a run starts, so the comparison reports what *this run*
+    /// touched rather than everything that happens to be uncommitted — which
+    /// would include the user's own work.
+    fn snapshot_tree(&self, project_id: &str) {
         let Some(project) = self.project(project_id) else {
             return;
         };
@@ -341,117 +329,46 @@ impl Ui {
             let status = runtime
                 .spawn(async move { pi_client::git::run::status(&path).await })
                 .await;
-
-            let next = match status {
-                Ok(Ok(status)) => ui::git_panel::GitUi::Repo(Box::new(status)),
-                // Not a repository is the ordinary case for most
-                // directories, not an error worth reporting.
-                Ok(Err(pi_client::git::run::GitError::NotARepository)) => {
-                    ui::git_panel::GitUi::NotARepository
-                }
-                Ok(Err(e)) => ui::git_panel::GitUi::Failed(e.to_string()),
-                Err(e) => ui::git_panel::GitUi::Failed(format!("git task failed: {e}")),
-            };
-
-            ui.git.borrow_mut().insert(id.clone(), next);
-            ui.refresh_details(&id);
+            // Not a repository is the ordinary case and not worth a word.
+            if let Ok(Ok(status)) = status {
+                ui.tree_before
+                    .borrow_mut()
+                    .insert(id, agent_changes::snapshot(&status));
+            }
         });
     }
 
-    /// Carry out a git action, then refresh.
-    fn run_git_action(&self, project_id: &str, action: ui::git_panel::GitAction) {
-        use ui::git_panel::GitAction;
-
+    /// Report in the transcript what the run changed, if anything.
+    fn report_tree_changes(&self, project_id: &str) {
+        let Some(before) = self.tree_before.borrow_mut().remove(project_id) else {
+            return;
+        };
         let Some(project) = self.project(project_id) else {
             return;
         };
-
-        // The panel is disabled while a command runs: two `git add` in
-        // flight at once would race the index lock, and git reports that as
-        // a failure the user did not cause.
-        let busy = match &action {
-            GitAction::Fetch => "Fetching\u{2026}",
-            GitAction::Pull => "Pulling\u{2026}",
-            GitAction::Push => "Pushing\u{2026}",
-            GitAction::Commit(_) => "Committing\u{2026}",
-            _ => "Working\u{2026}",
-        };
-
-        let unstaged: Vec<String> = match &action {
-            GitAction::StageAll => self
-                .git
-                .borrow()
-                .get(project_id)
-                .and_then(|s| match s {
-                    ui::git_panel::GitUi::Repo(status) => Some(
-                        status
-                            .entries
-                            .iter()
-                            .filter(|e| !e.is_staged())
-                            .map(|e| e.path.clone())
-                            .collect(),
-                    ),
-                    _ => None,
-                })
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-
-        self.git.borrow_mut().insert(
-            project_id.to_string(),
-            ui::git_panel::GitUi::Busy(busy.into()),
-        );
-        self.refresh_details(project_id);
-
         let ui = self.clone();
         let id = project_id.to_string();
         let path = project.path.clone();
         let runtime = self.runtime.clone();
 
         glib::spawn_future_local(async move {
-            let result = runtime
-                .spawn(async move {
-                    use pi_client::git::run;
-                    match action {
-                        GitAction::Stage(p) => run::stage(&path, &[p]).await.map(|_| String::new()),
-                        GitAction::Unstage(p) => {
-                            run::unstage(&path, &[p]).await.map(|_| String::new())
-                        }
-                        GitAction::StageAll => {
-                            run::stage(&path, &unstaged).await.map(|_| String::new())
-                        }
-                        GitAction::Commit(message) => run::commit(&path, &message).await,
-                        GitAction::Fetch => run::fetch(&path).await,
-                        GitAction::Pull => run::pull(&path).await,
-                        GitAction::Push => {
-                            // The branch and its upstream come from a fresh
-                            // status: a push needs both to know whether to
-                            // set one.
-                            let status = run::status(&path).await?;
-                            let branch = status.branch.name.clone().unwrap_or_default();
-                            run::push(&path, &branch, status.branch.upstream.is_some()).await
-                        }
-                    }
-                })
+            let status = runtime
+                .spawn(async move { pi_client::git::run::status(&path).await })
                 .await;
+            let Ok(Ok(status)) = status else {
+                return;
+            };
 
-            match result {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => {
-                    // git's own words: they name the file, branch or hook
-                    // that objected, which a paraphrase would lose.
-                    tracing::error!(error = %e, "git command failed");
-                    ui.window.present(&Presentation::Toast {
-                        message: e.to_string(),
-                    });
-                }
-                Err(e) => tracing::error!(error = %e, "git task failed"),
+            let touched = agent_changes::touched(&before, &agent_changes::snapshot(&status));
+            // Nothing changed means no row at all, rather than a line saying
+            // "0 files" after every answer to a question.
+            if touched.is_empty() {
+                return;
             }
 
-            // Refreshed whatever happened: a failed command may still have
-            // changed the index, and showing stale state after an error is
-            // how a user ends up committing something unexpected.
-            ui.refresh_git(&id);
+            if let Some(session) = ui.sessions.get(&id) {
+                session.echo_file_changes(&touched);
+            }
         });
     }
 
@@ -1111,14 +1028,11 @@ impl Ui {
         // project's rather than briefly showing its model as this one's.
         *self.picker.borrow_mut() = model_picker::ModelPicker::new();
 
-        // Git state is per repository, so the previous project's must not be
-        // shown while this one's is being read.
-        self.refresh_git(&project.id);
         if let Some(session) = self.sessions.get(&project.id) {
             session.view.hide_model_controls();
         }
         *self.usage.borrow_mut() = None;
-        self.window.set_details(None, &[], None, None);
+        self.window.set_details(None, &[], None);
 
         // The chat list comes from the session store and needs no child,
         // so it renders before the connection is up.
@@ -1387,7 +1301,6 @@ impl Ui {
         // The phone follows the chat on screen, so it has to be told the
         // moment that changes.
         self.mirror_chat(project_id, &entry.title);
-        self.refresh_git(project_id);
 
         let session = self.sessions.get_or_create(project_id);
         *session.session_path.borrow_mut() = Some(entry.path.clone());
@@ -1520,7 +1433,7 @@ impl Ui {
                     session.view.hide_model_controls();
                 }
                 *self.usage.borrow_mut() = None;
-                self.window.set_details(None, &[], None, None);
+                self.window.set_details(None, &[], None);
                 self.window.clear_banner();
             }
         }
@@ -2334,9 +2247,8 @@ impl Ui {
         }
         let servers = self.mcp_servers(project_id);
         let bridge = self.bridge_section();
-        let git = self.git_section(project_id);
         self.window
-            .set_details(self.usage.borrow().as_ref(), &servers, bridge, git);
+            .set_details(self.usage.borrow().as_ref(), &servers, bridge);
     }
 
     /// Configured MCP servers with whatever live state is known.
@@ -3257,7 +3169,7 @@ fn activate(
         project_files: Rc::new(RefCell::new(Default::default())),
         notify_on_finish: Rc::new(config.defaults.notify_on_finish),
         bridge: Rc::new(RefCell::new(BridgeState::default())),
-        git: Rc::new(RefCell::new(Default::default())),
+        tree_before: Rc::new(RefCell::new(Default::default())),
         runtime: Rc::new(runtime.clone()),
         pending_commands: Rc::new(RefCell::new(Default::default())),
         background: Rc::new(RefCell::new(Default::default())),
@@ -4268,96 +4180,37 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 }
 
                 {
-                    // Git, end to end against this repository.
-                    ui.refresh_git(&project.id);
+                    // The agent-changes report, end to end against a real
+                    // repository: snapshot, change a file, settle, and the
+                    // transcript must name exactly that file.
+                    session.load(Vec::new());
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+
+                    ui.snapshot_tree(&project.id);
                     for _ in 0..40 {
                         tick().await;
                     }
-                    let state = ui.git.borrow().get(&project.id).cloned();
-                    match state {
-                        Some(ui::git_panel::GitUi::Repo(status)) => {
-                            eprintln!(
-                            "SELFTEST: git branch={:?} upstream={:?} ahead={} changed={} staged={}",
-                            status.branch.name, status.branch.upstream,
-                            status.branch.ahead, status.entries.len(), status.staged_count(),
-                        )
-                        }
-                        other => eprintln!("SELFTEST: git state {other:?}"),
-                    }
-                    // The panel must stay compact: the file list belongs in a
-                    // popover, not inline where a dirty tree would push the
-                    // rest of the sidebar off screen.
-                    let section = ui.git_section(&project.id);
-                    let inline_rows = section
-                        .as_ref()
-                        .map(|w| {
-                            // Not descending into popovers: their contents are
-                            // not on screen until opened, which is the point.
-                            fn count(w: &gtk::Widget) -> usize {
-                                if w.is::<gtk::Popover>() {
-                                    return 0;
-                                }
-                                let mut n = usize::from(w.is::<adw::ActionRow>());
-                                let mut c = w.first_child();
-                                while let Some(child) = c {
-                                    n += count(&child);
-                                    c = child.next_sibling();
-                                }
-                                n
-                            }
-                            count(w)
-                        })
-                        .unwrap_or(0);
-                    eprintln!(
-                        "SELFTEST: git section_built={} inline_file_rows={inline_rows}",
-                        section.is_some()
-                    );
-                }
 
-                {
-                    // The details panel must occupy nothing at all while it
-                    // is closed: a separator left outside the revealer reads
-                    // as an empty sidebar that cannot be toggled away.
-                    ui.window.details_button.set_active(false);
-                    for _ in 0..20 {
+                    let probe = project.path.join("pig-selftest-probe.txt");
+                    std::fs::write(&probe, "probe\n").ok();
+
+                    ui.report_tree_changes(&project.id);
+                    for _ in 0..60 {
                         tick().await;
                     }
-                    let closed = ui.window.details_width();
-                    ui.window.details_button.set_active(true);
-                    for _ in 0..20 {
-                        tick().await;
-                    }
-                    let open = ui.window.details_width();
-                    ui.window.details_button.set_active(false);
-                    for _ in 0..20 {
-                        tick().await;
-                    }
-                    ui.window.details_button.set_active(true);
-                    ui.refresh_details(&project.id);
-                    for _ in 0..20 {
-                        tick().await;
-                    }
-                    let sections = ui.window.details_section_titles();
-                    // Usage is read in passing while working; git is a block
-                    // of controls wanted only when deliberately looked for,
-                    // and at the top it pushed the statistics off the first
-                    // screenful.
-                    let usage_at = sections.iter().position(|t| t == "Usage");
-                    let git_at = sections.iter().position(|t| t == "Git");
+
+                    let shown = session.view.expander_titles();
+                    let listed = session.view.visible_text();
+                    std::fs::remove_file(&probe).ok();
                     eprintln!(
-                        "SELFTEST: details closed_width={closed} open_width={open} usage_first={} git_last={} sections={sections:?}",
-                        usage_at == Some(0),
-                        git_at.is_some_and(|g| sections[g..].iter().all(|t| t != "Usage"
-                            && t != "MCP Servers"
-                            && t != "Connect to phone")),
+                        "SELFTEST: changes title={:?} names_probe={} mentions_untouched={}",
+                        shown.iter().find(|t| t.starts_with("Agent changed")),
+                        listed.contains("pig-selftest-probe.txt"),
+                        listed.contains("AGENTS.md"),
                     );
-                    eprintln!(
-                        "SELFTEST: details git_height={} total={} viewport={}",
-                        ui.window.details_git_height(),
-                        ui.window.details_content_height(),
-                        ui.window.details_viewport_height(),
-                    );
-                    ui.window.details_button.set_active(false);
+                    session.load(Vec::new());
                 }
 
                 // The switch marker's lifecycle, against the real session:
@@ -5769,6 +5622,10 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             } else if matches!(*event, pi_client::rpc::Event::AgentStart) {
                 ui.state.borrow_mut().set_running(&project_id, true);
                 ui.refresh_recent();
+                // Before the agent does anything, so the comparison at the
+                // end names what this run touched and not what was already
+                // uncommitted.
+                ui.snapshot_tree(&project_id);
             }
 
             // Automatic compaction happens without PiG asking, so the events
@@ -5834,9 +5691,7 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                     // The agent has very likely created, renamed or deleted
                     // files; the cached list for `@` is now stale.
                     ui.invalidate_project_files(&project_id);
-                    // And the working tree has very likely changed, which is
-                    // the moment the git panel is most worth looking at.
-                    ui.refresh_git(&project_id);
+                    ui.report_tree_changes(&project_id);
                 }
             }
 

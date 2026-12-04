@@ -30,6 +30,20 @@ pub enum Block {
         mime_type: String,
         data: String,
     },
+    /// Files the agent changed during one run.
+    ///
+    /// Reported in the transcript rather than in a panel: it is feedback
+    /// about a run, like the token counter, not standing state. Managing the
+    /// repository is a separate task with its own applications.
+    FileChanges(Vec<ChangedFile>),
+}
+
+/// One path a run touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    /// "added", "modified", … — already resolved for display.
+    pub kind: String,
 }
 
 /// A tool call and, once it arrives, its result.
@@ -328,6 +342,14 @@ impl Conversation {
     /// is what the user is asking when a local model takes 14s to warm up.
     pub fn is_awaiting_agent(&self) -> bool {
         self.awaiting_agent
+    }
+
+    /// Append the files a run changed, as a system turn.
+    pub fn push_file_changes(&mut self, files: Vec<ChangedFile>) -> Change {
+        let mut turn = Turn::new(Role::System);
+        turn.blocks.push(Block::FileChanges(files));
+        self.turns.push(turn);
+        Change::Appended(self.turns.len() - 1)
     }
 
     /// Append the output of a locally invoked slash command.
