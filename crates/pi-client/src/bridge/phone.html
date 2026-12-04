@@ -128,49 +128,41 @@ if (!token) {
 }
 
 function connect() {
-  // EventSource cannot set headers, so the stream is read with fetch and
-  // parsed here. The token therefore stays in a header rather than a query
-  // parameter, which is the whole point.
-  fetch('/api/stream', { headers: { Authorization: 'Bearer ' + token } })
-    .then(async (response) => {
-      if (response.status === 401) {
-        dot.className = 'err';
-        title.textContent = 'Access refused';
-        note('This link is no longer valid. Scan the QR code again.', true);
-        return;
-      }
-      if (!response.ok) throw new Error('HTTP ' + response.status);
+  // EventSource, not fetch + response.body.getReader(). The Streams API is
+  // exposed only in a secure context, so over plain HTTP on a LAN address
+  // `response.body` is undefined and the page hangs on "Connecting…" — which
+  // is exactly what happened on a phone.
+  //
+  // EventSource cannot set headers, so the token travels as a cookie. Still
+  // not in the URL: a cookie stays out of history and out of Referer, which
+  // is why the fragment was chosen in the first place.
+  document.cookie =
+    'pig_bridge=' + encodeURIComponent(token) + '; path=/; SameSite=Strict; Max-Age=86400';
 
-      dot.className = 'live';
-      title.textContent = 'Connected';
+  const source = new EventSource('/api/stream');
 
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = '';
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        // Records are separated by a blank line; a partial one stays in the
-        // buffer until the rest arrives.
-        let cut;
-        while ((cut = buffer.indexOf('\n\n')) !== -1) {
-          const record = buffer.slice(0, cut);
-          buffer = buffer.slice(cut + 2);
-          if (!record.startsWith('data: ')) continue;
-          try { handle(JSON.parse(record.slice(6))); }
-          catch (e) { console.warn('bad record', e); }
-        }
-      }
-      throw new Error('stream ended');
-    })
-    .catch((e) => {
-      // A phone sleeps and the connection dies; reconnecting is the normal
-      // case, not an error worth shouting about.
+  source.onopen = () => {
+    dot.className = 'live';
+    title.textContent = 'Connected';
+  };
+
+  source.onmessage = (e) => {
+    try { handle(JSON.parse(e.data)); }
+    catch (err) { console.warn('bad record', err); }
+  };
+
+  source.onerror = () => {
+    // A phone sleeps and the connection dies; EventSource reconnects on its
+    // own, so this only reports the state rather than retrying by hand.
+    if (source.readyState === EventSource.CONNECTING) {
       dot.className = 'err';
       title.textContent = 'Reconnecting…';
-      console.warn(e);
-      setTimeout(connect, 2000);
-    });
+      return;
+    }
+    // Closed for good: almost always a token the server no longer accepts.
+    dot.className = 'err';
+    title.textContent = 'Access refused';
+    note('This link is no longer valid. Scan the QR code again.', true);
+  };
 }
 </script>

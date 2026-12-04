@@ -144,11 +144,21 @@ async fn route(
         return html(PHONE_HTML);
     }
 
-    let presented = req
-        .headers()
-        .get(hyper::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok());
-    let presented = auth::bearer(presented);
+    // Either channel. The header is what a `fetch` can set; the cookie is
+    // what `EventSource` has to rely on, since it cannot set headers at all.
+    let headers = req.headers();
+    let presented = auth::bearer(
+        headers
+            .get(hyper::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok()),
+    )
+    .or_else(|| {
+        auth::cookie_token(
+            headers
+                .get(hyper::header::COOKIE)
+                .and_then(|v| v.to_str().ok()),
+        )
+    });
 
     let verdict = {
         let mut throttle = context.throttle.lock().expect("throttle");
@@ -178,6 +188,16 @@ fn stream(context: Arc<Context>) -> Response<BoxBody> {
     let snapshot = context.mirror.snapshot();
 
     let events = async_stream::stream! {
+        // A comment frame first, before anything else can block. Measured:
+        // with an empty mirror — a chat where nothing has happened yet —
+        // hyper sends no response headers until the body produces its first
+        // chunk, so the phone's `fetch` never resolves and the page sits on
+        // "Connecting…" forever. `/api/state` answered in 1ms meanwhile, so
+        // the connection itself was fine.
+        //
+        // `:` starts an SSE comment, which clients ignore.
+        yield Ok(Frame::data(Bytes::from_static(b": open\n\n")));
+
         for update in snapshot {
             yield Ok(Frame::data(sse(&update)));
         }
@@ -327,6 +347,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_idle_stream_sends_headers_immediately() {
+        // The reported fault: a phone opening a chat where nothing has
+        // happened yet sat on "Connecting…" forever. hyper withholds the
+        // response headers until the body yields its first chunk, so with an
+        // empty mirror `fetch` never resolved — while /api/state answered in
+        // 1ms, which is why the connection looked fine.
+        let mirror = Arc::new(Mirror::new());
+        let bridge = start(Exposure::Loopback, 0, mirror)
+            .await
+            .expect("bridge starts");
+
+        let client = reqwest::Client::new();
+        let response = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client
+                .get(format!("http://{}/api/stream", bridge.addr))
+                .header("Authorization", format!("Bearer {}", bridge.token()))
+                .send(),
+        )
+        .await
+        .expect("headers must arrive without waiting for an event")
+        .expect("request");
+
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_token_is_accepted_from_a_cookie() {
+        // EventSource cannot set headers, and it is what carries the stream:
+        // fetch + response.body.getReader() is the Streams API, which is
+        // secure-context only, so over plain HTTP to a LAN address the phone
+        // hung on "Connecting…" with response.body undefined.
+        let mirror = Arc::new(Mirror::new());
+        let bridge = start(Exposure::Loopback, 0, mirror)
+            .await
+            .expect("bridge starts");
+
+        let client = reqwest::Client::new();
+        let response = client
+            .get(format!("http://{}/api/state", bridge.addr))
+            .header("Cookie", format!("pig_bridge={}", bridge.token()))
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(response.status(), 200);
+
+        // And a wrong one is still refused through the same channel.
+        let refused = client
+            .get(format!("http://{}/api/state", bridge.addr))
+            .header("Cookie", "pig_bridge=wrong")
+            .send()
+            .await
+            .expect("request");
+        assert_eq!(refused.status(), 401);
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
     async fn the_stream_replays_the_snapshot() {
         let (bridge, mirror) = running_bridge().await;
         mirror.publish(Update::Delta {
@@ -342,10 +422,15 @@ mod tests {
             .expect("stream");
         assert_eq!(response.headers()["content-type"], "text/event-stream");
 
-        let chunk = response.chunk().await.expect("chunk").expect("data");
-        let text = String::from_utf8_lossy(&chunk);
-        assert!(text.starts_with("data: "), "{text}");
-        assert!(text.contains("hello phone"), "{text}");
+        // The first frame is the `: open` comment that gets the headers out
+        // before any event exists; the snapshot follows it.
+        let mut text = String::new();
+        while !text.contains("hello phone") {
+            let chunk = response.chunk().await.expect("chunk").expect("data");
+            text.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(text.starts_with(": open"), "{text}");
+        assert!(text.contains("data: "), "{text}");
         assert!(text.ends_with("\n\n"), "{text:?}");
         bridge.stop().await;
     }

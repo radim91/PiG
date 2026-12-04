@@ -161,6 +161,27 @@ pub fn authorize(
     }
 }
 
+/// Extract the bridge token from a `Cookie` header value.
+///
+/// Needed because `EventSource` cannot set headers, and `EventSource` is
+/// what has to carry the stream: `fetch` + `response.body.getReader()` is
+/// the Streams API, which browsers expose only in a secure context — so over
+/// plain HTTP on a LAN address `response.body` is undefined and the page
+/// hangs on "Connecting…".
+///
+/// A cookie rather than a query parameter: a cookie is not in the URL, so it
+/// stays out of browser history and out of `Referer`, which is the same
+/// property the fragment was chosen for.
+pub fn cookie_token(header: Option<&str>) -> Option<&str> {
+    header?.split(';').find_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        (name.trim() == COOKIE_NAME).then(|| value.trim())
+    })
+}
+
+/// Name of the cookie the phone page sets from the URL fragment.
+pub const COOKIE_NAME: &str = "pig_bridge";
+
 /// Extract a bearer token from an `Authorization` header value.
 ///
 /// The header, not the query string: a token in a URL reaches the browser
@@ -281,6 +302,20 @@ mod tests {
             );
         }
         assert!(!throttle.locked(now));
+    }
+
+    #[test]
+    fn the_token_is_recoverable_from_a_cookie() {
+        // EventSource cannot set headers, and it is what must carry the
+        // stream over plain HTTP.
+        assert_eq!(cookie_token(Some("pig_bridge=abc")), Some("abc"));
+        assert_eq!(cookie_token(Some("other=1; pig_bridge=abc")), Some("abc"));
+        assert_eq!(cookie_token(Some("pig_bridge=abc; other=1")), Some("abc"));
+        assert_eq!(cookie_token(Some(" pig_bridge = abc ")), Some("abc"));
+        assert_eq!(cookie_token(Some("other=1")), None);
+        assert_eq!(cookie_token(None), None);
+        // A cookie whose name merely ends the same way must not match.
+        assert_eq!(cookie_token(Some("not_pig_bridge=abc")), None);
     }
 
     #[test]

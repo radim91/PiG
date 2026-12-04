@@ -671,6 +671,19 @@ sidebar_scroll = 0
   that traffic is unencrypted; dismissing it declines, and the warning stays on screen
   the whole time the bridge is exposed rather than only at the moment of consent.
 
+  **The phone page uses `EventSource`, not `fetch` + `response.body`.** The Streams
+  API is exposed only in a secure context, so over plain HTTP to a LAN address
+  `response.body` is `undefined` and the page hangs on "Connecting…" — which is what a
+  real phone did, while `/api/state` answered in 1ms from the same address. Since
+  `EventSource` cannot set headers, the token travels as a `SameSite=Strict` cookie the
+  page sets from the fragment: still not in the URL, so it stays out of history and
+  `Referer`, which is the property the fragment was chosen for. The server accepts
+  either channel.
+
+  The stream opens with a `: open` SSE comment so the response headers are flushed
+  before any event exists; a chat where nothing has happened yet otherwise produces no
+  body chunk at all.
+
   The token is 192 bits from the OS RNG, compared in constant time, and never
   `Display` — only `Token(<redacted>)`, since `derive(Debug)` on anything holding one
   otherwise logs it. It travels in the URL **fragment**, which is never sent to the
