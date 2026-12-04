@@ -3104,6 +3104,10 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            eprintln!(
+                "SELFTEST: project subtitles = {:?}",
+                ui.window.project_subtitles()
+            );
             {
                 // A session that has never been rendered: this is what a
                 // project shows before any chat is opened.

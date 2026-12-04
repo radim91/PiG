@@ -799,14 +799,55 @@ fn details_section(title: &str, body: gtk::Widget) -> gtk::Widget {
 }
 
 /// A sidebar row for one project.
+impl MainWindow {
+    /// The path shown under each project row, for the self-test.
+    pub fn project_subtitles(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while let Some(row) = self.sidebar_list.row_at_index(i) {
+            if let Some(row) = row.downcast_ref::<adw::ActionRow>() {
+                out.push(row.subtitle().unwrap_or_default().to_string());
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Abbreviate a path under the user's home to `~`.
+///
+/// Sidebar rows are narrow and almost every project lives under `$HOME`, so
+/// the prefix is the one part that is both long and identical on every row —
+/// it pushes the part that actually distinguishes them out of view.
+///
+/// Only a whole path component is replaced: `/home/radimir` must not become
+/// `~ir` just because it starts with `/home/radim`.
+fn abbreviate_home(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return path.to_string();
+    };
+    let home = home.trim_end_matches('/');
+    if path == home {
+        return "~".to_string();
+    }
+    match path.strip_prefix(home) {
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
 pub fn project_row(
     display_name: &str,
     path: &str,
     accent: pi_client::project::Accent,
 ) -> adw::ActionRow {
+    let home = std::env::var("HOME").ok();
     let row = adw::ActionRow::builder()
         .title(glib::markup_escape_text(display_name))
-        .subtitle(glib::markup_escape_text(path))
+        .subtitle(glib::markup_escape_text(&abbreviate_home(
+            path,
+            home.as_deref(),
+        )))
         .activatable(true)
         .build();
 
@@ -993,4 +1034,48 @@ pub fn chat_row(title: &str, subtitle: &str) -> adw::ActionRow {
         .subtitle(glib::markup_escape_text(subtitle))
         .activatable(true)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_under_home_is_abbreviated() {
+        assert_eq!(
+            abbreviate_home("/home/radim/dev/PiG", Some("/home/radim")),
+            "~/dev/PiG"
+        );
+    }
+
+    #[test]
+    fn home_itself_is_just_a_tilde() {
+        assert_eq!(abbreviate_home("/home/radim", Some("/home/radim")), "~");
+        // A trailing slash on HOME is legal and must not leave "~/".
+        assert_eq!(abbreviate_home("/home/radim", Some("/home/radim/")), "~");
+    }
+
+    #[test]
+    fn only_a_whole_component_matches() {
+        // "/home/radimir" starts with "/home/radim" but is a different user.
+        assert_eq!(
+            abbreviate_home("/home/radimir/dev", Some("/home/radim")),
+            "/home/radimir/dev"
+        );
+    }
+
+    #[test]
+    fn a_path_outside_home_is_left_alone() {
+        assert_eq!(
+            abbreviate_home("/srv/work/thing", Some("/home/radim")),
+            "/srv/work/thing"
+        );
+    }
+
+    #[test]
+    fn no_home_means_no_abbreviation() {
+        // An unset or empty HOME must not turn an absolute path into "~…".
+        assert_eq!(abbreviate_home("/home/radim/x", None), "/home/radim/x");
+        assert_eq!(abbreviate_home("/home/radim/x", Some("")), "/home/radim/x");
+    }
 }
