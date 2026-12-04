@@ -75,7 +75,7 @@ pub fn section(
         return Some(crate::ui::window::details_section("Git", body.upcast()));
     }
 
-    body.append(&file_list(status, on_action.clone()));
+    body.append(&changes_button(status, on_action.clone()));
     body.append(&commit_box(status, on_action));
 
     Some(crate::ui::window::details_section("Git", body.upcast()))
@@ -124,6 +124,47 @@ fn branch_row(status: &Status, on_action: impl Fn(GitAction) + 'static + Clone) 
     }
 
     row.upcast()
+}
+
+/// A button summarising the changes, opening the list in a popover.
+///
+/// The list is not inline: it is as long as the working tree is dirty, and
+/// the panel is a fixed-width sidebar shared with usage, MCP and the bridge.
+/// A hundred changed files would push everything else off the screen, while
+/// the number alone answers the question most of the time.
+fn changes_button(status: &Status, on_action: impl Fn(GitAction) + 'static + Clone) -> gtk::Widget {
+    let staged = status.staged_count();
+    let total = status.entries.len();
+
+    let label = gtk::Label::builder()
+        .label(crate::git_actions::changes_summary(total, staged))
+        .xalign(0.0)
+        .hexpand(true)
+        .build();
+
+    let content = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .build();
+    content.append(&label);
+    content.append(&gtk::Image::from_icon_name("pan-down-symbolic"));
+
+    let button = gtk::MenuButton::builder().child(&content).build();
+
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .max_content_height(420)
+        .propagate_natural_height(true)
+        .width_request(420)
+        .child(&file_list(status, on_action))
+        .build();
+
+    let popover = gtk::Popover::builder().child(&scroller).build();
+    // Wider than the sidebar it hangs off: paths are long, and the point of
+    // moving the list out of the panel was to stop ellipsising them.
+    button.set_popover(Some(&popover));
+
+    button.upcast()
 }
 
 fn file_list(status: &Status, on_action: impl Fn(GitAction) + 'static + Clone) -> gtk::Widget {

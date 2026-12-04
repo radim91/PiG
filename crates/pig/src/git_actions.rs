@@ -67,6 +67,19 @@ pub fn tracking_label(status: &Status) -> String {
     parts.join(" ")
 }
 
+/// Summary for the button that opens the file list.
+///
+/// Says how many are staged only when some are: "3 changed" is the common
+/// case, and "3 changed, 0 staged" spends words on a zero.
+pub fn changes_summary(total: usize, staged: usize) -> String {
+    let files = if total == 1 { "file" } else { "files" };
+    if staged > 0 {
+        format!("{total} changed {files}, {staged} staged")
+    } else {
+        format!("{total} changed {files}")
+    }
+}
+
 /// One-line description of a file's state.
 pub fn describe(entry: &Entry) -> String {
     let word = |c: Change| match c {
@@ -209,6 +222,15 @@ mod tests {
             tracking_label(&status_with(Vec::new(), branch)),
             "no upstream"
         );
+    }
+
+    #[test]
+    fn the_summary_mentions_staging_only_when_there_is_some() {
+        // "3 changed, 0 staged" spends words on a zero.
+        assert_eq!(changes_summary(3, 0), "3 changed files");
+        assert_eq!(changes_summary(3, 2), "3 changed files, 2 staged");
+        assert_eq!(changes_summary(1, 0), "1 changed file");
+        assert_eq!(changes_summary(1, 1), "1 changed file, 1 staged");
     }
 
     #[test]

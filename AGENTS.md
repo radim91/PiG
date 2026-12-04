@@ -735,6 +735,13 @@ sidebar_scroll = 0
   functions, so the part that can be wrong in a damaging way is testable without a
   display.
 
+  The changed-file list lives in a **popover**, behind a button summarising it ("7
+  changed files, 2 staged"); the panel itself carries only the branch row, that button,
+  the commit message and the buttons. Inline, the list is as long as the working tree
+  is dirty, and the panel is a fixed-width sidebar shared with usage, MCP and the
+  bridge — a hundred changed files would push all of it off screen. The popover is also
+  wider than the sidebar, so paths are not ellipsised.
+
   A directory that is not a repository shows **no section at all**, rather than an
   empty one: most directories are not repositories and a permanent "no git here" is
   noise. Status is refreshed when a project is opened, a chat is switched, and a run

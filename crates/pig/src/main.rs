@@ -4284,9 +4284,33 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         }
                         other => eprintln!("SELFTEST: git state {other:?}"),
                     }
+                    // The panel must stay compact: the file list belongs in a
+                    // popover, not inline where a dirty tree would push the
+                    // rest of the sidebar off screen.
+                    let section = ui.git_section(&project.id);
+                    let inline_rows = section
+                        .as_ref()
+                        .map(|w| {
+                            // Not descending into popovers: their contents are
+                            // not on screen until opened, which is the point.
+                            fn count(w: &gtk::Widget) -> usize {
+                                if w.is::<gtk::Popover>() {
+                                    return 0;
+                                }
+                                let mut n = usize::from(w.is::<adw::ActionRow>());
+                                let mut c = w.first_child();
+                                while let Some(child) = c {
+                                    n += count(&child);
+                                    c = child.next_sibling();
+                                }
+                                n
+                            }
+                            count(w)
+                        })
+                        .unwrap_or(0);
                     eprintln!(
-                        "SELFTEST: git section_built={}",
-                        ui.git_section(&project.id).is_some()
+                        "SELFTEST: git section_built={} inline_file_rows={inline_rows}",
+                        section.is_some()
                     );
                 }
 
