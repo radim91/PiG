@@ -109,6 +109,18 @@ PiG talks to Pi over **RPC mode**, not the TypeScript SDK (the SDK is in-process
     unwatched is indistinguishable from one that was silently dropped.
 
     Consequence, accepted: several concurrent runs mean several `pi` processes.
+
+    **Not safe against a single-slot local server** (`concurrency.rs`). Measured
+    against llama.cpp with `total_slots: 1`: a second concurrent request evicts the
+    first — its log says `selected slot by LRU` then `cancel task` — and the newer one
+    answers with `finish_reason: length` and an **empty** message. Verified directly
+    with two concurrent completions. From PiG's side the evicted run produces nothing
+    and settles, which is indistinguishable from an abort.
+
+    So a project whose provider `baseUrl` points at a local host (loopback, `.local`,
+    RFC1918) only detaches while no *other* project holds a local run; beyond that the
+    switch ends the run and says why. Classification is by host, not by provider name:
+    `llamacpp-qwen4` is a convention, `127.0.0.1` is a fact.
   - On unexpected child exit, do not auto-restart. Mark the project's connection as dead
     with a reason, surface it as a user-visible, actionable error (per Conventions below),
     and offer an explicit reconnect action that respawns on demand.

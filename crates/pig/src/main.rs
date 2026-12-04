@@ -10,6 +10,7 @@ mod branching;
 mod chat_list;
 mod command_output;
 mod compaction;
+mod concurrency;
 mod conversation;
 mod edit_summary;
 mod export;
@@ -992,9 +993,75 @@ impl Ui {
     /// its own while the project's main child follows the user.
     ///
     /// Returns the session id left running, if any.
+    /// The provider a project's model comes from, taken from its spawn args.
+    ///
+    /// `--model provider/id:thinking`, which is what `start_project` passes.
+    fn provider_of(&self, project_id: &str) -> Option<String> {
+        let project = self.project(project_id)?;
+        let mut args = project.spawn_args.iter();
+        while let Some(arg) = args.next() {
+            if arg == "--model" {
+                let spec = args.next()?;
+                return spec.split('/').next().map(str::to_string);
+            }
+        }
+        None
+    }
+
+    /// Where this project's model is served from.
+    fn backend_of(&self, project_id: &str) -> concurrency::Backend {
+        let Some(provider) = self.provider_of(project_id) else {
+            return concurrency::Backend::Remote;
+        };
+        let base_url = pi_client::project::providers::models_file()
+            .and_then(|path| pi_client::project::providers::read(&path).ok())
+            .and_then(|providers| {
+                providers
+                    .into_iter()
+                    .find(|p| p.id == provider)
+                    .and_then(|p| p.base_url)
+            });
+        concurrency::backend_of(base_url.as_deref())
+    }
+
+    /// How many *other* projects are mid-run against a local server.
+    ///
+    /// Counted across projects, not just this one: a single-slot server is
+    /// shared by every child on the machine, whichever project started it.
+    fn other_local_runs(&self, project_id: &str) -> usize {
+        self.background
+            .borrow()
+            .project_ids()
+            .into_iter()
+            .filter(|id| id != project_id)
+            .filter(|id| self.backend_of(id) == concurrency::Backend::Local)
+            .count()
+    }
+
     fn detach_running_chat(&self, project_id: &str) -> Option<String> {
         let session = self.sessions.get(project_id)?;
         if !session.is_running() {
+            return None;
+        }
+
+        // A second child against a single-slot local server does not preserve
+        // the run, it corrupts both: measured, llama.cpp evicts the older
+        // request ("selected slot by LRU", "cancel task") and answers the
+        // newer with an empty message.
+        let backend = self.backend_of(project_id);
+        if concurrency::on_leaving_busy_chat(backend, self.other_local_runs(project_id))
+            == concurrency::LeaveBusyChat::AbortAndSay
+        {
+            tracing::info!(
+                project_id,
+                "not detaching: another local run would contend for the same server"
+            );
+            if let Some(session) = self.sessions.get(project_id) {
+                session.fail_run(
+                    "Run stopped: the local model server handles one run at a time, \
+                     and another chat is already using it.",
+                );
+            }
             return None;
         }
 
@@ -3593,6 +3660,25 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                             .contains("Could not send: probe")
                     );
                     session.load(Vec::new());
+                }
+
+                {
+                    // Backend classification against the user's real
+                    // models.json: a single-slot local server must not get a
+                    // second concurrent child.
+                    let names: Vec<String> = pi_client::project::providers::models_file()
+                        .and_then(|p| pi_client::project::providers::read(&p).ok())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| {
+                            format!(
+                                "{}={:?}",
+                                p.id,
+                                concurrency::backend_of(p.base_url.as_deref())
+                            )
+                        })
+                        .collect();
+                    eprintln!("SELFTEST: backends {}", names.join(" "));
                 }
 
                 // The switch marker's lifecycle, against the real session:
