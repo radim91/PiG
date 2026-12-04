@@ -3105,6 +3105,27 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
             {
+                // A session that has never been rendered: this is what a
+                // project shows before any chat is opened.
+                let untouched = std::rc::Rc::new(session_ui::ChatSession::new());
+                ui.window.set_content(&untouched.view.root);
+                for _ in 0..10 {
+                    tick().await;
+                }
+                let on_new = untouched.view.empty_state_shown();
+                // Loading a real transcript must clear it.
+                untouched.echo_command_output("/x", "some history");
+                for _ in 0..10 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: untouched placeholder new={on_new} after_history={} rows={}",
+                    untouched.view.empty_state_shown(),
+                    untouched.view.rendered_rows()
+                );
+                ui.window.set_content(&session.view.root);
+            }
+            {
                 // A new chat must say so, and stop saying so once it has a
                 // message. Driven on a scratch session: the live one is full.
                 let fresh = std::rc::Rc::new(session_ui::ChatSession::new());

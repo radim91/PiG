@@ -507,10 +507,14 @@ sidebar_scroll = 0
   nothing else would notice a run beginning.
 
   An empty chat shows a "Start a chat" placeholder rather than a blank area, which
-  gives no hint that the composer below is where to begin. It is cleared by
-  `Change::Appended` as well as by a rebuild: the first message arrives as an append,
-  which does not go through `rebuild`, so otherwise the placeholder would sit above the
-  conversation.
+  gives no hint that the composer below is where to begin. It is put up when the view
+  is **built**, not only from `rebuild`: selecting a project shows a session that has
+  never been rendered, so no `Reset` has run and neither did anything else — that was
+  the blank middle state between "no chat open" and "a chat open".
+
+  It is cleared by `Change::Appended` as well as by a rebuild: the first message
+  arrives as an append, which does not go through `rebuild`, so otherwise the
+  placeholder would sit above the conversation.
 
   Turns carry no "You"/"Assistant" heading — the card styling already says whose turn
   it is, so the words were noise repeated down the transcript. "System" is kept, being

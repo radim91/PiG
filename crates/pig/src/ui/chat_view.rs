@@ -474,6 +474,7 @@ impl ChatView {
             empty_state: std::cell::RefCell::new(None),
             attachments: Rc::new(RefCell::new(Vec::new())),
         };
+        view.show_empty_state();
         view.install_drop_target();
         view.install_paste();
         view
@@ -969,6 +970,26 @@ impl ChatView {
         self.permission_label.text().to_string()
     }
 
+    /// Put the "Start a chat" placeholder up.
+    ///
+    /// Also called when the view is built, not only from `rebuild`: selecting
+    /// a project shows a session that has never been rendered — no `Reset`
+    /// has run — which left a blank area with nothing to say what it was or
+    /// where to type.
+    fn show_empty_state(&self) {
+        if self.empty_state.borrow().is_some() {
+            return;
+        }
+        let placeholder = adw::StatusPage::builder()
+            .icon_name("chat-bubbles-text-symbolic")
+            .title("Start a chat")
+            .description("Type a message below to begin.")
+            .vexpand(true)
+            .build();
+        self.list.append(&placeholder);
+        self.empty_state.replace(Some(placeholder.upcast()));
+    }
+
     /// Whether the "Start a chat" placeholder is on screen.
     pub fn empty_state_shown(&self) -> bool {
         self.empty_state.borrow().is_some()
@@ -1065,14 +1086,7 @@ impl ChatView {
             self.list.remove(&previous);
         }
         if turns.is_empty() {
-            let placeholder = adw::StatusPage::builder()
-                .icon_name("chat-bubbles-text-symbolic")
-                .title("Start a chat")
-                .description("Type a message below to begin.")
-                .vexpand(true)
-                .build();
-            self.list.append(&placeholder);
-            self.empty_state.replace(Some(placeholder.upcast()));
+            self.show_empty_state();
         }
 
         for turn in &turns[first..] {
