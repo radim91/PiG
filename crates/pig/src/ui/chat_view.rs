@@ -1326,6 +1326,23 @@ impl ChatView {
         let new = turn_widget(turn);
         self.list.insert_child_after(&new, Some(&old));
         self.list.remove(&old);
+
+        // A replaced row that never gets allocated draws as nothing, which
+        // is what "the reply only appeared after switching chats" looks
+        // like. Not reproduced deterministically — timing-dependent, and
+        // sampling it too early reports a false positive — so this records
+        // it rather than claiming a fix.
+        if self.following.get() {
+            let (_, natural, _, _) = new.measure(gtk::Orientation::Vertical, -1);
+            if natural > 0 && new.height() == 0 {
+                tracing::debug!(
+                    idx,
+                    natural,
+                    "replaced row not allocated yet while following"
+                );
+            }
+        }
+
         rows[row_idx] = new;
     }
 
@@ -1364,6 +1381,27 @@ impl ChatView {
             ));
             self.status.set_visible(true);
         }
+    }
+
+    /// Row count and the last row's allocated height, for the self-test.
+    ///
+    /// A widget that exists but was never allocated draws as nothing, which
+    /// is indistinguishable from missing text when only the label is read.
+    pub fn row_heights(&self) -> (usize, i32) {
+        let rows = self.rows.borrow();
+        // Measured height, not allocated: a row scrolled out of view is
+        // legitimately unallocated, and reading that as "drew as nothing"
+        // would be a false positive.
+        let last = rows.last().map(|w| {
+            let (_, natural, _, _) = w.measure(gtk::Orientation::Vertical, -1);
+            natural
+        });
+        (rows.len(), last.unwrap_or(-1))
+    }
+
+    /// Allocated height of the last row — what actually reached the screen.
+    pub fn last_row_allocated_height(&self) -> i32 {
+        self.rows.borrow().last().map(|w| w.height()).unwrap_or(-1)
     }
 
     /// Whether the view is pinned to the end of the transcript.

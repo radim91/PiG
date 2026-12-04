@@ -3681,6 +3681,109 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     eprintln!("SELFTEST: backends {}", names.join(" "));
                 }
 
+                {
+                    use pi_client::rpc::*;
+                    // The reported case: a reply finishing while the window
+                    // is not focused did not appear until the chat was
+                    // switched. Unfocus, stream a reply, then read the widget.
+                    session.load(Vec::new());
+                    for _ in 0..3 {
+                        tick().await;
+                    }
+
+                    // Visible but unfocused — the reported case. Hiding the
+                    // window is a different thing entirely: GTK legitimately
+                    // skips layout for a surface nobody can see.
+                    let n = ui::chat_view::VISIBLE_TURNS + 5;
+                    let hist: Vec<Message> = (0..n)
+                        .map(|i| Message::Assistant {
+                            content: Content::Blocks(vec![ContentBlock::Text {
+                                text: format!("h {i}"),
+                                text_signature: None,
+                            }]),
+                            api: String::new(),
+                            provider: String::new(),
+                            model: String::new(),
+                            thinking_level: None,
+                            usage: Default::default(),
+                            stop_reason: StopReason::Stop,
+                            error_message: None,
+                            timestamp: 0,
+                        })
+                        .collect();
+                    session.load(hist);
+                    for _ in 0..10 {
+                        tick().await;
+                    }
+
+                    let shell = Message::Assistant {
+                        content: Content::Blocks(vec![]),
+                        api: String::new(),
+                        provider: String::new(),
+                        model: String::new(),
+                        thinking_level: None,
+                        usage: Default::default(),
+                        stop_reason: StopReason::Stop,
+                        error_message: None,
+                        timestamp: 0,
+                    };
+                    // The reported case: the user WAS at the end, watching,
+                    // then the window lost focus and the reply finished.
+                    session.view.jump_to_end();
+                    for _ in 0..40 {
+                        tick().await;
+                    }
+                    let following_before = session.view.is_following();
+
+                    session.apply(&Event::MessageStart { message: shell });
+                    session.apply(&Event::MessageUpdate {
+                        usage: Default::default(),
+                        assistant_message_event: AssistantMessageEvent::TextDelta {
+                            content_index: 0,
+                            delta: "partial".into(),
+                        },
+                    });
+                    session.apply(&Event::MessageEnd {
+                        message: Message::Assistant {
+                            content: Content::Blocks(vec![ContentBlock::Text {
+                                text: "UNFOCUSED ANSWER".into(),
+                                text_signature: None,
+                            }]),
+                            api: String::new(),
+                            provider: String::new(),
+                            model: String::new(),
+                            thinking_level: None,
+                            usage: Default::default(),
+                            stop_reason: StopReason::Stop,
+                            error_message: None,
+                            timestamp: 0,
+                        },
+                    });
+                    session.apply(&Event::AgentSettled { aborted: false });
+                    for _ in 0..20 {
+                        tick().await;
+                    }
+
+                    // Scroll down to it, as the user did: if it allocates
+                    // now, "unallocated while off-screen" is normal and the
+                    // reported fault is elsewhere.
+                    for _ in 0..40 {
+                        tick().await;
+                    }
+                    let allocated = session.view.last_row_allocated_height();
+                    let (rows_n, last_h) = session.view.row_heights();
+                    eprintln!(
+                        "SELFTEST: unfocused reply focused={} following_before={following_before} following_after={} text={} measured={last_h} allocated={allocated} rows={rows_n} scroll={:.0}/{:.0} drawn={}",
+                        ui.window.window.is_active(),
+                        session.view.is_following(),
+                        session.view.visible_text().contains("UNFOCUSED ANSWER"),
+                        session.view.scroll_position().0,
+                        session.view.scroll_position().1,
+                        allocated > 0 && last_h > 0,
+                    );
+                    session.load(Vec::new());
+                }
+
                 // The switch marker's lifecycle, against the real session:
                 // it cannot be unit tested because ChatSession builds widgets.
                 let before = session.is_switching();
