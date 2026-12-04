@@ -156,6 +156,11 @@ pub struct Defaults {
     /// Fallback verdict when a project has no policy override.
     #[serde(default = "default_permission_policy")]
     pub permission_policy: String,
+    /// Notify on the desktop when a run finishes while it is not being
+    /// watched. On by default: the point of the feature is to be told
+    /// without having asked.
+    #[serde(default = "default_true")]
+    pub notify_on_finish: bool,
     /// Explicit `pi` binary path for non-standard installs. Config-file only in
     /// v1 — deliberately not exposed in the preferences UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +173,7 @@ impl Default for Defaults {
             model: None,
             thinking_level: None,
             permission_policy: default_permission_policy(),
+            notify_on_finish: true,
             pi_binary: None,
         }
     }
@@ -231,6 +237,10 @@ pub struct ProjectState {
 fn default_schema_version() -> u32 {
     SCHEMA_VERSION
 }
+fn default_true() -> bool {
+    true
+}
+
 fn default_permission_policy() -> String {
     "ask".to_string()
 }

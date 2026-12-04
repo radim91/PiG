@@ -18,6 +18,7 @@ mod highlight;
 mod logging;
 mod markdown;
 mod model_picker;
+mod notify;
 mod permissions;
 mod project_host;
 mod recent;
@@ -90,6 +91,8 @@ struct Ui {
     /// cheap (124 entries in 0.4ms in this repository) but not free, and it
     /// touches the filesystem on the UI thread.
     project_files: Rc<RefCell<std::collections::HashMap<String, Vec<file_complete::Candidate>>>>,
+    /// Whether a finished run raises a desktop notification.
+    notify_on_finish: Rc<bool>,
     /// Slash commands the connected project offers, from `get_commands`.
     ///
     /// Per-project rather than global: extensions, skills and prompt templates
@@ -116,6 +119,75 @@ struct ProjectEntry {
 impl Ui {
     fn project(&self, id: &str) -> Option<ProjectEntry> {
         self.projects.borrow().iter().find(|p| p.id == id).cloned()
+    }
+
+    /// Tell the user a run finished, unless they are watching it.
+    ///
+    /// The decision lives in `notify::on_run_finished`, which is testable
+    /// without a display; this only resolves the names and sends it.
+    fn notify_run_finished(&self, project_id: &str, session_id: Option<&str>, aborted: bool) {
+        if !*self.notify_on_finish {
+            return;
+        }
+
+        let background = session_id
+            .map(|s| self.background.borrow().is_running(s))
+            .unwrap_or(false);
+
+        let chat = session_id.and_then(|s| {
+            self.chats
+                .borrow()
+                .find(s)
+                .map(|c| c.title.clone())
+                .filter(|t| !t.trim().is_empty())
+        });
+
+        let finished = notify::RunFinished {
+            project: self.name_of(project_id),
+            chat,
+            aborted,
+            background,
+        };
+
+        let Some(note) = notify::on_run_finished(
+            &finished,
+            project_id,
+            self.window.window.is_active(),
+            self.is_current(project_id),
+        ) else {
+            return;
+        };
+
+        let notification = gtk::gio::Notification::new(&note.title);
+        notification.set_body(Some(&note.body));
+        // Clicking it should land on the project that finished, not merely
+        // raise whatever the window last showed.
+        notification.set_default_action_and_target_value(
+            "app.focus-project",
+            Some(&note.project_id.to_variant()),
+        );
+
+        if let Some(app) = self.window.window.application() {
+            // Keyed by project: a second run finishing in the same project
+            // replaces the first rather than stacking up a column of them.
+            app.send_notification(Some(&format!("run-finished-{project_id}")), &notification);
+        }
+    }
+
+    /// Session id of the chat this project currently has open.
+    ///
+    /// Resolved from the child's open session *file*, since that is what
+    /// identifies the live chat; the sidebar's selection can lag behind it.
+    fn open_session_id(&self, project_id: &str) -> Option<String> {
+        let path = self
+            .sessions
+            .get(project_id)
+            .and_then(|s| s.session_path.borrow().clone())?;
+        let chats = self.chats.borrow();
+        (0..chats.len())
+            .filter_map(|i| chats.get(i))
+            .find(|e| e.path == path)
+            .map(|e| e.session_id.clone())
     }
 
     fn name_of(&self, id: &str) -> String {
@@ -2669,6 +2741,7 @@ fn activate(
         mcp_status: Rc::new(RefCell::new(Default::default())),
         commands: Rc::new(RefCell::new(Default::default())),
         project_files: Rc::new(RefCell::new(Default::default())),
+        notify_on_finish: Rc::new(config.defaults.notify_on_finish),
         pending_commands: Rc::new(RefCell::new(Default::default())),
         background: Rc::new(RefCell::new(Default::default())),
         recent: Rc::new(RefCell::new(Vec::new())),
@@ -2676,6 +2749,30 @@ fn activate(
 
     if registry.is_empty() {
         window.show_placeholder();
+    }
+
+    // Clicking a "run finished" notification lands on the project it names.
+    // Registered here rather than in `install_actions` because it needs the
+    // `Ui` that only exists at this point.
+    {
+        let focus = gtk::gio::SimpleAction::new("focus-project", Some(glib::VariantTy::STRING));
+        focus.connect_activate(glib::clone!(
+            #[strong]
+            ui,
+            move |_, target| {
+                let Some(id) = target.and_then(glib::Variant::str) else {
+                    return;
+                };
+                let Some(project) = ui.project(id) else {
+                    // Removed since the notification was sent.
+                    tracing::debug!(project_id = id, "notification target is gone");
+                    return;
+                };
+                ui.window.window.present();
+                ui.select_project(&project);
+            }
+        ));
+        app.add_action(&focus);
     }
 
     // Build the sidebar through the same path used after add/remove, so rows
@@ -3181,6 +3278,34 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            {
+                // The suppression rule against the real window, which is
+                // focused during the self-test. A watched run must stay
+                // silent; everything else must not.
+                let focused = ui.window.window.is_active();
+                let watched = notify::RunFinished {
+                    project: "PiG".into(),
+                    chat: Some("probe".into()),
+                    aborted: false,
+                    background: false,
+                };
+                eprintln!(
+                    "SELFTEST: notify focused={focused} watched={:?} other_project={:?} background={:?}",
+                    notify::on_run_finished(&watched, &project.id, focused, true).is_some(),
+                    notify::on_run_finished(&watched, "other", focused, false).is_some(),
+                    notify::on_run_finished(
+                        &notify::RunFinished { background: true, ..watched.clone() },
+                        &project.id,
+                        focused,
+                        true,
+                    )
+                    .is_some(),
+                );
+                eprintln!(
+                    "SELFTEST: notify action registered={}",
+                    app.list_actions().iter().any(|a| a == "focus-project")
+                );
+            }
             {
                 // `@` completion end to end: typing opens a file list, not
                 // the command list, and picking one inserts a path.
@@ -4467,6 +4592,9 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                         session_id = %run.session_id,
                         "background chat settled"
                     );
+                    // Before `finish_background_run`, which removes the run
+                    // the notification needs to see to call itself detached.
+                    ui.notify_run_finished(&run.project_id, Some(&run.session_id), false);
                     ui.finish_background_run(&run.session_id);
                 }
                 return;
@@ -4479,6 +4607,8 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                 // told when one starts or stops. Without this the marker only
                 // appeared once something else happened to rebuild the list.
                 ui.refresh_recent();
+                let open = ui.open_session_id(&project_id);
+                ui.notify_run_finished(&project_id, open.as_deref(), false);
             } else if matches!(*event, pi_client::rpc::Event::AgentStart) {
                 ui.state.borrow_mut().set_running(&project_id, true);
                 ui.refresh_recent();

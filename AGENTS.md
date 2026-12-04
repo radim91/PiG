@@ -571,6 +571,24 @@ sidebar_scroll = 0
   arrive over RPC as generic `extension_ui_request` records, answered with
   `extension_ui_response`) only for calls policy doesn't already resolve. See Permissions
   design below.
+- **Finish notifications**: a run that settles raises a desktop notification
+  (`notify.rs`), so work started before walking away is reported rather than waited on.
+
+  Suppressed when the user is already watching: the window focused *and* the run on
+  screen. Both conditions, because a run in another project finishing is worth saying
+  even with the window focused, and a detached background run is by definition not
+  being watched however focused the window is. A popup over a reply being read as it
+  arrives is noise, and noise is what makes people switch notifications off.
+
+  Keyed per project, so a second run finishing replaces the first rather than stacking
+  a column of them. Clicking one activates `app.focus-project`, which presents the
+  window and selects that project; a project removed since is logged, not an error.
+  Aborts are reported too — a user who asked for a stop and walked away is still
+  waiting for the answer. Off via `notify_on_finish` in `config.toml`'s `[defaults]`.
+
+  The decision is a free function so it is testable without a display; only the send is
+  GTK. Verified on the bus (`dbus-monitor`, GNOME 51): `AddNotification` arrives with
+  the title and body, which `send_notification` returning cleanly does not prove.
 - **Token usage statistics**: per chat and per project, from `get_session_stats` and message usage.
 - **Compaction**: manual `compact` plus a `set_auto_compaction` toggle, paired with the
   context-usage indicator since compaction is the action that follows a full context.
