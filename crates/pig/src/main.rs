@@ -4337,9 +4337,19 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     for _ in 0..20 {
                         tick().await;
                     }
+                    let sections = ui.window.details_section_titles();
+                    // Usage is read in passing while working; git is a block
+                    // of controls wanted only when deliberately looked for,
+                    // and at the top it pushed the statistics off the first
+                    // screenful.
+                    let usage_at = sections.iter().position(|t| t == "Usage");
+                    let git_at = sections.iter().position(|t| t == "Git");
                     eprintln!(
-                        "SELFTEST: details closed_width={closed} open_width={open} sections={:?}",
-                        ui.window.details_section_titles()
+                        "SELFTEST: details closed_width={closed} open_width={open} usage_first={} git_last={} sections={sections:?}",
+                        usage_at == Some(0),
+                        git_at.is_some_and(|g| sections[g..].iter().all(|t| t != "Usage"
+                            && t != "MCP Servers"
+                            && t != "Connect to phone")),
                     );
                     eprintln!(
                         "SELFTEST: details git_height={} total={} viewport={}",

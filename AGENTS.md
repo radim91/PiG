@@ -395,6 +395,12 @@ sidebar_scroll = 0
 
 ### Details panel
 
+Ordered Usage, MCP, View, bridge, Git. Usage is what gets read in passing while
+working, so it is first; git is a block of controls wanted only when deliberately
+looked for, and at the top it pushed the statistics off the first screenful. The
+self-test asserts both ends of that, since the order is otherwise a side effect of
+construction order in `set_details`.
+
 Hidden by **visibility**, not by the revealer's `reveal-child` alone. Measured: a
 collapsed revealer still occupied 309px, because its child carries a `width_request`
 and the revealer honours it while hidden — so the closed panel showed as an empty

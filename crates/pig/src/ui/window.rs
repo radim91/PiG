@@ -481,47 +481,6 @@ impl MainWindow {
             self.details_content.remove(&child);
         }
 
-        // Reasoning blocks dominate a transcript and most of the time are not
-        // what is being read, so whether they appear at all is a setting
-        // rather than a per-block choice.
-        {
-            let list = gtk::ListBox::builder()
-                .selection_mode(gtk::SelectionMode::None)
-                .css_classes(["boxed-list"])
-                .build();
-            let row = adw::ActionRow::builder()
-                .title("Show reasoning")
-                .subtitle("Thinking blocks in the transcript")
-                .build();
-            let toggle = gtk::Switch::builder()
-                .active(crate::ui::chat_view::thinking_shown())
-                .valign(gtk::Align::Center)
-                .build();
-            let handler = self.on_thinking_toggled.clone();
-            toggle.connect_state_set(move |_, shown| {
-                if let Some(f) = handler.borrow().clone() {
-                    f(shown);
-                }
-                glib::Propagation::Proceed
-            });
-            row.add_suffix(&toggle);
-            list.append(&row);
-            self.details_content
-                .append(&details_section("View", list.upcast()));
-        }
-
-        // Above usage: it is a control, and controls are what the panel is
-        // opened for; statistics are read on the way past.
-        // Git above the bridge: it is what the panel is opened for while
-        // actually working, whereas the bridge is set up once.
-        if let Some(git) = git {
-            self.details_content.append(&git);
-        }
-
-        if let Some(bridge) = bridge {
-            self.details_content.append(&bridge);
-        }
-
         match usage.filter(|u| !u.is_empty()) {
             Some(summary) => {
                 self.details_content.append(&details_section("Usage", {
@@ -610,6 +569,50 @@ impl MainWindow {
                     .css_classes(["flat"])
                     .build(),
             );
+        }
+
+        // Reasoning blocks dominate a transcript and most of the time are not
+        // what is being read, so whether they appear at all is a setting
+        // rather than a per-block choice.
+        {
+            let list = gtk::ListBox::builder()
+                .selection_mode(gtk::SelectionMode::None)
+                .css_classes(["boxed-list"])
+                .build();
+            let row = adw::ActionRow::builder()
+                .title("Show reasoning")
+                .subtitle("Thinking blocks in the transcript")
+                .build();
+            let toggle = gtk::Switch::builder()
+                .active(crate::ui::chat_view::thinking_shown())
+                .valign(gtk::Align::Center)
+                .build();
+            let handler = self.on_thinking_toggled.clone();
+            toggle.connect_state_set(move |_, shown| {
+                if let Some(f) = handler.borrow().clone() {
+                    f(shown);
+                }
+                glib::Propagation::Proceed
+            });
+            row.add_suffix(&toggle);
+            list.append(&row);
+            self.details_content
+                .append(&details_section("View", list.upcast()));
+        }
+
+        // Above usage: it is a control, and controls are what the panel is
+        // opened for; statistics are read on the way past.
+
+        // Last, and in this order. Usage is the thing read in passing while
+        // working, so it goes first; the bridge is set up once and then
+        // ignored; git is a block of controls wanted only when the user has
+        // deliberately come looking for it, and at the top it pushed the
+        // statistics off the first screenful.
+        if let Some(bridge) = bridge {
+            self.details_content.append(&bridge);
+        }
+        if let Some(git) = git {
+            self.details_content.append(&git);
         }
     }
 
