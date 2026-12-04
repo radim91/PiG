@@ -27,6 +27,14 @@ const COMPOSER_MIN_HEIGHT: i32 = 76;
 /// Lines the composer grows to before it starts scrolling.
 const COMPOSER_MAX_LINES: i32 = 8;
 
+/// Tallest the composer may become before it scrolls.
+///
+/// Enforced by the scroller around the text view, not by `height_request`,
+/// which is only a minimum — measured, a 10,000-character paste grew the
+/// composer to 1103px against a request of 76 and swallowed the window up to
+/// the header bar.
+pub const COMPOSER_MAX_HEIGHT: i32 = COMPOSER_MAX_LINES * COMPOSER_LINE_HEIGHT;
+
 /// Vertical gap between the blocks of one turn.
 ///
 /// Three code blocks in a row sat almost flush at the previous 6px, reading as
@@ -222,11 +230,41 @@ impl ChatView {
         // twice the height of the 34px send button. The text view is placed
         // directly instead and its height driven from the line count, which is
         // both predictable and exactly what was wanted.
+        //
+        // `height_request` alone does **not** cap it: it is a minimum, and a
+        // GtkTextView's natural height is its whole content. Measured, a
+        // 10,000-character paste grew the composer to 1103px against a
+        // request of 76, swallowing the window up to the header bar. The cap
+        // therefore needs `size_request` *plus* a vertical scroll policy, so
+        // the overflow scrolls instead of expanding.
+        // Wrapped lines are what the user sees, and `line_count()` does not
+        // count them: text pasted without newlines is one "line" however wide
+        // the window makes it. The height is therefore driven from the
+        // view's own measurement, clamped to the cap.
+        // The scroller is what actually enforces the cap. `max_content_height`
+        // bounds it, `propagate_natural_height` lets it shrink to one line
+        // when the text is short, and the policy makes the overflow scroll.
+        let entry_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .propagate_natural_height(true)
+            .max_content_height(COMPOSER_MAX_HEIGHT.max(COMPOSER_MIN_HEIGHT))
+            .hexpand(true)
+            .vexpand(false)
+            .child(&entry)
+            .build();
+
+        // A scrolled window reports a 58px minimum of its own (measured), so
+        // the one-line case is pinned by the text view's own request rather
+        // than left to it.
         let set_height = {
             let entry = entry.clone();
-            move |lines: i32| {
-                let lines = lines.clamp(1, COMPOSER_MAX_LINES);
-                entry.set_height_request((lines * COMPOSER_LINE_HEIGHT).max(COMPOSER_MIN_HEIGHT));
+            move |_lines: i32| {
+                entry.set_size_request(-1, -1);
+                let (_, natural, _, _) = entry.measure(gtk::Orientation::Vertical, -1);
+                if natural < COMPOSER_MIN_HEIGHT {
+                    entry.set_size_request(-1, COMPOSER_MIN_HEIGHT);
+                }
             }
         };
         set_height(1);
@@ -409,7 +447,7 @@ impl ChatView {
         // with the controls row sitting on the card beneath it rather than
         // looking like part of the same strip.
         entry.add_css_class("pig-composer-input");
-        composer_card.append(&entry);
+        composer_card.append(&entry_scroller);
         composer_card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         composer_card.append(&controls);
 
@@ -743,6 +781,26 @@ impl ChatView {
     ///
     /// `rendered_text` deliberately skips these to avoid double-counting, so
     /// the self-test needs its own way to see them.
+    /// Actual and requested composer height, for the self-test.
+    /// Height the composer asks the window for.
+    ///
+    /// The *natural* height of whatever sits in the composer card, measured
+    /// rather than read from an allocation: that is what decides how much of
+    /// the window the composer takes, and it is defined even before a layout
+    /// pass has run.
+    pub fn entry_height(&self) -> i32 {
+        let widget: gtk::Widget = match self.entry.parent() {
+            Some(p) if p.is::<gtk::ScrolledWindow>() => p,
+            _ => self.entry.clone().upcast(),
+        };
+        let (_, natural, _, _) = widget.measure(gtk::Orientation::Vertical, -1);
+        natural
+    }
+
+    pub fn entry_height_request(&self) -> i32 {
+        self.entry.height_request()
+    }
+
     /// Expand every expander row, for the self-test.
     pub fn expand_all(&self) {
         fn walk(widget: &gtk::Widget) {

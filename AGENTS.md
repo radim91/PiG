@@ -778,6 +778,17 @@ sidebar_scroll = 0
   and two popovers over one entry would need a rule about which wins. Which list shows
   is decided by the cursor position, and the same rule decides what an accepted row
   inserts.
+  **The composer is capped by a scroller, not by `height_request`.** A request is a
+  *minimum*; a `GtkTextView`'s natural height is its whole content, so it grew past the
+  cap regardless. Measured: a paste without newlines reached 1103px against a request
+  of 76 — the composer swallowed the window up to the header bar — and text with many
+  newlines reached 3638px against a request of 272.
+
+  `buffer.line_count()` was the second half of the fault: it counts `\n`-separated
+  lines, so a paste with none is one "line" however wide the window wraps it. The cap
+  is now `max_content_height` on a scroller around the text view, with
+  `propagate_natural_height` so a single line is still one line tall.
+
   **A pasted wall of text is folded in the transcript** (`long_text.rs`). A user
   message is echoed verbatim, so pasting a file buried the conversation under it. Over
   1200 characters *or* 20 lines, the turn shows an opening, a summary of what was left

@@ -3976,6 +3976,31 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     session.load(Vec::new());
                 }
 
+                {
+                    // The composer must not grow past its cap, however the
+                    // text is shaped.
+                    for (name, text) in [
+                        ("one line", "x".repeat(20)),
+                        ("wrapped no newlines", "word ".repeat(2000)),
+                        ("many newlines", "line\n".repeat(200)),
+                    ] {
+                        session.view.set_input(&text);
+                        for _ in 0..10 {
+                            tick().await;
+                        }
+                        let h = session.view.entry_height();
+                        let cap = ui::chat_view::COMPOSER_MAX_HEIGHT;
+                        eprintln!(
+                            "SELFTEST: composer {name}: height={h} cap={cap} within_cap={}",
+                            h <= cap,
+                        );
+                    }
+                    session.view.set_input("");
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                }
+
                 // The switch marker's lifecycle, against the real session:
                 // it cannot be unit tested because ChatSession builds widgets.
                 let before = session.is_switching();
