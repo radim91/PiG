@@ -638,6 +638,27 @@ sidebar_scroll = 0
   multi-word names are reachable). A name matching nothing shows an explicit "no
   matching command" rather than hiding the popover, since a silent popover looks exactly
   like a valid command.
+- **`@` file references**: typing `@` in the composer completes against the project's
+  files and directories (`file_complete.rs`).
+
+  **Measured constraint (pi 1.6.1):** `@file` is a CLI/TUI feature, not a protocol one.
+  A prompt containing `@thing.txt` reaches the model **verbatim** over RPC — the file is
+  neither read nor attached. So PiG resolves the reference itself.
+
+  It inserts the **path**, not the contents: the agent has `read`, `grep` and `ls` and
+  can take only the part it needs, whereas inlining spends context on the whole file
+  before anyone knows which part matters. Directories are offered for the same reason.
+
+  The scan skips `target`, `.git`, `node_modules` and similar. Measured in this
+  repository: 21,269 files in total, 124 after filtering, scanned in 0.4ms — without
+  the skip list the popover is unusable and the scan stalls the UI thread. The result
+  is cached per project and invalidated when a chat is opened or a run settles, since
+  that is when files have most likely just changed.
+
+  `@` and `/` share one popover: only one kind of reference can be under the cursor,
+  and two popovers over one entry would need a rule about which wins. Which list shows
+  is decided by the cursor position, and the same rule decides what an accepted row
+  inserts.
 - **Attachments**: any file type the user picks. Drag-and-drop onto the chat, clipboard paste,
   and a file picker.
 

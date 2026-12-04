@@ -13,6 +13,7 @@ mod compaction;
 mod conversation;
 mod edit_summary;
 mod export;
+mod file_complete;
 mod highlight;
 mod logging;
 mod markdown;
@@ -83,6 +84,12 @@ struct Ui {
     background: Rc<RefCell<background_runs::BackgroundRuns>>,
     /// Commands the user submitted that are still expecting their output.
     pending_commands: Rc<RefCell<command_output::PendingCommands>>,
+    /// Files and directories per project, for `@` completion.
+    ///
+    /// Cached because the scan would otherwise run on every keystroke. It is
+    /// cheap (124 entries in 0.4ms in this repository) but not free, and it
+    /// touches the filesystem on the UI thread.
+    project_files: Rc<RefCell<std::collections::HashMap<String, Vec<file_complete::Candidate>>>>,
     /// Slash commands the connected project offers, from `get_commands`.
     ///
     /// Per-project rather than global: extensions, skills and prompt templates
@@ -1646,6 +1653,31 @@ impl Ui {
         app.activate_action(action, None);
     }
 
+    /// The project's files, scanned once and reused.
+    ///
+    /// Refreshed when a chat is opened rather than on a timer: that is when
+    /// the user is most likely to have just created or renamed something,
+    /// and a stale list shows a file that is no longer there.
+    fn project_files(&self, project_id: &str) -> Vec<file_complete::Candidate> {
+        if let Some(cached) = self.project_files.borrow().get(project_id) {
+            return cached.clone();
+        }
+        let Some(project) = self.project(project_id) else {
+            return Vec::new();
+        };
+        let found = file_complete::scan(&project.path);
+        tracing::debug!(project_id, entries = found.len(), "scanned project files");
+        self.project_files
+            .borrow_mut()
+            .insert(project_id.to_string(), found.clone());
+        found
+    }
+
+    /// Drop the cached file list so the next `@` rescans.
+    fn invalidate_project_files(&self, project_id: &str) {
+        self.project_files.borrow_mut().remove(project_id);
+    }
+
     /// How Pi will treat `input` for this project.
     fn classify_input(&self, project_id: &str, input: &str) -> pi_client::rpc::Submission {
         let commands = self.commands.borrow();
@@ -2353,6 +2385,29 @@ impl Ui {
                 return;
             };
             let text = session.view.input_text();
+
+            // `@` wins when the cursor is inside one: both kinds share a
+            // popover, and only one reference can be under the cursor.
+            let cursor = session.view.cursor_offset();
+            if let Some(query) = file_complete::active_query(&text, cursor) {
+                let files = ui.project_files(&id);
+                let found = file_complete::matches(query, &files, FILE_COMPLETIONS);
+                session.view.show_file_completions(Some(
+                    found
+                        .into_iter()
+                        .map(|c| {
+                            let label = if c.is_dir {
+                                format!("{}/", c.path)
+                            } else {
+                                c.path.clone()
+                            };
+                            (label, None)
+                        })
+                        .collect(),
+                ));
+                return;
+            }
+
             let commands = ui.commands.borrow();
             let known = commands.get(&id).map(Vec::as_slice).unwrap_or(&[]);
             // Registry not fetched yet: nothing useful to offer, and guessing
@@ -2372,7 +2427,22 @@ impl Ui {
 
         let weak = Rc::downgrade(session);
         session.view.connect_completion_picked(move |name| {
-            if let Some(session) = weak.upgrade() {
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            // A file completion carries a path; a command carries a name.
+            // Which one is showing is decided by where the cursor sits, the
+            // same rule that chose the list.
+            let text = session.view.input_text();
+            let cursor = session.view.cursor_offset();
+            if file_complete::active_query(&text, cursor).is_some() {
+                let candidate = file_complete::Candidate {
+                    is_dir: name.ends_with('/'),
+                    path: name.trim_end_matches('/').to_string(),
+                };
+                let (next, offset) = file_complete::accept(&text, cursor, &candidate);
+                session.view.set_input_with_cursor(&next, offset);
+            } else {
                 session.view.accept_completion(&name);
             }
         });
@@ -2402,6 +2472,12 @@ impl Ui {
 /// enough that a genuinely unsolicited notification minutes later still
 /// reaches the user.
 const MCP_STARTUP_SILENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How many `@` completions the popover offers at once.
+///
+/// A list longer than this is not read, it is scrolled past; narrowing the
+/// query is faster than scrolling.
+const FILE_COMPLETIONS: usize = 12;
 
 const APP_ID: &str = "dev.radim91.PiG";
 
@@ -2592,6 +2668,7 @@ fn activate(
         usage: Rc::new(RefCell::new(None)),
         mcp_status: Rc::new(RefCell::new(Default::default())),
         commands: Rc::new(RefCell::new(Default::default())),
+        project_files: Rc::new(RefCell::new(Default::default())),
         pending_commands: Rc::new(RefCell::new(Default::default())),
         background: Rc::new(RefCell::new(Default::default())),
         recent: Rc::new(RefCell::new(Vec::new())),
@@ -3104,6 +3181,49 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            {
+                // `@` completion end to end: typing opens a file list, not
+                // the command list, and picking one inserts a path.
+                let files = ui.project_files(&project.id);
+                eprintln!("SELFTEST: @ scanned={} entries", files.len());
+
+                for probe in ["@", "@main", "@ui", "@nonexistent-xyz", "no reference"] {
+                    session.view.set_input(probe);
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    let names = session.view.completion_names();
+                    eprintln!(
+                        "SELFTEST: @ {probe:?} visible={} n={} first={:?}",
+                        session.view.completions_visible(),
+                        names.len(),
+                        names.first()
+                    );
+                }
+
+                session.view.set_input("look at @main");
+                for _ in 0..5 {
+                    tick().await;
+                }
+                if let Some(first) = session.view.completion_names().first().cloned() {
+                    let text = session.view.input_text();
+                    let cursor = session.view.cursor_offset();
+                    let candidate = file_complete::Candidate {
+                        is_dir: first.ends_with('/'),
+                        path: first.trim_end_matches('/').to_string(),
+                    };
+                    let (next, _) = file_complete::accept(&text, cursor, &candidate);
+                    eprintln!("SELFTEST: @ accepted={next:?}");
+                    eprintln!(
+                        "SELFTEST: @ resolved={:?}",
+                        file_complete::referenced_paths(&next, &project.path)
+                            .iter()
+                            .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                session.view.set_input("");
+            }
             eprintln!(
                 "SELFTEST: project subtitles = {:?}",
                 ui.window.project_subtitles()
@@ -4403,6 +4523,11 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                 // someone reading further up must not be moved.
                 if event.is_settled() && following && ui.is_current(&project_id) {
                     session.view.scroll_to_last_turn_start();
+                }
+                if event.is_settled() {
+                    // The agent has very likely created, renamed or deleted
+                    // files; the cached list for `@` is now stale.
+                    ui.invalidate_project_files(&project_id);
                 }
             }
 

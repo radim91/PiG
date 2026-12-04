@@ -854,6 +854,24 @@ impl ChatView {
     /// *what* matches is `pi-client`'s job and is unit tested there, so this
     /// is only rendering.
     pub fn show_completions(&self, completions: Option<Vec<(String, Option<String>)>>) {
+        self.show_completion_rows(completions, "/", "No matching command")
+    }
+
+    /// Show `@` file completions, or hide the popover.
+    ///
+    /// Shares the command popover: two popovers over one entry would need
+    /// rules about which wins, and only one kind of reference can be under
+    /// the cursor at a time.
+    pub fn show_file_completions(&self, completions: Option<Vec<(String, Option<String>)>>) {
+        self.show_completion_rows(completions, "@", "No matching file")
+    }
+
+    fn show_completion_rows(
+        &self,
+        completions: Option<Vec<(String, Option<String>)>>,
+        prefix: &str,
+        empty_label: &str,
+    ) {
         let Some(completions) = completions else {
             self.command_popover.popdown();
             return;
@@ -868,14 +886,14 @@ impl ChatView {
             // Say so rather than hiding: a silent popover looks the same as a
             // valid command, which is how a typo reaches submission.
             let row = adw::ActionRow::builder()
-                .title("No matching command")
+                .title(empty_label)
                 .css_classes(["dim-label"])
                 .build();
             self.command_list.append(&row);
         } else {
             for (name, description) in &completions {
                 let row = adw::ActionRow::builder()
-                    .title(glib::markup_escape_text(&format!("/{name}")))
+                    .title(glib::markup_escape_text(&format!("{prefix}{name}")))
                     .activatable(true)
                     .build();
                 if let Some(d) = description {
@@ -908,6 +926,32 @@ impl ChatView {
         self.entry.buffer().set_text(&format!("/{name} "));
         let buffer = self.entry.buffer();
         buffer.place_cursor(&buffer.end_iter());
+        self.command_popover.popdown();
+        self.entry.grab_focus();
+    }
+
+    /// Where the cursor is, as a byte offset into `input_text`.
+    ///
+    /// A byte offset because the completion rules work on `&str`; GTK counts
+    /// characters, so the two have to be converted rather than assumed equal.
+    pub fn cursor_offset(&self) -> usize {
+        let buffer = self.entry.buffer();
+        let iter = buffer.iter_at_mark(&buffer.get_insert());
+        let chars = iter.offset() as usize;
+        self.input_text()
+            .char_indices()
+            .nth(chars)
+            .map(|(i, _)| i)
+            .unwrap_or_else(|| self.input_text().len())
+    }
+
+    /// Replace the text and put the cursor at `offset` bytes.
+    pub fn set_input_with_cursor(&self, text: &str, offset: usize) {
+        let buffer = self.entry.buffer();
+        buffer.set_text(text);
+        let chars = text[..offset.min(text.len())].chars().count() as i32;
+        let iter = buffer.iter_at_offset(chars);
+        buffer.place_cursor(&iter);
         self.command_popover.popdown();
         self.entry.grab_focus();
     }
