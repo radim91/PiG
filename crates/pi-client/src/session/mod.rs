@@ -6,6 +6,7 @@
 
 pub mod discovery;
 pub mod entry;
+pub mod stats;
 
 pub use discovery::{
     session_dir_name, sessions_dir_for_project, validate_session_name, NameError, SessionFile,

@@ -29,6 +29,7 @@ mod qr;
 mod recent;
 mod runtime;
 mod session_ui;
+mod stats_format;
 mod ui;
 mod usage;
 
@@ -211,6 +212,59 @@ impl Ui {
         }
         drop(bridge);
         self.refresh_bridge_panel();
+    }
+
+    /// Aggregate usage across every session on disk and show it.
+    fn show_statistics(&self) {
+        use pi_client::session::stats;
+
+        let root = self.sessions_root.as_ref().clone();
+        let ui = self.clone();
+        let runtime = self.runtime.clone();
+
+        glib::spawn_future_local(async move {
+            // Off the UI thread: 66 files measured at 0.3s, and a directory
+            // that has grown for a year is the case worth not blocking on.
+            let report = runtime
+                .spawn(async move {
+                    let mut report = stats::UsageReport::default();
+                    let Ok(projects) = std::fs::read_dir(&root) else {
+                        return stats::finish(report);
+                    };
+                    for project in projects.flatten() {
+                        let Ok(files) = std::fs::read_dir(project.path()) else {
+                            continue;
+                        };
+                        for file in files.flatten() {
+                            if file.path().extension().is_some_and(|e| e == "jsonl") {
+                                if let Ok(text) = std::fs::read_to_string(file.path()) {
+                                    stats::accumulate(&text, &mut report);
+                                }
+                            }
+                        }
+                    }
+                    stats::finish(report)
+                })
+                .await;
+
+            match report {
+                Ok(report) => {
+                    tracing::info!(
+                        sessions = report.sessions,
+                        models = report.models.len(),
+                        malformed = report.malformed,
+                        "usage statistics aggregated"
+                    );
+                    ui::stats_dialog::present(&ui.window.window, &report);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "statistics task failed");
+                    ui.window.present(&Presentation::Toast {
+                        message: "Could not read usage statistics".into(),
+                    });
+                }
+            }
+        });
     }
 
     /// Edit the global defaults new chats start with.
@@ -3560,6 +3614,14 @@ fn activate(
     ));
     app.add_action(&settings);
 
+    let statistics = gtk::gio::SimpleAction::new("statistics", None);
+    statistics.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| ui.show_statistics()
+    ));
+    app.add_action(&statistics);
+
     // Persist volatile UI state on close rather than on every resize.
     {
         let paths = paths.clone();
@@ -4297,6 +4359,50 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         );
                         eprintln!("SELFTEST: model_check {probe} -> {got:?}");
                     }
+                }
+
+                {
+                    // Statistics against the user's real session directory.
+                    use pi_client::session::stats;
+                    let started = std::time::Instant::now();
+                    let mut report = stats::UsageReport::default();
+                    if let Ok(projects) = std::fs::read_dir(ui.sessions_root.as_ref()) {
+                        for project in projects.flatten() {
+                            if let Ok(files) = std::fs::read_dir(project.path()) {
+                                for f in files.flatten() {
+                                    if f.path().extension().is_some_and(|e| e == "jsonl") {
+                                        if let Ok(t) = std::fs::read_to_string(f.path()) {
+                                            stats::accumulate(&t, &mut report);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let report = stats::finish(report);
+                    eprintln!(
+                        "SELFTEST: stats sessions={} models={} malformed={} tokens={} cost={} in {:?}",
+                        report.sessions,
+                        report.models.len(),
+                        report.malformed,
+                        stats_format::tokens(report.total_tokens()),
+                        stats_format::cost(report.total_cost()),
+                        started.elapsed(),
+                    );
+                    for m in report.models.iter().take(4) {
+                        eprintln!(
+                            "SELFTEST:   {} {} {} avg {} ctx {}",
+                            m.model,
+                            stats_format::in_out(m),
+                            stats_format::cost(m.cost),
+                            stats_format::seconds(m.mean_seconds()),
+                            stats_format::context(m.mean_context(), m.peak_context()),
+                        );
+                    }
+                    eprintln!(
+                        "SELFTEST: stats action={}",
+                        app.list_actions().iter().any(|a| a == "statistics")
+                    );
                 }
 
                 // The switch marker's lifecycle, against the real session:

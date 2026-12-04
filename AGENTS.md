@@ -781,6 +781,33 @@ strip.
   child hangs with nobody to answer it. 4ms on this repository.
 
 - **Token usage statistics**: per chat and per project, from `get_session_stats` and message usage.
+- **Usage statistics**: aggregated across every session on disk, from the primary menu
+  (`pi-client`'s `session/stats.rs`, `ui/stats_dialog.rs`, `stats_format.rs`). Per
+  model: turns, fresh tokens in/out, cache reads, cost, mean turn duration, mean and
+  peak context. Measured on a real directory: 66 files in 266ms, read off the UI
+  thread.
+
+  Read from the files rather than from a running child: most of the chats being
+  summarised have no child and never will, and `get_session_stats` answers for one
+  session at a time.
+
+  **`cost` is an object, not a number** — a per-component breakdown with a `total`.
+  Deserializing it as a float silently drops every price, which looks exactly like a
+  free model. A local provider genuinely reports zero, so the two are otherwise
+  indistinguishable.
+
+  **Cache reads are counted apart from fresh input.** Measured over 3027 turns of one
+  model: 6,340 fresh input tokens against 1.35 **billion** cache reads — 445k per turn,
+  since each turn re-reads the whole conversation. Summing them makes "tokens in" a
+  statement about context length rather than about what was sent, and the headline
+  total went from a meaningless 1.9B to 5.5M once separated.
+
+  Mean context averages only turns that *reported* one: a failed turn reports zero, and
+  including those produces a figure no real turn ran with. The peak is shown beside it
+  when meaningfully larger, since that is what decides whether a model's window is big
+  enough. Unreadable records are counted and surfaced — a silent under-count reads as
+  tokens that were never spent.
+
 - **Compaction**: manual `compact` plus a `set_auto_compaction` toggle, paired with the
   context-usage indicator since compaction is the action that follows a full context.
 
