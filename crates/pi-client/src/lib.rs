@@ -13,6 +13,7 @@
 //! - [`project`] — registry, `projects.toml`, permission policy, child lifecycle
 //! - [`config`] — XDG paths, `config.toml`, `state.toml`
 
+pub mod bridge;
 pub mod config;
 pub mod project;
 pub mod rpc;

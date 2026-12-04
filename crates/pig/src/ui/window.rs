@@ -354,6 +354,7 @@ impl MainWindow {
         &self,
         usage: Option<&crate::usage::UsageSummary>,
         mcp: &[pi_client::project::McpServer],
+        bridge: Option<gtk::Widget>,
     ) {
         while let Some(child) = self.details_content.first_child() {
             self.details_content.remove(&child);
@@ -386,6 +387,12 @@ impl MainWindow {
             list.append(&row);
             self.details_content
                 .append(&details_section("View", list.upcast()));
+        }
+
+        // Above usage: it is a control, and controls are what the panel is
+        // opened for; statistics are read on the way past.
+        if let Some(bridge) = bridge {
+            self.details_content.append(&bridge);
         }
 
         match usage.filter(|u| !u.is_empty()) {
@@ -782,7 +789,7 @@ fn placeholder() -> adw::StatusPage {
 }
 
 /// A titled section of the details panel.
-fn details_section(title: &str, body: gtk::Widget) -> gtk::Widget {
+pub(crate) fn details_section(title: &str, body: gtk::Widget) -> gtk::Widget {
     let section = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
         .spacing(6)

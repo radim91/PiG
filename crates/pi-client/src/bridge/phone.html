@@ -1,0 +1,176 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>PiG</title>
+<style>
+  :root { --bg:#1d1d20; --fg:#f6f5f4; --dim:#9a9996; --card:#2a2a2e; --accent:#78aeed; }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#fafafa; --fg:#241f31; --dim:#5e5c64; --card:#fff; --accent:#1c71d8; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin:0; background:var(--bg); color:var(--fg);
+    font:16px/1.5 system-ui,-apple-system,"Cantarell",sans-serif;
+    padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  header {
+    position:sticky; top:0; background:var(--bg); padding:12px 16px;
+    border-bottom:1px solid color-mix(in srgb, var(--fg) 12%, transparent);
+    display:flex; align-items:center; gap:10px;
+  }
+  #dot { width:10px; height:10px; border-radius:50%; background:var(--dim); flex:none; }
+  #dot.live { background:#2ec27e; }
+  #dot.run  { background:var(--accent); animation:pulse 1.2s infinite; }
+  #dot.err  { background:#e01b24; }
+  @keyframes pulse { 50% { opacity:.3 } }
+  #title { font-weight:600; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  main { padding:16px; display:flex; flex-direction:column; gap:12px; }
+  .msg { background:var(--card); border-radius:12px; padding:12px 14px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .msg.user { border-left:3px solid var(--accent); }
+  .tool { color:var(--dim); font-size:14px; font-family:ui-monospace,monospace; }
+  .note { color:var(--dim); font-size:14px; text-align:center; padding:8px; }
+  .note.warn { color:#e5a50a; }
+</style>
+
+<header>
+  <span id="dot"></span>
+  <span id="title">Connecting…</span>
+</header>
+<main id="log"></main>
+
+<script>
+// The token travels in the URL fragment, never the query string: a fragment
+// is not sent to the server, so it stays out of access logs and out of the
+// Referer of anything this page links to.
+const token = new URLSearchParams(location.hash.slice(1)).get('t');
+const log = document.getElementById('log');
+const dot = document.getElementById('dot');
+const title = document.getElementById('title');
+
+// Drop the token from the address bar once read, so a screenshot or a
+// shoulder-surfer does not capture it.
+if (token) history.replaceState(null, '', location.pathname);
+
+function note(text, warn) {
+  const el = document.createElement('div');
+  el.className = 'note' + (warn ? ' warn' : '');
+  el.textContent = text;
+  log.append(el);
+  return el;
+}
+
+// Appending is only pinned to the bottom when the reader is already there,
+// so scrolling back over a long reply is not yanked away by the next delta.
+function atBottom() {
+  return window.innerHeight + window.scrollY >= document.body.scrollHeight - 80;
+}
+function append(el) {
+  const follow = atBottom();
+  log.append(el);
+  if (follow) window.scrollTo(0, document.body.scrollHeight);
+}
+
+let current = null;
+function delta(text) {
+  if (!current) {
+    current = document.createElement('div');
+    current.className = 'msg';
+    append(current);
+  }
+  const follow = atBottom();
+  current.textContent += text;
+  if (follow) window.scrollTo(0, document.body.scrollHeight);
+}
+
+function message(role, text) {
+  // `message_end` is authoritative: it replaces what the deltas accumulated
+  // rather than being appended to them.
+  if (current) { current.remove(); current = null; }
+  const el = document.createElement('div');
+  el.className = 'msg' + (role === 'user' ? ' user' : '');
+  el.textContent = text;
+  append(el);
+}
+
+function handle(u) {
+  switch (u.kind) {
+    case 'delta':   delta(u.text); break;
+    case 'message': message(u.role, u.text); break;
+    case 'tool': {
+      const el = document.createElement('div');
+      el.className = 'msg tool';
+      el.textContent = u.summary ? `${u.name}: ${u.summary}` : u.name;
+      append(el);
+      break;
+    }
+    case 'running':
+      dot.className = u.running ? 'run' : 'live';
+      if (!u.running && current) { current = null; }
+      break;
+    case 'chat':
+      title.textContent = u.title ? `${u.project} · ${u.title}` : u.project;
+      break;
+    case 'lagged':
+      // Said out loud: a transcript with holes that claims to be complete
+      // is worse than one that admits the gap.
+      note(`${u.skipped} updates were missed`, true);
+      break;
+  }
+}
+
+if (!token) {
+  dot.className = 'err';
+  title.textContent = 'No access token';
+  note('Open this page from the QR code in PiG.', true);
+} else {
+  connect();
+}
+
+function connect() {
+  // EventSource cannot set headers, so the stream is read with fetch and
+  // parsed here. The token therefore stays in a header rather than a query
+  // parameter, which is the whole point.
+  fetch('/api/stream', { headers: { Authorization: 'Bearer ' + token } })
+    .then(async (response) => {
+      if (response.status === 401) {
+        dot.className = 'err';
+        title.textContent = 'Access refused';
+        note('This link is no longer valid. Scan the QR code again.', true);
+        return;
+      }
+      if (!response.ok) throw new Error('HTTP ' + response.status);
+
+      dot.className = 'live';
+      title.textContent = 'Connected';
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        // Records are separated by a blank line; a partial one stays in the
+        // buffer until the rest arrives.
+        let cut;
+        while ((cut = buffer.indexOf('\n\n')) !== -1) {
+          const record = buffer.slice(0, cut);
+          buffer = buffer.slice(cut + 2);
+          if (!record.startsWith('data: ')) continue;
+          try { handle(JSON.parse(record.slice(6))); }
+          catch (e) { console.warn('bad record', e); }
+        }
+      }
+      throw new Error('stream ended');
+    })
+    .catch((e) => {
+      // A phone sleeps and the connection dies; reconnecting is the normal
+      // case, not an error worth shouting about.
+      dot.className = 'err';
+      title.textContent = 'Reconnecting…';
+      console.warn(e);
+      setTimeout(connect, 2000);
+    });
+}
+</script>

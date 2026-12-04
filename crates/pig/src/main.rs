@@ -21,6 +21,7 @@ mod model_picker;
 mod notify;
 mod permissions;
 mod project_host;
+mod qr;
 mod recent;
 mod runtime;
 mod session_ui;
@@ -91,6 +92,13 @@ struct Ui {
     /// cheap (124 entries in 0.4ms in this repository) but not free, and it
     /// touches the filesystem on the UI thread.
     project_files: Rc<RefCell<std::collections::HashMap<String, Vec<file_complete::Candidate>>>>,
+    /// Tokio handle, for the bridge's server tasks.
+    runtime: Rc<RuntimeHandle>,
+    /// The phone bridge, when running, and what the panel shows about it.
+    ///
+    /// Read-only by construction: `Mirror` has no command channel, so the
+    /// phone can watch and nothing else.
+    bridge: Rc<RefCell<BridgeState>>,
     /// Whether a finished run raises a desktop notification.
     notify_on_finish: Rc<bool>,
     /// Slash commands the connected project offers, from `get_commands`.
@@ -99,6 +107,15 @@ struct Ui {
     /// can all be project-scoped, so two projects need not offer the same set.
     /// Empty means "not known yet", which `classify` treats as "let Pi decide".
     commands: Rc<RefCell<std::collections::HashMap<String, Vec<pi_client::rpc::CommandInfo>>>>,
+}
+
+/// The phone bridge's runtime state.
+#[derive(Default)]
+struct BridgeState {
+    ui: ui::bridge_panel::BridgeUi,
+    /// Live updates go here; the server reads from it.
+    mirror: Option<std::sync::Arc<pi_client::bridge::state::Mirror>>,
+    running: Option<pi_client::bridge::server::Bridge>,
 }
 
 #[derive(Clone)]
@@ -119,6 +136,139 @@ struct ProjectEntry {
 impl Ui {
     fn project(&self, id: &str) -> Option<ProjectEntry> {
         self.projects.borrow().iter().find(|p| p.id == id).cloned()
+    }
+
+    /// Start or stop the phone bridge.
+    ///
+    /// Starting always binds loopback first. Exposing it to the network is a
+    /// separate, explicitly consented step (`expose_bridge`), so flipping the
+    /// switch can never widen what is reachable.
+    fn set_bridge_running(&self, on: bool, runtime: &RuntimeHandle) {
+        if !on {
+            let mut bridge = self.bridge.borrow_mut();
+            if let Some(running) = bridge.running.take() {
+                runtime.handle().block_on(running.stop());
+            }
+            bridge.mirror = None;
+            bridge.ui = ui::bridge_panel::BridgeUi::Off;
+            drop(bridge);
+            self.refresh_bridge_panel();
+            return;
+        }
+
+        self.start_bridge(pi_client::bridge::addr::Exposure::Loopback, runtime);
+    }
+
+    /// Re-bind the bridge at `exposure`.
+    fn start_bridge(&self, exposure: pi_client::bridge::addr::Exposure, runtime: &RuntimeHandle) {
+        use pi_client::bridge::{addr, server, state::Mirror};
+
+        // Replacing a running bridge: the old socket has to go before the
+        // new one can take the port.
+        // Awaited, not just signalled: the replacement binds the same port
+        // and would otherwise race the old listener's release.
+        let previous = self.bridge.borrow_mut().running.take();
+        if let Some(previous) = previous {
+            runtime.handle().block_on(previous.stop());
+        }
+
+        let mirror = std::sync::Arc::new(Mirror::new());
+        let started =
+            runtime
+                .handle()
+                .block_on(server::start(exposure, addr::DEFAULT_PORT, mirror.clone()));
+
+        let mut bridge = self.bridge.borrow_mut();
+        match started {
+            Ok(running) => {
+                let url = addr::local_address()
+                    .filter(|_| exposure == addr::Exposure::Lan)
+                    .map(|host| addr::phone_url(host, running.addr.port(), running.token()));
+                bridge.ui = ui::bridge_panel::BridgeUi::On {
+                    exposure,
+                    url,
+                    port: running.addr.port(),
+                };
+                bridge.running = Some(running);
+                bridge.mirror = Some(mirror);
+            }
+            Err(e) => {
+                // A taken port is the common case and the message says which,
+                // rather than leaving the switch off with no explanation.
+                tracing::error!(error = %e, "bridge failed to start");
+                bridge.ui = ui::bridge_panel::BridgeUi::Failed(format!(
+                    "Could not listen on port {}: {e}",
+                    addr::DEFAULT_PORT
+                ));
+                bridge.mirror = None;
+            }
+        }
+        drop(bridge);
+        self.refresh_bridge_panel();
+    }
+
+    /// The bridge's section of the details panel, wired to its actions.
+    fn bridge_section(&self) -> Option<gtk::Widget> {
+        let state = self.bridge.borrow().ui.clone();
+
+        let toggle_ui = self.clone();
+        let expose_ui = self.clone();
+        Some(ui::bridge_panel::section(
+            &state,
+            move |on| {
+                let runtime = toggle_ui.runtime.clone();
+                toggle_ui.set_bridge_running(on, &runtime);
+            },
+            move || {
+                let ui = expose_ui.clone();
+                let parent = ui.window.window.clone();
+                ui::bridge_dialog::confirm_network_access(&parent, move || {
+                    let runtime = ui.runtime.clone();
+                    ui.start_bridge(pi_client::bridge::addr::Exposure::Lan, &runtime);
+                });
+            },
+        ))
+    }
+
+    /// Redraw the details panel so the bridge section reflects its state.
+    fn refresh_bridge_panel(&self) {
+        let current = self.current.borrow().clone();
+        if let Some(id) = current {
+            self.refresh_details(&id);
+        }
+    }
+
+    /// Mirror an event to any connected phone.
+    ///
+    /// Only the chat on screen is mirrored: the bridge shows "what I am
+    /// working on", and interleaving several projects into one feed would
+    /// make it unreadable.
+    fn mirror_event(&self, project_id: &str, event: &pi_client::rpc::Event) {
+        if !self.is_current(project_id) {
+            return;
+        }
+        let mirror = self.bridge.borrow().mirror.clone();
+        let Some(mirror) = mirror else {
+            return;
+        };
+        if let Some(update) = pi_client::bridge::feed::translate(event) {
+            mirror.publish(update);
+        }
+    }
+
+    /// Tell the phone which chat it is now watching, and drop the old one.
+    fn mirror_chat(&self, project_id: &str, title: &str) {
+        let mirror = self.bridge.borrow().mirror.clone();
+        let Some(mirror) = mirror else {
+            return;
+        };
+        // Without the reset the phone replays the previous chat's history as
+        // though it were this one.
+        mirror.reset();
+        mirror.publish(pi_client::bridge::state::Update::Chat {
+            project: self.name_of(project_id),
+            title: title.to_string(),
+        });
     }
 
     /// Tell the user a run finished, unless they are watching it.
@@ -716,7 +866,7 @@ impl Ui {
             session.view.hide_model_controls();
         }
         *self.usage.borrow_mut() = None;
-        self.window.set_details(None, &[]);
+        self.window.set_details(None, &[], None);
 
         // The chat list comes from the session store and needs no child,
         // so it renders before the connection is up.
@@ -911,6 +1061,14 @@ impl Ui {
         // Leaving a busy chat must not abort it.
         self.detach_running_chat(project_id);
 
+        // Rescan on the next `@`: opening a chat is when the user is most
+        // likely to have just created or renamed something.
+        self.invalidate_project_files(project_id);
+
+        // The phone follows the chat on screen, so it has to be told the
+        // moment that changes.
+        self.mirror_chat(project_id, &entry.title);
+
         let session = self.sessions.get_or_create(project_id);
         *session.session_path.borrow_mut() = Some(entry.path.clone());
 
@@ -1031,7 +1189,7 @@ impl Ui {
                     session.view.hide_model_controls();
                 }
                 *self.usage.borrow_mut() = None;
-                self.window.set_details(None, &[]);
+                self.window.set_details(None, &[], None);
                 self.window.clear_banner();
             }
         }
@@ -1844,8 +2002,9 @@ impl Ui {
             return;
         }
         let servers = self.mcp_servers(project_id);
+        let bridge = self.bridge_section();
         self.window
-            .set_details(self.usage.borrow().as_ref(), &servers);
+            .set_details(self.usage.borrow().as_ref(), &servers, bridge);
     }
 
     /// Configured MCP servers with whatever live state is known.
@@ -2742,6 +2901,8 @@ fn activate(
         commands: Rc::new(RefCell::new(Default::default())),
         project_files: Rc::new(RefCell::new(Default::default())),
         notify_on_finish: Rc::new(config.defaults.notify_on_finish),
+        bridge: Rc::new(RefCell::new(BridgeState::default())),
+        runtime: Rc::new(runtime.clone()),
         pending_commands: Rc::new(RefCell::new(Default::default())),
         background: Rc::new(RefCell::new(Default::default())),
         recent: Rc::new(RefCell::new(Vec::new())),
@@ -3278,6 +3439,56 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            {
+                use pi_client::bridge::addr::Exposure;
+                // The bridge end to end, through the real UI path.
+                let runtime = ui.runtime.clone();
+                ui.set_bridge_running(true, &runtime);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                let (loop_ok, port) = match &ui.bridge.borrow().ui {
+                    ui::bridge_panel::BridgeUi::On {
+                        exposure,
+                        url,
+                        port,
+                    } => (*exposure == Exposure::Loopback && url.is_none(), *port),
+                    other => {
+                        eprintln!("SELFTEST: bridge failed {other:?}");
+                        (false, 0)
+                    }
+                };
+                eprintln!("SELFTEST: bridge loopback_default={loop_ok} port={port}");
+
+                // Exposing it must produce a QR URL with the token in the
+                // fragment, and a panel line that does not show the token.
+                ui.start_bridge(Exposure::Lan, &runtime);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                if let ui::bridge_panel::BridgeUi::On { url: Some(url), .. } =
+                    &ui.bridge.borrow().ui
+                {
+                    let shown = ui::bridge_panel::url_without_token(url);
+                    eprintln!(
+                        "SELFTEST: bridge url_has_fragment={} shown_hides_token={} qr={}",
+                        url.contains("/#t="),
+                        !shown.contains("#"),
+                        qr::encode(url).map(|m| m.size).unwrap_or(0),
+                    );
+                } else {
+                    // Legitimate when offline; the loopback checks above
+                    // still cover the path that does not need a network.
+                    eprintln!("SELFTEST: bridge no lan address");
+                }
+
+                ui.set_bridge_running(false, &runtime);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                let stopped = matches!(ui.bridge.borrow().ui, ui::bridge_panel::BridgeUi::Off);
+                eprintln!("SELFTEST: bridge stopped={stopped}");
+            }
             {
                 // The suppression rule against the real window, which is
                 // focused during the self-test. A watched run must stay
@@ -4576,6 +4787,11 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
 
         UiMessage::Event { project_id, event } => {
             tracing::debug!(project_id = %project_id, event = event.type_name(), "event");
+
+            // Mirror before any of the UI handling below: a phone watching a
+            // run should see it at the same time the window does, not after
+            // whatever rebuilding this event triggers.
+            ui.mirror_event(&project_id, &event);
 
             // A chat the user walked away from reports under its own key, not
             // the project's. Its run is finished with: stop the child it was

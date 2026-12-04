@@ -1,0 +1,411 @@
+//! The bridge's HTTP server.
+//!
+//! Three endpoints, all read-only:
+//!
+//! ```text
+//! GET /            the phone page
+//! GET /api/stream  SSE: snapshot, then live updates
+//! GET /api/state   one-shot status, for a phone checking it is still live
+//! ```
+//!
+//! There is deliberately no endpoint that writes. Sending a prompt means
+//! being able to run `bash` as the user, which is a separate decision from
+//! being able to read a transcript.
+
+use super::addr::Exposure;
+use super::auth::{self, Throttle, Token};
+use super::state::Mirror;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::{Bytes, Frame};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpListener;
+
+/// The phone UI, compiled in so it works identically from a Flatpak sandbox.
+const PHONE_HTML: &str = include_str!("phone.html");
+
+type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+
+/// A running bridge.
+pub struct Bridge {
+    pub addr: SocketAddr,
+    pub exposure: Exposure,
+    token: Token,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    /// Resolves once the accept loop has dropped the listener.
+    stopped: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl Bridge {
+    /// The token, for building the QR URL.
+    pub fn token(&self) -> &str {
+        self.token.expose()
+    }
+
+    /// Stop serving, and wait for the socket to be released.
+    ///
+    /// Waiting matters: the accept loop holds the listener, so a `stop`
+    /// that only signals leaves the port bound for a moment afterwards and
+    /// an immediate re-bind fails with `EADDRINUSE`. Measured — restarting
+    /// the bridge to change exposure hit exactly that.
+    pub async fn stop(self) {
+        let _ = self.shutdown.send(());
+        let _ = self.stopped.await;
+    }
+}
+
+/// Shared state behind every request.
+struct Context {
+    token: Token,
+    throttle: Mutex<Throttle>,
+    mirror: Arc<Mirror>,
+}
+
+/// Start the bridge on `exposure`:`port`.
+///
+/// Binding is done here, eagerly, so "the port is taken" is reported to the
+/// caller rather than discovered later by a user whose QR code does not work.
+pub async fn start(exposure: Exposure, port: u16, mirror: Arc<Mirror>) -> std::io::Result<Bridge> {
+    let token = Token::generate();
+    let listener = TcpListener::bind(exposure.bind_addr(port)).await?;
+    let addr = listener.local_addr()?;
+
+    let context = Arc::new(Context {
+        token: token.clone(),
+        throttle: Mutex::new(Throttle::new()),
+        mirror,
+    });
+
+    let (shutdown, mut rx) = tokio::sync::oneshot::channel();
+    let (done, stopped) = tokio::sync::oneshot::channel();
+
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                _ = &mut rx => break,
+                accepted = listener.accept() => accepted,
+            };
+            let Ok((stream, peer)) = accepted else {
+                continue;
+            };
+            let context = context.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req| {
+                    let context = context.clone();
+                    async move { Ok::<_, Infallible>(route(req, context, peer).await) }
+                });
+                if let Err(e) = http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await
+                {
+                    tracing::debug!(error = %e, "bridge connection ended");
+                }
+            });
+        }
+        // Dropped explicitly before signalling, so a caller that re-binds
+        // the moment this resolves finds the port free.
+        drop(listener);
+        let _ = done.send(());
+        tracing::info!("bridge stopped");
+    });
+
+    tracing::info!(%addr, ?exposure, "bridge listening");
+    Ok(Bridge {
+        addr,
+        exposure,
+        token,
+        shutdown,
+        stopped,
+    })
+}
+
+async fn route(
+    req: Request<hyper::body::Incoming>,
+    context: Arc<Context>,
+    peer: SocketAddr,
+) -> Response<BoxBody> {
+    // Only GET exists. Answering anything else with 405 rather than 404
+    // keeps it honest that there is no write surface here at all.
+    if req.method() != Method::GET {
+        return status(StatusCode::METHOD_NOT_ALLOWED, "read-only bridge");
+    }
+
+    let path = req.uri().path().to_string();
+
+    // The page itself is unauthenticated: it carries no data, and it is what
+    // reads the token out of the URL fragment to authenticate everything
+    // else. Guarding it would make the QR code unopenable.
+    if path == "/" {
+        return html(PHONE_HTML);
+    }
+
+    let presented = req
+        .headers()
+        .get(hyper::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok());
+    let presented = auth::bearer(presented);
+
+    let verdict = {
+        let mut throttle = context.throttle.lock().expect("throttle");
+        auth::authorize(
+            &context.token,
+            presented,
+            &mut throttle,
+            std::time::Instant::now(),
+        )
+    };
+
+    if let Err(denied) = verdict {
+        tracing::warn!(%peer, ?denied, path, "bridge request refused");
+        return status(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+
+    match path.as_str() {
+        "/api/state" => json(r#"{"ok":true}"#),
+        "/api/stream" => stream(context),
+        _ => status(StatusCode::NOT_FOUND, "not found"),
+    }
+}
+
+/// Server-sent events: the snapshot, then everything that follows.
+fn stream(context: Arc<Context>) -> Response<BoxBody> {
+    let mut receiver = context.mirror.subscribe();
+    let snapshot = context.mirror.snapshot();
+
+    let events = async_stream::stream! {
+        for update in snapshot {
+            yield Ok(Frame::data(sse(&update)));
+        }
+        loop {
+            match receiver.recv().await {
+                Ok(update) => yield Ok(Frame::data(sse(&update))),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    // Said out loud rather than silently skipped: a
+                    // transcript with holes that claims to be complete is
+                    // worse than one that admits the gap.
+                    yield Ok(Frame::data(sse(&super::state::Update::Lagged { skipped })));
+                }
+                Err(_) => break,
+            }
+        }
+    };
+
+    Response::builder()
+        .header(hyper::header::CONTENT_TYPE, "text/event-stream")
+        .header(hyper::header::CACHE_CONTROL, "no-store")
+        // Without this a reverse proxy may hold the stream in a buffer and
+        // deliver it only once the run is over, which is exactly backwards.
+        .header("X-Accel-Buffering", "no")
+        .body(BodyExt::boxed(StreamBody::new(events)))
+        .expect("valid response")
+}
+
+fn sse(update: &super::state::Update) -> Bytes {
+    let json = serde_json::to_string(update).unwrap_or_else(|_| "{}".into());
+    // SSE frames are newline-delimited, so an embedded newline would split
+    // one record into two malformed ones. JSON escapes them, which is why
+    // the payload is serialized rather than interpolated.
+    Bytes::from(format!("data: {json}\n\n"))
+}
+
+fn html(body: &'static str) -> Response<BoxBody> {
+    Response::builder()
+        .header(hyper::header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .body(full(body))
+        .expect("valid response")
+}
+
+fn json(body: &'static str) -> Response<BoxBody> {
+    Response::builder()
+        .header(hyper::header::CONTENT_TYPE, "application/json")
+        .body(full(body))
+        .expect("valid response")
+}
+
+fn status(code: StatusCode, body: &'static str) -> Response<BoxBody> {
+    Response::builder()
+        .status(code)
+        .body(full(body))
+        .expect("valid response")
+}
+
+fn full(body: &'static str) -> BoxBody {
+    BodyExt::boxed(Full::new(Bytes::from_static(body.as_bytes())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::state::Update;
+
+    async fn running_bridge() -> (Bridge, Arc<Mirror>) {
+        let mirror = Arc::new(Mirror::new());
+        // Port 0: the OS picks a free one, so tests never collide.
+        let bridge = start(Exposure::Loopback, 0, mirror.clone())
+            .await
+            .expect("bridge starts");
+        (bridge, mirror)
+    }
+
+    async fn get(addr: SocketAddr, path: &str, token: Option<&str>) -> (u16, String) {
+        let client = reqwest::Client::new();
+        let mut req = client.get(format!("http://{addr}{path}"));
+        if let Some(token) = token {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let response = req.send().await.expect("request");
+        let status = response.status().as_u16();
+        (status, response.text().await.unwrap_or_default())
+    }
+
+    #[tokio::test]
+    async fn the_page_is_served_without_a_token() {
+        // It carries no data and is what reads the token out of the
+        // fragment; guarding it would make the QR code unopenable.
+        let (bridge, _mirror) = running_bridge().await;
+        let (status, body) = get(bridge.addr, "/", None).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("<!doctype html>"), "{body:.80}");
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn data_requires_the_token() {
+        let (bridge, _mirror) = running_bridge().await;
+        assert_eq!(get(bridge.addr, "/api/state", None).await.0, 401);
+        assert_eq!(get(bridge.addr, "/api/state", Some("wrong")).await.0, 401);
+        assert_eq!(
+            get(bridge.addr, "/api/state", Some(bridge.token())).await.0,
+            200
+        );
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_stream_requires_the_token_too() {
+        // The stream is the one that carries transcript content.
+        let (bridge, _mirror) = running_bridge().await;
+        assert_eq!(get(bridge.addr, "/api/stream", None).await.0, 401);
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn there_is_no_write_endpoint() {
+        // The phone can watch, not act. Verified against the running server
+        // rather than by reading the routing table.
+        let (bridge, _mirror) = running_bridge().await;
+        let client = reqwest::Client::new();
+        for path in ["/api/prompt", "/api/command", "/", "/api/state"] {
+            let response = client
+                .post(format!("http://{}{path}", bridge.addr))
+                .header("Authorization", format!("Bearer {}", bridge.token()))
+                .body("{}")
+                .send()
+                .await
+                .expect("request");
+            assert_eq!(
+                response.status().as_u16(),
+                405,
+                "POST {path} was not refused"
+            );
+        }
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_does_not_listen_on_the_network() {
+        // The default exposure must not be reachable from outside this
+        // machine; this is the whole security posture.
+        let (bridge, _mirror) = running_bridge().await;
+        assert!(bridge.addr.ip().is_loopback(), "{}", bridge.addr);
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn the_stream_replays_the_snapshot() {
+        let (bridge, mirror) = running_bridge().await;
+        mirror.publish(Update::Delta {
+            text: "hello phone".into(),
+        });
+
+        let client = reqwest::Client::new();
+        let mut response = client
+            .get(format!("http://{}/api/stream", bridge.addr))
+            .header("Authorization", format!("Bearer {}", bridge.token()))
+            .send()
+            .await
+            .expect("stream");
+        assert_eq!(response.headers()["content-type"], "text/event-stream");
+
+        let chunk = response.chunk().await.expect("chunk").expect("data");
+        let text = String::from_utf8_lossy(&chunk);
+        assert!(text.starts_with("data: "), "{text}");
+        assert!(text.contains("hello phone"), "{text}");
+        assert!(text.ends_with("\n\n"), "{text:?}");
+        bridge.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_stopped_bridge_stops_answering() {
+        let (bridge, _mirror) = running_bridge().await;
+        let addr = bridge.addr;
+        assert_eq!(get(addr, "/", None).await.0, 200);
+        bridge.stop().await;
+        // Give the accept loop a moment to notice.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let client = reqwest::Client::new();
+        let result = client
+            .get(format!("http://{addr}/"))
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await;
+        assert!(result.is_err(), "bridge still answering after stop");
+    }
+
+    #[tokio::test]
+    async fn the_port_is_free_immediately_after_stopping() {
+        // Changing exposure restarts the bridge on the same port. A `stop`
+        // that only signals leaves the listener bound for a moment, and the
+        // re-bind fails with EADDRINUSE — measured, not hypothetical.
+        let mirror = Arc::new(Mirror::new());
+        let first = start(Exposure::Loopback, 0, mirror.clone())
+            .await
+            .expect("first bridge");
+        let port = first.addr.port();
+        first.stop().await;
+
+        let second = start(Exposure::Loopback, port, mirror)
+            .await
+            .expect("port should be free immediately after stop");
+        assert_eq!(second.addr.port(), port);
+        second.stop().await;
+    }
+
+    #[test]
+    fn an_update_never_breaks_the_sse_framing() {
+        // A newline inside the payload would split one record into two
+        // malformed ones; JSON escaping is what prevents it.
+        let update = Update::Message {
+            role: "assistant".into(),
+            text: "line one\nline two\n\nparagraph".into(),
+        };
+        let frame = sse(&update);
+        let text = String::from_utf8_lossy(&frame);
+        // Exactly one record: the only blank line is the terminator, and the
+        // payload itself occupies a single line.
+        assert!(text.ends_with("\n\n"), "{text:?}");
+        let payload = text.trim_end_matches("\n\n");
+        assert!(
+            !payload.contains('\n'),
+            "newline inside record: {payload:?}"
+        );
+        assert_eq!(text.matches("\n\n").count(), 1, "{text:?}");
+        // The newlines survive, escaped, so the phone renders them.
+        assert!(payload.contains("\\n"), "{payload:?}");
+    }
+}

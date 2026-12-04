@@ -589,6 +589,42 @@ sidebar_scroll = 0
   The decision is a free function so it is testable without a display; only the send is
   GTK. Verified on the bus (`dbus-monitor`, GNOME 51): `AddNotification` arrives with
   the title and body, which `send_notification` returning cleanly does not prove.
+- **Phone bridge**: a read-only HTTP+SSE server (`pi-client`'s `bridge/`) that mirrors
+  the chat on screen to a phone, reached through a QR code in the details panel's
+  "Connect to phone" section.
+
+  **Read-only by construction, not by convention.** The served state is a `Mirror`,
+  which has no command channel at all, and the router answers every non-GET with 405.
+  A bridge that can send prompts is a bridge that can run `bash` as the user, so that
+  is a separate decision and is not implemented. Verified against the running server
+  with `curl`, not by reading the routing table.
+
+  Two separate consents, because they are different risks. Turning the bridge on binds
+  **loopback only** (`Exposure::Loopback`, the `Default`), which nothing off this
+  machine can reach. Binding it to the network is a second, explicit confirmation whose
+  dialog states that anyone on the network with the link can read the conversation and
+  that traffic is unencrypted; dismissing it declines, and the warning stays on screen
+  the whole time the bridge is exposed rather than only at the moment of consent.
+
+  The token is 192 bits from the OS RNG, compared in constant time, and never
+  `Display` — only `Token(<redacted>)`, since `derive(Debug)` on anything holding one
+  otherwise logs it. It travels in the URL **fragment**, which is never sent to the
+  server, so it stays out of access logs and out of `Referer`; the phone reads it from
+  `location.hash`, strips it from the address bar, and sends it as a bearer header. The
+  panel prints the URL with the fragment removed, so a screenshot of it leaks nothing.
+  Ten wrong guesses lock out for a minute; a missing token is not counted, since a
+  browser's first request legitimately has none.
+
+  `local_address()` finds the LAN address by asking the OS which source address would
+  reach an off-link one (RFC 5737 TEST-NET-1, UDP, no packet sent). This avoids an
+  interface-enumeration dependency and picks the interface that actually carries
+  traffic — measured on this machine it returns the real LAN address rather than one of
+  the `172.x` docker bridges. Link-local and IPv6 are not offered: the first means DHCP
+  failed, the second is reachable beyond the LAN the user agreed to.
+
+  `stop()` awaits the listener's release. Signalling alone leaves the port bound for a
+  moment, and changing exposure re-binds the same port immediately — measured as
+  `EADDRINUSE`, and covered by a test that fails when the await is removed.
 - **Token usage statistics**: per chat and per project, from `get_session_stats` and message usage.
 - **Compaction**: manual `compact` plus a `set_auto_compaction` toggle, paired with the
   context-usage indicator since compaction is the action that follows a full context.
