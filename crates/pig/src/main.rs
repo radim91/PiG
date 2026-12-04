@@ -3201,6 +3201,21 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     );
                 }
 
+                // Click a row, as a user would — not just call accept().
+                session.view.set_input("look at @main");
+                for _ in 0..10 {
+                    tick().await;
+                }
+                eprintln!("SELFTEST: @ activating row 0");
+                session.view.activate_completion_row(0);
+                for _ in 0..10 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: @ after click input={:?}",
+                    session.view.input_text()
+                );
+
                 session.view.set_input("look at @main");
                 for _ in 0..5 {
                     tick().await;
@@ -4089,6 +4104,11 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 tick().await;
             }
             session.view.accept_completion("mcp");
+            // Accepting is deferred past the signal handler, so the result
+            // only lands on the next main-loop pass.
+            for _ in 0..5 {
+                tick().await;
+            }
             eprintln!(
                 "SELFTEST: after accept input={:?} visible={}",
                 session.view.input_text(),

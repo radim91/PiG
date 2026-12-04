@@ -923,11 +923,11 @@ impl ChatView {
 
     /// Replace the composer's text with `name`'s invocation, ready for args.
     pub fn accept_completion(&self, name: &str) {
-        self.entry.buffer().set_text(&format!("/{name} "));
-        let buffer = self.entry.buffer();
-        buffer.place_cursor(&buffer.end_iter());
-        self.command_popover.popdown();
-        self.entry.grab_focus();
+        // Routed through the deferred path for the same reason: this also
+        // runs inside `row-activated`.
+        let text = format!("/{name} ");
+        let end = text.len();
+        self.set_input_with_cursor(&text, end);
     }
 
     /// Where the cursor is, as a byte offset into `input_text`.
@@ -947,13 +947,35 @@ impl ChatView {
 
     /// Replace the text and put the cursor at `offset` bytes.
     pub fn set_input_with_cursor(&self, text: &str, offset: usize) {
+        // Deferred, because this is called from `row-activated` while GTK is
+        // still inside the row that was clicked. Setting the text fires
+        // `changed`, which rebuilds the completion list and removes that very
+        // row — destroying a widget mid-signal, which crashes.
+        //
+        // Dismissing the popover first is not enough: `changed` still runs.
         let buffer = self.entry.buffer();
-        buffer.set_text(text);
-        let chars = text[..offset.min(text.len())].chars().count() as i32;
-        let iter = buffer.iter_at_offset(chars);
-        buffer.place_cursor(&iter);
-        self.command_popover.popdown();
-        self.entry.grab_focus();
+        let entry = self.entry.clone();
+        let popover = self.command_popover.clone();
+        let text = text.to_string();
+        let offset = offset.min(text.len());
+        glib::idle_add_local_once(move || {
+            buffer.set_text(&text);
+            let chars = text[..offset].chars().count() as i32;
+            let iter = buffer.iter_at_offset(chars);
+            buffer.place_cursor(&iter);
+            entry.grab_focus();
+            // After the text, not before: setting it fires `changed`, which
+            // reopens the popover for whatever is now under the cursor.
+            popover.popdown();
+        });
+    }
+
+    /// Activate a completion row, as a click would. For the self-test.
+    pub fn activate_completion_row(&self, index: i32) {
+        if let Some(row) = self.command_list.row_at_index(index) {
+            self.command_list
+                .emit_by_name::<()>("row-activated", &[&row]);
+        }
     }
 
     /// Run `f` when a completion row is activated.
