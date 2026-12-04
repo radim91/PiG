@@ -1082,7 +1082,12 @@ impl Ui {
         // chat being left, not the one being opened.
         session.begin_switch();
 
-        self.host.borrow().send_sequence(
+        // Queued, not fire-and-forget: leaving a busy chat detaches its child
+        // and starts a replacement, and spawning is asynchronous (trust is
+        // resolved through a callback first). Measured, the switch was
+        // dropped 0.3ms before the new child registered — 33 times in one
+        // session — leaving the view on a chat the child was not on.
+        self.host.borrow_mut().send_sequence_queued(
             project_id,
             vec![
                 ProjectCommand::SwitchSession(entry.path.clone()),
@@ -2716,6 +2721,13 @@ const MCP_STARTUP_SILENCE: std::time::Duration = std::time::Duration::from_secs(
 /// query is faster than scrolling.
 const FILE_COMPLETIONS: usize = 12;
 
+/// How long a chat switch may stay unanswered before its marker is released.
+///
+/// Generous: the marker only has to outlive the abort that `switch_session`
+/// causes (measured at 7ms), and releasing it early would let that abort back
+/// into the chat being opened.
+const STALE_SWITCH: std::time::Duration = std::time::Duration::from_secs(10);
+
 const APP_ID: &str = "dev.radim91.PiG";
 
 fn main() -> glib::ExitCode {
@@ -3530,6 +3542,25 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         (0..6).all(|k| vis.contains(&format!("REPLY {k}")))
                     );
                     session.load(Vec::new());
+                }
+
+                {
+                    // The stale-marker backstop: a switch whose response
+                    // never comes must not silence the chat for good.
+                    session.begin_switch();
+                    let immediate = session.clear_stale_switch(
+                        std::time::Instant::now(),
+                        std::time::Duration::from_secs(10),
+                    );
+                    let later = session.clear_stale_switch(
+                        std::time::Instant::now() + std::time::Duration::from_secs(11),
+                        std::time::Duration::from_secs(10),
+                    );
+                    eprintln!(
+                        "SELFTEST: stale switch cleared_early={immediate} cleared_late={later} still_set={}",
+                        session.is_switching()
+                    );
+                    session.end_switch();
                 }
 
                 // The switch marker's lifecycle, against the real session:
@@ -4872,6 +4903,12 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
 
         UiMessage::Event { project_id, event } => {
             tracing::debug!(project_id = %project_id, event = event.type_name(), "event");
+
+            // A switch whose response never arrived would silence this chat
+            // for good; release the marker rather than swallow everything.
+            if let Some(session) = ui.sessions.get(&project_id) {
+                session.clear_stale_switch(std::time::Instant::now(), STALE_SWITCH);
+            }
 
             // Mirror before any of the UI handling below: a phone watching a
             // run should see it at the same time the window does, not after

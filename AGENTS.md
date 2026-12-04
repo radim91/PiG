@@ -556,6 +556,16 @@ sidebar_scroll = 0
   `agent_start` is deliberately not dropped: it belongs to the new chat, and
   swallowing it would leave that chat unable to ever become live.
 
+  **A switch sent before the replacement child exists used to be dropped.** Leaving a
+  busy chat detaches its child and starts a replacement, but spawning is asynchronous
+  (trust is resolved through a callback first), so the `switch_session` that follows
+  arrives while the project has no child. Measured in one session's log: dropped 0.3ms
+  before the new child registered, 33 times — the view stayed on a chat the child was
+  not on, and because the command never answered, the switch marker above was never
+  cleared, silencing that chat for good. `send_sequence_queued` holds such commands
+  until `register_child` flushes them, and `clear_stale_switch` releases a marker that
+  goes unanswered for 10s, since a stuck marker is worse than the abort it prevents.
+
   Run state is also cleared by `Conversation::load`. Chats in a project share one
   `Conversation`, so a stale `running` marked a freshly opened chat as busy with
   nothing started in it.

@@ -168,6 +168,15 @@ pub struct ProjectHost {
     /// backgrounded run's events would be applied to whatever chat the user
     /// opened next.
     routes: HashMap<String, Arc<Mutex<String>>>,
+    /// Commands sent while a project had no child, held until one registers.
+    ///
+    /// Spawning is asynchronous — trust is resolved through a callback before
+    /// the process starts — so a command issued in the same turn as the spawn
+    /// arrives before the child does. Measured: leaving a busy chat detaches
+    /// its child and starts a replacement, and the `switch_session` that
+    /// follows was dropped 0.3ms before the new child registered (33 times in
+    /// one session's log), so the chat silently stayed on the old one.
+    queued: HashMap<String, Vec<Vec<ProjectCommand>>>,
 }
 
 impl ProjectHost {
@@ -180,6 +189,7 @@ impl ProjectHost {
                 template,
                 generations: HashMap::new(),
                 routes: HashMap::new(),
+                queued: HashMap::new(),
                 children: HashMap::new(),
                 states: HashMap::new(),
             },
@@ -358,7 +368,20 @@ impl ProjectHost {
 
     /// Register a freshly spawned child so commands can reach it.
     pub fn register_child(&mut self, project_id: &str, child: ChildHandle) {
-        self.children.insert(project_id.to_string(), child);
+        self.children.insert(project_id.to_string(), child.clone());
+
+        // Anything issued while this project was childless now has somewhere
+        // to go. Drained in order: the sequences were ordered deliberately.
+        if let Some(pending) = self.queued.remove(project_id) {
+            tracing::info!(
+                project_id,
+                sequences = pending.len(),
+                "flushing commands queued before the child was up"
+            );
+            for commands in pending {
+                self.dispatch_sequence(project_id, commands, child.clone());
+            }
+        }
     }
 
     /// Send a command to a project's child, off the UI thread.
@@ -415,7 +438,37 @@ impl ProjectHost {
             tracing::warn!(project_id, "no live child for command sequence");
             return false;
         };
+        self.dispatch_sequence(project_id, commands, child);
+        true
+    }
 
+    /// Send a sequence, holding it if the project's child is not up yet.
+    ///
+    /// Queuing rather than dropping: the caller issued the command because
+    /// the user asked for it, and a spawn that is milliseconds away is not a
+    /// reason to discard it.
+    pub fn send_sequence_queued(&mut self, project_id: &str, commands: Vec<ProjectCommand>) {
+        if let Some(child) = self.children.get(project_id).cloned() {
+            self.dispatch_sequence(project_id, commands, child);
+            return;
+        }
+        tracing::info!(
+            project_id,
+            count = commands.len(),
+            "child not up yet; queueing commands until it registers"
+        );
+        self.queued
+            .entry(project_id.to_string())
+            .or_default()
+            .push(commands);
+    }
+
+    fn dispatch_sequence(
+        &self,
+        project_id: &str,
+        commands: Vec<ProjectCommand>,
+        child: ChildHandle,
+    ) {
         let id = project_id.to_string();
         let tx = self.tx.clone();
         let span = tracing::info_span!("command_sequence", project_id = %id);
@@ -458,7 +511,6 @@ impl ProjectHost {
             }
             .instrument(span),
         );
-        true
     }
 
     fn dispatch(&self, project_id: &str, command: ProjectCommand, track: bool) -> bool {
@@ -1027,6 +1079,52 @@ mod tests {
 
     /// Detaching hands the live child to a new key, leaving the project free
     /// to start a replacement without touching the run in progress.
+    #[test]
+    fn a_command_sent_before_the_child_is_up_is_not_lost() {
+        // Measured in a real session: leaving a busy chat detaches its child
+        // and starts a replacement, and the switch_session that followed was
+        // dropped 0.3ms before the new child registered — 33 times in one
+        // log — so the view stayed on a chat the child was not on.
+        let rt = RuntimeHandle::new().unwrap();
+        let (mut host, _rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
+
+        // No child yet: the old send_sequence would have dropped this.
+        assert!(!host.send_sequence("p1", vec![ProjectCommand::Abort]));
+        host.send_sequence_queued("p1", vec![ProjectCommand::Abort]);
+        assert_eq!(host.queued.get("p1").map(Vec::len), Some(1));
+
+        let (transport, _events) = rt.handle().block_on(async {
+            let mut cfg = SpawnConfig::new(std::env::temp_dir());
+            cfg.binary = "sh".into();
+            cfg.extra_args = vec!["-c".into(), "sleep 2".into()];
+            Transport::spawn(&cfg).await.expect("spawn stub")
+        });
+        host.register_child("p1", Arc::new(transport));
+
+        // Registering the child flushes the queue rather than stranding it.
+        assert!(
+            !host.queued.contains_key("p1"),
+            "queued commands were not flushed when the child registered"
+        );
+    }
+
+    #[test]
+    fn a_command_sent_with_a_live_child_is_not_queued() {
+        // The queue must not delay the ordinary path.
+        let rt = RuntimeHandle::new().unwrap();
+        let (mut host, _rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
+        let (transport, _events) = rt.handle().block_on(async {
+            let mut cfg = SpawnConfig::new(std::env::temp_dir());
+            cfg.binary = "sh".into();
+            cfg.extra_args = vec!["-c".into(), "sleep 2".into()];
+            Transport::spawn(&cfg).await.expect("spawn stub")
+        });
+        host.register_child("p1", Arc::new(transport));
+
+        host.send_sequence_queued("p1", vec![ProjectCommand::Abort]);
+        assert!(!host.queued.contains_key("p1"));
+    }
+
     #[test]
     fn detaching_moves_the_child_to_its_own_key() {
         let rt = RuntimeHandle::new().unwrap();

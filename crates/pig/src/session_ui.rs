@@ -31,6 +31,8 @@ pub struct ChatSession {
     /// folded into the chat just opened, which then shows "Aborted" for a run
     /// it never started.
     switching: std::cell::Cell<bool>,
+    /// When the in-flight switch was requested, for the stale-marker backstop.
+    switch_started: std::cell::Cell<Option<std::time::Instant>>,
 }
 
 impl ChatSession {
@@ -41,6 +43,7 @@ impl ChatSession {
             session_path: RefCell::new(None),
             wired: std::cell::Cell::new(false),
             switching: std::cell::Cell::new(false),
+            switch_started: std::cell::Cell::new(None),
         }
     }
 
@@ -50,8 +53,33 @@ impl ChatSession {
     }
 
     /// Mark that a chat switch has been requested.
+    ///
+    /// Paired with `end_switch` on the command's response. A switch whose
+    /// response never arrives would otherwise leave this set forever, and a
+    /// stuck marker swallows every event in the chat — worse than the
+    /// misattributed abort it exists to prevent. `clear_stale_switch` is the
+    /// backstop.
     pub fn begin_switch(&self) {
         self.switching.set(true);
+        self.switch_started.set(Some(std::time::Instant::now()));
+    }
+
+    /// Release a switch marker that was never answered.
+    ///
+    /// Returns `true` if one was cleared.
+    pub fn clear_stale_switch(&self, now: std::time::Instant, after: std::time::Duration) -> bool {
+        if !self.switching.get() {
+            return false;
+        }
+        let stale = self
+            .switch_started
+            .get()
+            .is_some_and(|started| now.duration_since(started) >= after);
+        if stale {
+            tracing::warn!("switch marker was never answered; releasing it");
+            self.end_switch();
+        }
+        stale
     }
 
     /// Whether a switch is in flight, for the self-test.
@@ -62,6 +90,7 @@ impl ChatSession {
     /// Mark the switch complete: events from here on belong to the new chat.
     pub fn end_switch(&self) {
         self.switching.set(false);
+        self.switch_started.set(None);
     }
 
     /// Fold an event into the transcript and update the widget.
