@@ -778,6 +778,21 @@ sidebar_scroll = 0
   and two popovers over one entry would need a rule about which wins. Which list shows
   is decided by the cursor position, and the same rule decides what an accepted row
   inserts.
+  **A pasted wall of text is folded in the transcript** (`long_text.rs`). A user
+  message is echoed verbatim, so pasting a file buried the conversation under it. Over
+  1200 characters *or* 20 lines, the turn shows an opening, a summary of what was left
+  out (characters, lines, and size once it reaches a KB), and the whole text behind a
+  collapsed expander. Only the **user's** text folds: an assistant reply is the thing
+  being read, while a paste is input the model needs and the reader does not.
+
+  The expander's body is built on first expansion. Laying the full text out up front
+  measured 1.66s on the UI thread for a 108,000-character paste — the same stall,
+  merely moved out of sight — against 210ms when deferred.
+
+  Counted in characters, not bytes, so Czech and emoji are not folded early or cut
+  mid-character, and the preview cuts on a line boundary when one is within reach:
+  half a line of a stack trace reads as corruption.
+
 - **Attachments**: any file type the user picks. Drag-and-drop onto the chat, clipboard paste,
   and a file picker.
 

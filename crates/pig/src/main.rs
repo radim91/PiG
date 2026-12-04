@@ -17,6 +17,7 @@ mod export;
 mod file_complete;
 mod highlight;
 mod logging;
+mod long_text;
 mod markdown;
 mod model_picker;
 mod notify;
@@ -3914,6 +3915,65 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     for _ in 0..5 {
                         tick().await;
                     }
+                }
+
+                {
+                    // A pasted wall of text must fold, and must not stall the
+                    // UI thread while doing it.
+                    session.load(Vec::new());
+                    for _ in 0..3 {
+                        tick().await;
+                    }
+
+                    let huge = "lorem ipsum dolor sit amet\n".repeat(4000);
+                    let started = std::time::Instant::now();
+                    session.echo_user(huge.clone());
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    let elapsed = started.elapsed();
+
+                    let shown = session.view.visible_text();
+                    eprintln!(
+                        "SELFTEST: paste chars={} render={:?} folded={} summary={} full_kept={}",
+                        huge.chars().count(),
+                        elapsed,
+                        shown.len() < huge.len() / 2,
+                        session
+                            .view
+                            .expander_titles()
+                            .iter()
+                            .any(|t| t.starts_with("Pasted text")),
+                        shown.contains("lorem ipsum"),
+                    );
+
+                    // Expanding must actually produce the text — a lazy body
+                    // that never builds is a transcript that lost the message.
+                    let before = session.view.visible_text().len();
+                    session.view.expand_all();
+                    for _ in 0..10 {
+                        tick().await;
+                    }
+                    let after = session.view.visible_text().len();
+                    eprintln!(
+                        "SELFTEST: paste expanded_grew={} recovered={}",
+                        after > before * 2,
+                        session.view.visible_text().matches("lorem ipsum").count() > 100,
+                    );
+
+                    // And an ordinary message must be untouched.
+                    session.echo_user("fix the scrolling bug".into());
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: paste short_untouched={}",
+                        session
+                            .view
+                            .visible_text()
+                            .contains("fix the scrolling bug")
+                    );
+                    session.load(Vec::new());
                 }
 
                 // The switch marker's lifecycle, against the real session:

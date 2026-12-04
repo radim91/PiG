@@ -743,6 +743,23 @@ impl ChatView {
     ///
     /// `rendered_text` deliberately skips these to avoid double-counting, so
     /// the self-test needs its own way to see them.
+    /// Expand every expander row, for the self-test.
+    pub fn expand_all(&self) {
+        fn walk(widget: &gtk::Widget) {
+            if let Some(row) = widget.downcast_ref::<adw::ExpanderRow>() {
+                row.set_expanded(true);
+            }
+            let mut child = widget.first_child();
+            while let Some(c) = child {
+                walk(&c);
+                child = c.next_sibling();
+            }
+        }
+        for widget in self.rows.borrow().iter() {
+            walk(widget);
+        }
+    }
+
     pub fn expander_titles(&self) -> Vec<String> {
         fn walk(widget: &gtk::Widget, out: &mut Vec<String>) {
             if let Some(row) = widget.downcast_ref::<adw::ExpanderRow>() {
@@ -1611,6 +1628,18 @@ fn turn_widget(turn: &Turn) -> gtk::Widget {
         if matches!(block, Block::Thinking(_)) && !thinking_shown() {
             continue;
         }
+        // Only the user's own text is folded. An assistant reply is the
+        // answer — hiding it behind an expander would be hiding the thing
+        // being read — whereas a pasted file is input the model needs and
+        // the reader does not.
+        if turn.role == Role::User {
+            if let Block::Text(text) = block {
+                if let Some(folded) = crate::long_text::fold(text) {
+                    container.append(&folded_widget(&folded));
+                    continue;
+                }
+            }
+        }
         container.append(&block_widget(block));
     }
 
@@ -1648,6 +1677,62 @@ fn turn_widget(turn: &Turn) -> gtk::Widget {
         card.append(&container);
         return card.upcast();
     }
+
+    container.upcast()
+}
+
+/// A pasted wall of text: an opening, what was left out, and the whole thing
+/// behind an expander.
+///
+/// The full text stays in the widget — selectable and copyable — because a
+/// transcript that silently discards what was sent is worse than a long one.
+fn folded_widget(folded: &crate::long_text::Folded) -> gtk::Widget {
+    let container = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .build();
+
+    container.append(
+        &gtk::Label::builder()
+            .label(&folded.preview)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .build(),
+    );
+
+    // The body is built only when the row is first expanded. Measured: a
+    // 108,000-character paste took 1.66s to render on the UI thread when the
+    // full text was laid out up front — the stall this whole feature exists
+    // to remove, merely moved out of sight.
+    let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    let row = expander(&format!("Pasted text — {}", folded.summary), &body, false);
+
+    {
+        let full = folded.full.clone();
+        let body = body.clone();
+        let built = std::cell::Cell::new(false);
+        row.connect_expanded_notify(move |row| {
+            if !row.is_expanded() || built.replace(true) {
+                return;
+            }
+            body.append(
+                &gtk::Label::builder()
+                    .label(&full)
+                    .xalign(0.0)
+                    .wrap(true)
+                    .wrap_mode(gtk::pango::WrapMode::WordChar)
+                    .selectable(true)
+                    .css_classes(["caption"])
+                    .build(),
+            );
+        });
+    }
+
+    // Collapsed: the point is that this is not what the reader came for.
+    // The title states the size, so it can be judged without expanding.
+    container.append(&boxed_list(&row));
 
     container.upcast()
 }
