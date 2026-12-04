@@ -638,6 +638,21 @@ strip.
 
   A project's choice is persisted to `projects.toml` and re-applied at the next spawn
   as `--model provider/id:thinking`, which pi accepts as one argument.
+
+  **The offered list is only as accurate as `models.json`.** Pi derives it from the
+  model's `thinkingLevelMap`, mapping a level to `null` to withhold it — measured, a
+  provider with `{"minimal": null, "medium": null}` was offered `off, low, high,
+  xhigh, max`, exactly the rest. A model with `reasoning: true` and **no** map gets
+  pi's generic five (`off, minimal, low, medium, high`) whether or not it supports
+  them.
+
+  That is not a PiG bug and PiG cannot detect it: pi answers `set_thinking_level`
+  with `success: true` regardless (see above), so an unsupported level is indis-
+  tinguishable from a supported one over RPC. Measured against a local llama.cpp
+  server, `qwen4` answers HTTP 400 — `reasoning_effort "medium" is not supported by
+  the chat template` — for `minimal` and `medium`, while `low` and `high` produce 23
+  and 941 characters of reasoning respectively. The fix is a `thinkingLevelMap` in
+  `models.json` nulling the unsupported levels.
 - **Permissions**: Pi itself has no built-in tool-approval system — it does not ask
   before tool calls unless an extension's `tool_call` hook requests confirmation. PiG
   ships its own bundled extension (loaded per child via `pi -e <path>`) that hooks
