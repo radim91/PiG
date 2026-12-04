@@ -156,6 +156,18 @@ pub struct Defaults {
     /// Fallback verdict when a project has no policy override.
     #[serde(default = "default_permission_policy")]
     pub permission_policy: String,
+    /// Extra instructions appended to every agent's system prompt.
+    ///
+    /// Passed as `--append-system-prompt`. Verified against pi 1.6.1 in RPC
+    /// mode: asked a question in English with "always reply in Czech"
+    /// appended, the model answered in Czech — so this reaches the model
+    /// rather than being a CLI-only flag.
+    ///
+    /// Appended, never replacing: `--system-prompt` would discard pi's own
+    /// coding-assistant prompt, and with it the tool instructions the agent
+    /// needs to work at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rules: Option<String>,
     /// Notify on the desktop when a run finishes while it is not being
     /// watched. On by default: the point of the feature is to be told
     /// without having asked.
@@ -173,6 +185,7 @@ impl Default for Defaults {
             model: None,
             thinking_level: None,
             permission_policy: default_permission_policy(),
+            agent_rules: None,
             notify_on_finish: true,
             pi_binary: None,
         }

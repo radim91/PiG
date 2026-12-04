@@ -838,6 +838,16 @@ sidebar_scroll = 0
   (`settings_dialog.rs`). Global, not per-project: these are what a project inherits
   when it overrides nothing.
 
+  **Agent rules** are free text appended to every project's system prompt, passed as
+  `--append-system-prompt`. Measured against pi 1.6.1 in RPC mode — asked a question in
+  English with "always reply in Czech" appended, the model answered in Czech — so the
+  flag reaches the model rather than being CLI-only.
+
+  Appended, never `--system-prompt`: replacing it discards pi's own coding-assistant
+  prompt and with it the tool instructions the agent needs to work at all. Read at
+  spawn, so it applies to the next child rather than a run in progress. Blank means no
+  rules, not an empty instruction block.
+
   The model list comes from the open project's `get_available_models`, so it is what pi
   will actually accept; the currently configured value is always offered too, or a model
   from a provider that is unreachable right now would be silently dropped by opening the

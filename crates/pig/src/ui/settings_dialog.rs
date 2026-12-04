@@ -15,6 +15,8 @@ pub struct Settings {
     pub model: Option<String>,
     pub permission_policy: DefaultPolicy,
     pub notify_on_finish: bool,
+    /// Extra instructions appended to every agent's system prompt.
+    pub agent_rules: Option<String>,
 }
 
 /// The three approval modes, in the order the composer offers them.
@@ -96,8 +98,40 @@ pub fn present(
         .active(current.notify_on_finish)
         .build();
     group.add(&notify_row);
-
     page.add(&group);
+
+    // Its own group: this is a block of prose, not a one-line preference,
+    // and sitting under the combos it read as another of them.
+    let rules_group = adw::PreferencesGroup::builder()
+        .title("Agent rules")
+        .description(
+            "Appended to the system prompt of every project, e.g. \"Always reply in English\". \
+             Takes effect the next time a project's agent starts.",
+        )
+        .build();
+
+    let rules_view = gtk::TextView::builder()
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .accepts_tab(false)
+        .top_margin(8)
+        .bottom_margin(8)
+        .left_margin(8)
+        .right_margin(8)
+        .build();
+    rules_view
+        .buffer()
+        .set_text(current.agent_rules.as_deref().unwrap_or(""));
+
+    let rules_scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .min_content_height(90)
+        .max_content_height(220)
+        .propagate_natural_height(true)
+        .child(&rules_view)
+        .css_classes(["card"])
+        .build();
+    rules_group.add(&rules_scroller);
+    page.add(&rules_group);
 
     let dialog = adw::PreferencesDialog::builder().title("Settings").build();
     dialog.add(&page);
@@ -109,14 +143,22 @@ pub fn present(
         let model_row = model_row.clone();
         let policy_row = policy_row.clone();
         let notify_row = notify_row.clone();
+        let rules_view = rules_view.clone();
         let choices = choices.clone();
         move || {
             let model = choices
                 .get(model_row.selected() as usize)
                 .filter(|c| c.as_str() != NO_MODEL)
                 .cloned();
+            let buffer = rules_view.buffer();
+            let (start, end) = buffer.bounds();
+            let rules = buffer.text(&start, &end, false).to_string();
+            let rules = rules.trim();
+
             on_save(Settings {
                 model,
+                // Blank means "no rules", not an empty instruction block.
+                agent_rules: (!rules.is_empty()).then(|| rules.to_string()),
                 permission_policy: POLICIES
                     .get(policy_row.selected() as usize)
                     .copied()
@@ -136,6 +178,13 @@ pub fn present(
         move |_| apply()
     });
     notify_row.connect_active_notify({
+        let apply = apply.clone();
+        move |_| apply()
+    });
+    // Saved as it is typed, like the rest of the dialog. Cheap: a config
+    // write is a few hundred bytes, and the alternative is a Save button
+    // that only this one field would need.
+    rules_view.buffer().connect_changed({
         let apply = apply.clone();
         move |_| apply()
     });

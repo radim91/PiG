@@ -220,6 +220,7 @@ impl Ui {
             model: config.defaults.model.clone(),
             permission_policy: permissions::inherited_default(&config.defaults.permission_policy),
             notify_on_finish: config.defaults.notify_on_finish,
+            agent_rules: config.defaults.agent_rules.clone(),
         };
 
         // Offered from whatever project is open: that list came from pi
@@ -247,6 +248,7 @@ impl Ui {
                 config.defaults.model = chosen.model.clone();
                 config.defaults.permission_policy = chosen.permission_policy.as_str().into();
                 config.defaults.notify_on_finish = chosen.notify_on_finish;
+                config.defaults.agent_rules = chosen.agent_rules.clone();
 
                 if let Err(e) = config.save(&file) {
                     tracing::error!(error = %e, "failed to save settings");
@@ -3007,6 +3009,22 @@ fn activate(
         spawn_template = spawn_template.with_arg("--model").with_arg(model.clone());
     }
 
+    // Appended, not `--system-prompt`: replacing it would discard pi's own
+    // coding-assistant prompt along with the tool instructions the agent
+    // needs to work. Verified against pi 1.6.1 that this reaches the model in
+    // RPC mode, not only from the CLI.
+    if let Some(rules) = config
+        .defaults
+        .agent_rules
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        spawn_template = spawn_template
+            .with_arg("--append-system-prompt")
+            .with_arg(rules.to_string());
+    }
+
     // Pi has no built-in tool approval, so PiG bundles its own extension and
     // loads it into every child. It is the enforcement point; the GTK side only
     // renders dialogs (AGENTS.md § Permissions).
@@ -3894,6 +3912,22 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         back.defaults.permission_policy,
                         back.defaults.notify_on_finish,
                     );
+                    // Agent rules round-trip, and blank means none rather
+                    // than an empty instruction block.
+                    let mut c = Config::load(&tmp).unwrap_or_default();
+                    c.defaults.agent_rules = Some("Always reply in English.".into());
+                    let _ = c.save(&tmp);
+                    let back = Config::load(&tmp).unwrap_or_default();
+                    eprintln!(
+                        "SELFTEST: rules saved={:?} arg_present={}",
+                        back.defaults.agent_rules,
+                        back.defaults
+                            .agent_rules
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|r| !r.is_empty()),
+                    );
+
                     let _ = std::fs::remove_file(&tmp);
 
                     // And the dialog itself, against the real window.
