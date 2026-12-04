@@ -794,6 +794,32 @@ sidebar_scroll = 0
   the stream (10 of 28 models on a test machine declare `input: ["text"]`). PiG therefore
   checks the model's declared `input` itself and, when images are unsupported, names them
   in the text and toasts instead of letting the attachment vanish.
+- **Settings**: the `[defaults]` of `config.toml` — the model a new chat starts on, the
+  approval mode it starts in, and finish notifications — edited from the primary menu
+  (`settings_dialog.rs`). Global, not per-project: these are what a project inherits
+  when it overrides nothing.
+
+  The model list comes from the open project's `get_available_models`, so it is what pi
+  will actually accept; the currently configured value is always offered too, or a model
+  from a provider that is unreachable right now would be silently dropped by opening the
+  dialog and changing something else. "Pi's own default" is an explicit choice rather
+  than a blank row, which would read as a failed load.
+
+  Changes apply on selection, not behind a Save button — three independent preferences
+  are not a form, and a dialog with no commit step cannot be dismissed with unsaved
+  edits. Each write re-reads `config.toml` first, since applying one change must not
+  undo another made a moment earlier.
+
+  The approval default is re-synced to every project's policy file immediately: the
+  bundled extension re-reads that on every call, so it takes effect in a run already in
+  progress. The model is read by pi only at spawn, so that one waits for the next child
+  — deliberately not forced with a restart, which would kill whatever is running.
+
+  Note that saving rewrites `config.toml` through serde and so **drops comments**. Data
+  is preserved (verified by round-tripping the real file); the comments are not. That is
+  accepted because the file is PiG's own, unlike `mcp.json` and `models.json`, which are
+  shared with pi and are therefore edited as raw JSON.
+
 - **Model providers**: adding an OpenAI-compatible provider from the UI, reached from
   the primary menu — providers are global configuration, not a property of a project.
 

@@ -12,6 +12,7 @@ pub mod mcp_dialog;
 pub mod permission_dialog;
 pub mod provider_dialog;
 pub mod rename_dialog;
+pub mod settings_dialog;
 pub mod trust_dialog;
 pub mod window;
 

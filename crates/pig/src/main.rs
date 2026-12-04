@@ -208,6 +208,86 @@ impl Ui {
         self.refresh_bridge_panel();
     }
 
+    /// Edit the global defaults new chats start with.
+    fn show_settings(&self) {
+        use pi_client::project::policy::DefaultPolicy;
+
+        let file = self.paths.config_file();
+        let config = Config::load(&file).unwrap_or_default();
+
+        let current = ui::settings_dialog::Settings {
+            model: config.defaults.model.clone(),
+            permission_policy: permissions::inherited_default(&config.defaults.permission_policy),
+            notify_on_finish: config.defaults.notify_on_finish,
+        };
+
+        // Offered from whatever project is open: that list came from pi
+        // itself, so it is what `--model` will actually accept. With no
+        // project open the dialog still shows the configured value.
+        let models: Vec<String> = self
+            .picker
+            .borrow()
+            .models()
+            .iter()
+            .map(|m| format!("{}/{}", m.provider, m.id))
+            .collect();
+
+        let ui = self.clone();
+        ui::settings_dialog::present(
+            &self.window.window.clone(),
+            &current,
+            &models,
+            move |chosen| {
+                let file = ui.paths.config_file();
+                // Re-read rather than mutate a captured copy: the dialog
+                // applies each change on its own, and a stale copy would undo
+                // whichever one was made first.
+                let mut config = Config::load(&file).unwrap_or_default();
+                config.defaults.model = chosen.model.clone();
+                config.defaults.permission_policy = chosen.permission_policy.as_str().into();
+                config.defaults.notify_on_finish = chosen.notify_on_finish;
+
+                if let Err(e) = config.save(&file) {
+                    tracing::error!(error = %e, "failed to save settings");
+                    ui.window.present(&Presentation::Toast {
+                        message: format!("Could not save settings: {e}"),
+                    });
+                    return;
+                }
+                tracing::info!(
+                    model = ?chosen.model,
+                    policy = chosen.permission_policy.as_str(),
+                    "settings saved"
+                );
+
+                // The approval default is enforced by the bundled extension,
+                // which re-reads its policy file on every call — so re-sync
+                // now and a project that inherits this takes effect without a
+                // restart. The model is read by pi only at spawn, so that one
+                // genuinely waits for the next child.
+                let inherited: DefaultPolicy = chosen.permission_policy;
+                match pi_client::project::ProjectRegistry::load(&ui.paths.projects_file()) {
+                    Ok(registry) => {
+                        for project in &registry.projects {
+                            if let Err(e) = permissions::write_policy(&ui.paths, project, inherited)
+                            {
+                                tracing::error!(
+                                    project = %project.display_name,
+                                    error = %e,
+                                    "failed to re-sync policy after a settings change"
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => tracing::error!(
+                        error = %e,
+                        "cannot read the registry to re-sync policies"
+                    ),
+                }
+            },
+        );
+    }
+
     /// The bridge's section of the details panel, wired to its actions.
     fn bridge_section(&self) -> Option<gtk::Widget> {
         let state = self.bridge.borrow().ui.clone();
@@ -3300,6 +3380,14 @@ fn activate(
     ));
     app.add_action(&providers);
 
+    let settings = gtk::gio::SimpleAction::new("settings", None);
+    settings.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| ui.show_settings()
+    ));
+    app.add_action(&settings);
+
     // Persist volatile UI state on close rather than on every resize.
     {
         let paths = paths.clone();
@@ -3782,6 +3870,50 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         allocated > 0 && last_h > 0,
                     );
                     session.load(Vec::new());
+                }
+
+                {
+                    // Settings round-trip through the real config file, in a
+                    // temp copy: the user's own must not be rewritten by a
+                    // test run.
+                    use pi_client::project::policy::DefaultPolicy;
+                    let tmp = std::env::temp_dir().join("pig-selftest-config.toml");
+                    let _ = std::fs::remove_file(&tmp);
+                    let mut c = Config::load(&tmp).unwrap_or_default();
+                    c.defaults.model = Some("anthropic/claude-sonnet-5".into());
+                    c.defaults.permission_policy = DefaultPolicy::Deny.as_str().into();
+                    c.defaults.notify_on_finish = false;
+                    let saved = c.save(&tmp).is_ok();
+                    let back = Config::load(&tmp).unwrap_or_default();
+                    eprintln!(
+                        "SELFTEST: settings action={} saved={saved} model={:?} policy={:?} notify={}",
+                        app.list_actions().iter().any(|a| a == "settings"),
+                        back.defaults.model,
+                        back.defaults.permission_policy,
+                        back.defaults.notify_on_finish,
+                    );
+                    let _ = std::fs::remove_file(&tmp);
+
+                    // And the dialog itself, against the real window.
+                    ui.show_settings();
+                    for _ in 0..10 {
+                        tick().await;
+                    }
+                    let shown = ui
+                        .window
+                        .window
+                        .visible_dialog()
+                        .map(|d| d.title().to_string());
+                    eprintln!(
+                        "SELFTEST: settings dialog={shown:?} models_offered={}",
+                        ui.picker.borrow().models().len()
+                    );
+                    if let Some(d) = ui.window.window.visible_dialog() {
+                        d.close();
+                    }
+                    for _ in 0..5 {
+                        tick().await;
+                    }
                 }
 
                 // The switch marker's lifecycle, against the real session:
