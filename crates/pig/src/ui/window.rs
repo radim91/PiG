@@ -23,6 +23,7 @@ pub struct MainWindow {
     recent_box: gtk::Box,
     chats_page: adw::NavigationPage,
     chats_title: adw::WindowTitle,
+    details_revealer: gtk::Revealer,
     /// Colour swatch beside the chat page's project name.
     chats_accent: gtk::Box,
     archive_button: gtk::Button,
@@ -273,6 +274,23 @@ impl MainWindow {
             .child(&details_scroller)
             .build();
 
+        // The separator belongs to the panel, so it goes in the same box and
+        // is hidden with it. Left outside, it stayed on screen as a sliver
+        // that read as an empty sidebar with no way to toggle it away.
+        let details_side = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        details_side.append(&gtk::Separator::new(gtk::Orientation::Vertical));
+        details_side.append(&details_revealer);
+        details_side.set_visible(false);
+
+        // `visible`, not the revealer's `reveal-child`: measured, a hidden
+        // revealer still occupied 309px, because its child carries a width
+        // request and the revealer honours it while collapsed. Binding
+        // visibility is what actually gives the space back.
+        details_button
+            .bind_property("active", &details_side, "visible")
+            .bidirectional()
+            .sync_create()
+            .build();
         details_button
             .bind_property("active", &details_revealer, "reveal-child")
             .bidirectional()
@@ -282,8 +300,7 @@ impl MainWindow {
         let content_split = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         toasts.set_hexpand(true);
         content_split.append(&toasts);
-        content_split.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        content_split.append(&details_revealer);
+        content_split.append(&details_side);
 
         let content_toolbar = adw::ToolbarView::builder().content(&content_split).build();
         content_toolbar.add_top_bar(&content_header);
@@ -326,6 +343,7 @@ impl MainWindow {
             chats_page,
             chats_title,
             chats_accent,
+            details_revealer,
             archive_button,
             content,
             content_title,
@@ -339,6 +357,83 @@ impl MainWindow {
     }
 
     /// Show token usage for the open chat, or hide it when there is none yet.
+    /// Width the details side occupies, for the self-test.
+    ///
+    /// The revealer *and* whatever sits beside it: a separator outside the
+    /// revealer stays visible when the panel is closed, which is what an
+    /// "empty sidebar that will not toggle away" looks like.
+    pub fn details_width(&self) -> i32 {
+        let mut total = self.details_revealer.width();
+        if let Some(parent) = self.details_revealer.parent() {
+            let mut child = parent.first_child();
+            while let Some(c) = child {
+                if c.is::<gtk::Separator>() {
+                    total += c.width();
+                }
+                child = c.next_sibling();
+            }
+        }
+        total
+    }
+
+    /// Section headings currently in the details panel, for the self-test.
+    pub fn details_section_titles(&self) -> Vec<String> {
+        fn walk(w: &gtk::Widget, out: &mut Vec<String>) {
+            if w.is::<gtk::Popover>() {
+                return;
+            }
+            if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                if label.css_classes().iter().any(|c| c == "heading") {
+                    out.push(label.text().to_string());
+                }
+            }
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                walk(&child, out);
+                c = child.next_sibling();
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.details_content.upcast_ref(), &mut out);
+        out
+    }
+
+    /// Heights inside the details panel, for the self-test.
+    pub fn details_content_height(&self) -> i32 {
+        self.details_content.height()
+    }
+
+    pub fn details_viewport_height(&self) -> i32 {
+        self.details_revealer.height()
+    }
+
+    /// Height of the Git section specifically.
+    pub fn details_git_height(&self) -> i32 {
+        let mut child = self.details_content.first_child();
+        let mut seen_git = false;
+        while let Some(c) = child {
+            let mut labels = Vec::new();
+            fn walk(w: &gtk::Widget, out: &mut Vec<String>) {
+                if let Some(l) = w.downcast_ref::<gtk::Label>() {
+                    out.push(l.text().to_string());
+                }
+                let mut c = w.first_child();
+                while let Some(child) = c {
+                    walk(&child, out);
+                    c = child.next_sibling();
+                }
+            }
+            walk(&c, &mut labels);
+            if labels.first().map(String::as_str) == Some("Git") {
+                seen_git = true;
+                return c.height();
+            }
+            child = c.next_sibling();
+        }
+        let _ = seen_git;
+        -1
+    }
+
     /// Replace the details panel contents.
     ///
     /// Everything here is context rather than conversation: token usage now,

@@ -393,6 +393,15 @@ last_chat_id = "..."
 sidebar_scroll = 0
 ```
 
+### Details panel
+
+Hidden by **visibility**, not by the revealer's `reveal-child` alone. Measured: a
+collapsed revealer still occupied 309px, because its child carries a `width_request`
+and the revealer honours it while hidden — so the closed panel showed as an empty
+sidebar strip that the toggle appeared not to affect. The separator lives inside the
+same box, for the same reason: left outside it stayed on screen as a sliver of that
+strip.
+
 ## Error handling & logging
 
 - Logging: `tracing` + `tracing-subscriber`, with a file-writer layer (non-blocking,

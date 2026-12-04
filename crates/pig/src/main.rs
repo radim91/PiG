@@ -4314,6 +4314,42 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     );
                 }
 
+                {
+                    // The details panel must occupy nothing at all while it
+                    // is closed: a separator left outside the revealer reads
+                    // as an empty sidebar that cannot be toggled away.
+                    ui.window.details_button.set_active(false);
+                    for _ in 0..20 {
+                        tick().await;
+                    }
+                    let closed = ui.window.details_width();
+                    ui.window.details_button.set_active(true);
+                    for _ in 0..20 {
+                        tick().await;
+                    }
+                    let open = ui.window.details_width();
+                    ui.window.details_button.set_active(false);
+                    for _ in 0..20 {
+                        tick().await;
+                    }
+                    ui.window.details_button.set_active(true);
+                    ui.refresh_details(&project.id);
+                    for _ in 0..20 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: details closed_width={closed} open_width={open} sections={:?}",
+                        ui.window.details_section_titles()
+                    );
+                    eprintln!(
+                        "SELFTEST: details git_height={} total={} viewport={}",
+                        ui.window.details_git_height(),
+                        ui.window.details_content_height(),
+                        ui.window.details_viewport_height(),
+                    );
+                    ui.window.details_button.set_active(false);
+                }
+
                 // The switch marker's lifecycle, against the real session:
                 // it cannot be unit tested because ChatSession builds widgets.
                 let before = session.is_switching();
