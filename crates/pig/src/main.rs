@@ -3472,6 +3472,66 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     }
                 };
                 eprintln!("SELFTEST: bridge loopback_default={loop_ok} port={port}");
+                {
+                    use pi_client::rpc::*;
+                    // A long chat whose window has slid: the visible rows and
+                    // the conversation indices must stay in step, or an
+                    // update lands on the wrong row and a finished reply does
+                    // not appear until the chat is reopened.
+                    let n = ui::chat_view::VISIBLE_TURNS + 5;
+                    let hist: Vec<Message> = (0..n)
+                        .map(|i| Message::Assistant {
+                            content: Content::Blocks(vec![ContentBlock::Text {
+                                text: format!("h {i}"),
+                                text_signature: None,
+                            }]),
+                            api: String::new(),
+                            provider: String::new(),
+                            model: String::new(),
+                            thinking_level: None,
+                            usage: Default::default(),
+                            stop_reason: StopReason::Stop,
+                            error_message: None,
+                            timestamp: 0,
+                        })
+                        .collect();
+                    session.load(hist);
+                    for _ in 0..3 {
+                        tick().await;
+                    }
+                    for k in 0..6 {
+                        let m = Message::Assistant {
+                            content: Content::Blocks(vec![ContentBlock::Text {
+                                text: format!("REPLY {k}"),
+                                text_signature: None,
+                            }]),
+                            api: String::new(),
+                            provider: String::new(),
+                            model: String::new(),
+                            thinking_level: None,
+                            usage: Default::default(),
+                            stop_reason: StopReason::Stop,
+                            error_message: None,
+                            timestamp: 0,
+                        };
+                        session.apply(&Event::MessageStart { message: m.clone() });
+                        session.apply(&Event::MessageEnd { message: m });
+                        session.apply(&Event::AgentSettled { aborted: false });
+                    }
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    let (fw, rw) = session.view.row_window();
+                    let tw = session.conversation.borrow().turns().len();
+                    let vis = session.view.visible_text();
+                    eprintln!(
+                        "SELFTEST: longchat turns={tw} first_row={fw} rows={rw} indices_ok={} all_replies={}",
+                        fw + rw == tw,
+                        (0..6).all(|k| vis.contains(&format!("REPLY {k}")))
+                    );
+                    session.load(Vec::new());
+                }
+
                 // The switch marker's lifecycle, against the real session:
                 // it cannot be unit tested because ChatSession builds widgets.
                 let before = session.is_switching();

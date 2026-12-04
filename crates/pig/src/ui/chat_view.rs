@@ -1095,7 +1095,19 @@ impl ChatView {
                     self.rows.borrow_mut().push(widget);
                 }
             }
-            Change::Updated(idx) => self.replace_row(conversation, *idx),
+            Change::Updated(idx) => {
+                // An update to a turn above the window has no widget. That is
+                // normal for an elided turn, but it is also what a lost reply
+                // looks like, so say which.
+                if *idx < self.first_row.get() {
+                    tracing::debug!(
+                        idx,
+                        first_row = self.first_row.get(),
+                        "update to an elided turn; not rendered"
+                    );
+                }
+                self.replace_row(conversation, *idx)
+            }
             Change::RunState => {}
         }
         self.update_run_state(conversation);
@@ -1108,6 +1120,31 @@ impl ChatView {
         if matches!(change, Change::Reset) || was_following {
             self.scroll_to_bottom();
         }
+    }
+
+    /// All text rendered in the visible rows, for the self-test.
+    pub fn visible_text(&self) -> String {
+        fn walk(w: &gtk::Widget, out: &mut String) {
+            if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                out.push_str(&label.text());
+                out.push('\n');
+            }
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                walk(&c, out);
+                child = c.next_sibling();
+            }
+        }
+        let mut out = String::new();
+        for row in self.rows.borrow().iter() {
+            walk(row, &mut out);
+        }
+        out
+    }
+
+    /// Visible row count and window offset, for the self-test.
+    pub fn row_window(&self) -> (usize, usize) {
+        (self.first_row.get(), self.rows.borrow().len())
     }
 
     /// Whether the transcript is scrolled to (or very near) its end.
@@ -1181,6 +1218,18 @@ impl ChatView {
         let Some(old) = rows.get(row_idx).cloned() else {
             // Out of sync (e.g. a load raced an update): rebuild instead of
             // rendering a half-correct transcript.
+            //
+            // Logged at warn, not silently repaired: a reply that only
+            // appears after switching chats and back is this going wrong, and
+            // without a record there is nothing to diagnose it from.
+            tracing::warn!(
+                idx,
+                row_idx,
+                first_row = self.first_row.get(),
+                rows = rows.len(),
+                turns = conversation.turns().len(),
+                "transcript rows out of sync; rebuilding"
+            );
             drop(rows);
             self.rebuild(conversation);
             return;

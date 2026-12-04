@@ -928,6 +928,59 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_after_many_turns_is_still_updated() {
+        // The reported deepseek case: a finished reply that did not appear
+        // until the chat was reopened. `message_end` must report the index of
+        // the turn it actually changed, whatever else is in the transcript.
+        let mut c = Conversation::new();
+        for i in 0..60 {
+            c.apply(&assistant_start());
+            c.apply(&delta(0, &format!("old {i}")));
+            c.apply(&ev(json!({"type":"message_end","message":{
+                "role":"assistant","content":[{"type":"text","text":"old"}],
+                "stopReason":"stop","timestamp":1}})));
+        }
+        c.apply(&assistant_start());
+        c.apply(&delta(0, "partial"));
+        let change = c.apply(&ev(json!({"type":"message_end","message":{
+            "role":"assistant","content":[{"type":"text","text":"FINAL ANSWER"}],
+            "stopReason":"stop","timestamp":1}})));
+
+        let last = c.turns().len() - 1;
+        assert_eq!(change, Change::Updated(last), "wrong row reported");
+        assert_eq!(c.turns()[last].text(), "FINAL ANSWER");
+    }
+
+    #[test]
+    fn interleaved_blocks_keep_their_order() {
+        // Measured from a real deepseek run (openai-completions API): a tool
+        // call opens at index 1 while thinking at index 0 is still streaming,
+        // and `thinking_end` arrives *after* it. Blocks must come out ordered
+        // by index, not by the order their end events landed.
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"thinking_start","contentIndex":0}})));
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"thinking_delta","contentIndex":0,"delta":"weighing"}})));
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"toolcall_start","contentIndex":1,"id":"call-1","toolName":"bash"}})));
+        c.apply(&ev(json!({"type":"message_update","assistantMessageEvent":
+            {"type":"thinking_end","contentIndex":0,"content":"weighing"}})));
+
+        let kinds: Vec<&str> = c.turns()[0]
+            .blocks
+            .iter()
+            .map(|b| match b {
+                Block::Thinking(_) => "thinking",
+                Block::ToolCall(_) => "tool",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["thinking", "tool"], "blocks came out reordered");
+    }
+
+    #[test]
     fn a_running_bash_is_reported_until_it_ends() {
         let mut c = Conversation::new();
         c.apply(&assistant_start());
