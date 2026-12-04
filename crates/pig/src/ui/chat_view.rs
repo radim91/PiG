@@ -123,6 +123,8 @@ pub struct ChatView {
     /// The label inside `permission_button`; the button itself holds a box.
     permission_label: gtk::Label,
     status: gtk::Label,
+    /// Shown while a run is in flight, including before it produces output.
+    busy_spinner: adw::Spinner,
     /// Slash-command completions, anchored under the composer.
     command_popover: gtk::Popover,
     command_list: gtk::ListBox,
@@ -290,6 +292,12 @@ impl ChatView {
             .build();
         permission_button.set_child(Some(&permission_content));
 
+        let busy_spinner = adw::Spinner::builder()
+            .visible(false)
+            .valign(gtk::Align::Center)
+            .build();
+        busy_spinner.set_size_request(14, 14);
+
         let status = gtk::Label::builder()
             .xalign(1.0)
             .halign(gtk::Align::End)
@@ -323,6 +331,10 @@ impl ChatView {
             .orientation(gtk::Orientation::Horizontal)
             .spacing(4)
             .build();
+        // A spinner beside the text: "Working…" alone is static, and a run
+        // that produces nothing for 14s needs something that visibly moves to
+        // distinguish it from a frozen window.
+        controls_end.append(&busy_spinner);
         // `status` rides with the right-hand group: it describes the queue,
         // which is what the send and stop buttons act on.
         controls_end.append(&status);
@@ -465,6 +477,7 @@ impl ChatView {
             permission_button,
             permission_label,
             status,
+            busy_spinner,
             command_popover,
             command_list,
             command_names: Rc::new(RefCell::new(Vec::new())),
@@ -1142,6 +1155,11 @@ impl ChatView {
         out
     }
 
+    /// Whether the busy indicator is showing, for the self-test.
+    pub fn busy_visible(&self) -> bool {
+        self.busy_spinner.is_visible()
+    }
+
     /// Visible row count and window offset, for the self-test.
     pub fn row_window(&self) -> (usize, usize) {
         (self.first_row.get(), self.rows.borrow().len())
@@ -1243,6 +1261,9 @@ impl ChatView {
     fn update_run_state(&self, conversation: &Conversation) {
         let running = conversation.is_running();
         self.stop_button.set_visible(running);
+        // Visible for the whole run, not only the silent part: it is the one
+        // thing on screen that says the agent is still working.
+        self.busy_spinner.set_visible(running);
         // A separate control, not a mode of Stop: aborting the run and
         // interrupting one shell command are different outcomes, and a button
         // that silently changed meaning would make the destructive one
@@ -1254,7 +1275,16 @@ impl ChatView {
 
         let queued = conversation.queued();
         if queued.is_empty() {
-            self.status.set_visible(false);
+            // A prompt that has been sent but produced nothing yet looks
+            // exactly like an idle chat. Measured against a local qwen: 547ms
+            // to `agent_start` and 14s to the first output, which is long
+            // enough to read as "nothing happened".
+            if conversation.is_awaiting_agent() {
+                self.status.set_text("Working\u{2026}");
+                self.status.set_visible(true);
+            } else {
+                self.status.set_visible(false);
+            }
         } else {
             self.status.set_text(&format!(
                 "{} message{} queued",

@@ -115,6 +115,14 @@ impl ChatSession {
         self.view.apply(&self.conversation.borrow(), &change);
     }
 
+    /// Mark the in-flight run as failed, with a visible reason.
+    pub fn fail_run(&self, reason: &str) {
+        let change = self.conversation.borrow_mut().fail_run(reason);
+        if change != Change::None {
+            self.view.apply(&self.conversation.borrow(), &change);
+        }
+    }
+
     /// Show the result of a slash command the user invoked.
     ///
     /// Rendered as a system turn: it is presentation, not conversation — the

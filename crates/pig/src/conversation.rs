@@ -136,6 +136,8 @@ pub struct Conversation {
     pending: BTreeMap<usize, PendingBlock>,
     /// True between `agent_start` and `agent_settled`.
     running: bool,
+    /// A prompt is in flight and the agent has not produced output yet.
+    awaiting_agent: bool,
     /// Pending steering / follow-up messages, from `queue_update`.
     queued: Vec<String>,
 }
@@ -274,6 +276,7 @@ impl Conversation {
         // Chats in a project share this object, so a stale `running` would
         // mark a freshly opened chat as busy with nothing started in it.
         self.running = false;
+        self.awaiting_agent = false;
         Change::Reset
     }
 
@@ -283,7 +286,48 @@ impl Conversation {
         let mut turn = Turn::new(Role::User);
         turn.blocks.push(Block::Text(text));
         self.turns.push(turn);
+        // The run starts at submission, not at `agent_start`. Measured
+        // against a local qwen: `agent_start` arrives 547ms after the prompt
+        // and the first visible output 14s after that. Until then the chat
+        // looked idle — no spinner, no Stop button — and leaving it did not
+        // detach the child, so switching away killed the run.
+        self.running = true;
+        self.awaiting_agent = true;
         Change::Appended(self.turns.len() - 1)
+    }
+
+    /// Report that the run could not start or was cut short.
+    ///
+    /// A failed prompt otherwise leaves the chat spinning forever: the run
+    /// state is only cleared by `agent_settled`, which never arrives when the
+    /// command itself failed. The reason is attached to the user's turn, so
+    /// it sits where the message that failed is, not only in a toast that is
+    /// gone a few seconds later.
+    pub fn fail_run(&mut self, reason: &str) -> Change {
+        self.running = false;
+        self.awaiting_agent = false;
+
+        // The streaming turn if there is one, otherwise the last turn, which
+        // is the user message that could not be sent.
+        let idx = self
+            .active
+            .take()
+            .or_else(|| self.turns.len().checked_sub(1));
+        let Some(idx) = idx else {
+            return Change::RunState;
+        };
+        self.finish_streaming(idx);
+        self.turns[idx].error = Some(reason.to_string());
+        self.pending.clear();
+        Change::Updated(idx)
+    }
+
+    /// Whether a prompt has been sent but the agent has not reported yet.
+    ///
+    /// Distinct from `is_running`: it says *why* nothing is on screen, which
+    /// is what the user is asking when a local model takes 14s to warm up.
+    pub fn is_awaiting_agent(&self) -> bool {
+        self.awaiting_agent
     }
 
     /// Append the output of a locally invoked slash command.
@@ -308,11 +352,13 @@ impl Conversation {
                 self.running = true;
                 Change::RunState
             }
+
             // `agent_end` is NOT idle: retries, compaction, steering and queued
             // work may still follow. Only `agent_settled` clears the run.
             Event::AgentEnd { .. } => Change::None,
             Event::AgentSettled { aborted } => {
                 self.running = false;
+                self.awaiting_agent = false;
                 if *aborted {
                     if let Some(idx) = self.active.take() {
                         self.finish_streaming(idx);
@@ -326,7 +372,12 @@ impl Conversation {
                 Change::RunState
             }
 
-            Event::MessageStart { message } => self.on_message_start(message),
+            Event::MessageStart { message } => {
+                // Output has begun: the warm-up notice gives way to the
+                // content itself.
+                self.awaiting_agent = false;
+                self.on_message_start(message)
+            }
             Event::MessageUpdate {
                 assistant_message_event,
                 usage,
@@ -949,6 +1000,77 @@ mod tests {
         let last = c.turns().len() - 1;
         assert_eq!(change, Change::Updated(last), "wrong row reported");
         assert_eq!(c.turns()[last].text(), "FINAL ANSWER");
+    }
+
+    #[test]
+    fn a_submitted_prompt_counts_as_running_immediately() {
+        // Measured against a local qwen: `agent_start` lands 547ms after the
+        // prompt and the first output 14s later. Until the run counts as
+        // running there is no spinner, no Stop button, and leaving the chat
+        // does not detach its child — so switching away killed the run.
+        let mut c = Conversation::new();
+        assert!(!c.is_running());
+        c.push_local_user("do something slow".into());
+        assert!(c.is_running(), "a sent prompt is a running chat");
+        assert!(c.is_awaiting_agent(), "nothing has come back yet");
+    }
+
+    #[test]
+    fn output_ends_the_waiting_state_but_not_the_run() {
+        let mut c = Conversation::new();
+        c.push_local_user("hi".into());
+        c.apply(&assistant_start());
+        assert!(!c.is_awaiting_agent(), "output has begun");
+        assert!(c.is_running(), "the run is still going");
+
+        c.apply(&ev(json!({"type":"agent_settled","aborted":false})));
+        assert!(!c.is_running());
+    }
+
+    #[test]
+    fn a_failed_send_stops_the_spinner_and_says_why() {
+        // `agent_settled` never arrives when the command itself failed, so
+        // without this the chat spins forever.
+        let mut c = Conversation::new();
+        c.push_local_user("hello".into());
+        assert!(c.is_running());
+
+        let change = c.fail_run("Could not send: broken pipe");
+        assert!(!c.is_running());
+        assert!(!c.is_awaiting_agent());
+        assert_eq!(change, Change::Updated(0));
+        assert_eq!(
+            c.turns()[0].error.as_deref(),
+            Some("Could not send: broken pipe"),
+            "the reason belongs where the message is"
+        );
+    }
+
+    #[test]
+    fn a_failure_mid_stream_lands_on_the_streaming_turn() {
+        let mut c = Conversation::new();
+        c.push_local_user("hello".into());
+        c.apply(&assistant_start());
+        c.apply(&delta(0, "partial"));
+
+        c.fail_run("Run stopped: child exited");
+        let last = c.turns().len() - 1;
+        assert_eq!(
+            c.turns()[last].error.as_deref(),
+            Some("Run stopped: child exited")
+        );
+        assert!(!c.turns()[last].streaming, "the turn must stop streaming");
+    }
+
+    #[test]
+    fn loading_a_chat_clears_the_waiting_state() {
+        // Chats share one Conversation; a stale wait would show "Working…"
+        // in a chat where nothing was sent.
+        let mut c = Conversation::new();
+        c.push_local_user("hi".into());
+        c.load(Vec::new());
+        assert!(!c.is_awaiting_agent());
+        assert!(!c.is_running());
     }
 
     #[test]

@@ -3563,6 +3563,38 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     session.end_switch();
                 }
 
+                {
+                    // Switching while a prompt is still warming up must
+                    // detach the run, not kill it. Measured: a local qwen
+                    // takes 547ms to agent_start and 14s to first output.
+                    session.load(Vec::new());
+                    session.echo_user("warming up".into());
+                    for _ in 0..3 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: warmup running={} awaiting={} spinner_or_status={}",
+                        session.is_running(),
+                        session.conversation.borrow().is_awaiting_agent(),
+                        session.view.busy_visible()
+                    );
+
+                    // A failed send must stop it and say why.
+                    session.fail_run("Could not send: probe");
+                    for _ in 0..3 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: failed send running={} shown={}",
+                        session.is_running(),
+                        session
+                            .view
+                            .visible_text()
+                            .contains("Could not send: probe")
+                    );
+                    session.load(Vec::new());
+                }
+
                 // The switch marker's lifecycle, against the real session:
                 // it cannot be unit tested because ChatSession builds widgets.
                 let before = session.is_switching();
@@ -4873,6 +4905,19 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // unrelated notification after the user reconnects.
             if state.reason().is_some() {
                 ui.pending_commands.borrow_mut().clear_user(&project_id);
+
+                // A dead child never sends `agent_settled`, so a run in
+                // flight would keep its spinner forever. Say what happened
+                // where the run was, not only in the banner.
+                if let Some(session) = ui.sessions.get(&project_id) {
+                    if session.is_running() {
+                        let reason = state
+                            .reason()
+                            .map(|r| r.to_string())
+                            .unwrap_or_else(|| "connection lost".into());
+                        session.fail_run(&format!("Run stopped: {reason}"));
+                    }
+                }
             }
 
             // Only the focused project may repaint the content area; a
@@ -5278,6 +5323,17 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
         } => {
             // One command failed; the project is still usable → toast.
             tracing::error!(project_id = %project_id, command, error, "command failed");
+
+            // A failed prompt leaves the chat spinning forever otherwise:
+            // run state is cleared by `agent_settled`, which never comes when
+            // the command itself failed. Shown in the transcript as well as
+            // toasted — a toast is gone in seconds, the question "did my
+            // message go through?" is not.
+            if matches!(command, "prompt" | "steer" | "follow_up") {
+                if let Some(session) = ui.sessions.get(&project_id) {
+                    session.fail_run(&format!("Could not send: {error}"));
+                }
+            }
             let event =
                 ErrorEvent::transient(Some(project_id), format!("`{command}` failed: {error}"));
             ui.window.present(&Presentation::for_error(&event, false));

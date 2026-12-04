@@ -556,6 +556,19 @@ sidebar_scroll = 0
   `agent_start` is deliberately not dropped: it belongs to the new chat, and
   swallowing it would leave that chat unable to ever become live.
 
+  **A run starts at submission, not at `agent_start`.** Measured against a local qwen:
+  `agent_start` arrives 547ms after the prompt and the first visible output 14s after
+  that. Until `push_local_user` set the run state, that whole window looked idle — no
+  spinner, no Stop button — and `detach_running_chat` did nothing, so switching chats
+  during a warm-up killed the run instead of detaching it. A spinner and a "Working…"
+  status show for the whole run, and `is_awaiting_agent` distinguishes "sent, nothing
+  back yet" from "streaming".
+
+  A failed send or a dead child clears it through `fail_run`, which also writes the
+  reason onto the turn: `agent_settled` never arrives in either case, so the chat would
+  otherwise spin forever, and a toast is gone seconds later while "did my message go
+  through?" is not.
+
   **A switch sent before the replacement child exists used to be dropped.** Leaving a
   busy chat detaches its child and starts a replacement, but spawning is asynchronous
   (trust is resolved through a callback first), so the `switch_session` that follows
