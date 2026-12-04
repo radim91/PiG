@@ -1064,6 +1064,44 @@ strip.
   toggle that edits `mcp.json` and restarts the child. Exposure is out of scope until Pi
   exposes it over RPC. The notify text is never parsed for anything load-bearing.
 
+### Considered, not yet built
+
+Gaps noticed while building the rest, ordered by how often a user meets them rather
+than by how interesting they are. Recorded so the reasoning does not have to be
+reconstructed.
+
+- **Transcript search.** The clearest gap: a chat can run to 887 turns, only
+  `VISIBLE_TURNS` are built into widgets, and there is no way to find what the agent
+  said an hour ago. Ctrl+F is a baseline in a chat application, not an extra.
+
+  The interesting part is that it cannot search the widgets: it has to search the
+  whole `Conversation` and then bring a match into the window, which means moving
+  `first_row` rather than scrolling. That is also why it is worth doing properly
+  rather than bolting onto the visible tail.
+
+- **Keyboard shortcuts.** `Ctrl+Q` is the only accelerator in the application
+  (`set_accels_for_action` appears once). New chat, switch project, close, abort are
+  all mouse-only. GNOME HIG also expects a shortcuts window on `Ctrl+?`, which does
+  not exist. Small work, disproportionate effect.
+
+- **Sidebar filtering.** Eight projects and dozens of chats, with scanning by eye as
+  the only way through. The chat list already carries titles and timestamps, so this
+  is a filter over existing data rather than new state.
+
+- **Renaming chats.** Pi names a chat from its first message, so a project's list
+  becomes ten similar sentences. `rename_dialog.rs` exists for projects; chats have no
+  equivalent.
+
+- **Smaller, same direction**: abort on Escape (the button exists, but the hand is on
+  the keyboard); copying a whole turn (code blocks copy, the reply around them does
+  not); continuing a reply the model cut off at its output limit.
+
+**Deliberately not planned.** A visual thread/branch tree — `fork` and `clone` already
+exist and a tree is complexity on top. Custom themes — GNOME has one, and respecting
+it is a feature. Anything further with git — the panel was removed for reasons that
+have not changed (see *Agent file changes*), and a diff viewer in the transcript walks
+straight back toward it.
+
 ### Post-v1
 
 - **Plugin ecosystem**: no public plugin API in v1. Keep the boundary clean — UI panes, tool
