@@ -645,6 +645,25 @@ strip.
   A project's choice is persisted to `projects.toml` and re-applied at the next spawn
   as `--model provider/id:thinking`, which pi accepts as one argument.
 
+  **A model that no longer resolves falls back to the default** (`model_check.rs`).
+  Renaming a provider in `models.json` outside PiG left three projects pinned to the
+  old id, and pi answers that by exiting at startup — `Model
+  "llamacpp-qwen4/qwen4:low" not found` — which reaches PiG only as `pi exited before
+  answering command`. The project is unusable and nothing says why.
+
+  Validated against `models.json` **plus a list of pi's built-ins**, not the file
+  alone: measured, `pi --list-models` reports `anthropic` alongside the four providers
+  the file declares, and only those four are in it, so checking the file by itself
+  would replace every built-in model at startup. `pi --list-models` would be
+  authoritative but costs a process launch (650ms measured) on a path that runs every
+  time a project starts.
+
+  A `models.json` that cannot be read replaces nothing: it is not evidence that a
+  provider is gone. Nor is a fallback used when it does not resolve either, since the
+  spawn would then fail for the same reason twice and name a model that is also
+  missing. The replacement is toasted — a run silently on a different model is worse
+  than the failure it avoids.
+
   **The offered list is only as accurate as `models.json`.** Pi derives it from the
   model's `thinkingLevelMap`, mapping a level to `null` to withhold it — measured, a
   provider with `{"minimal": null, "medium": null}` was offered `off, low, high,

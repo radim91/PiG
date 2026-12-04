@@ -20,6 +20,7 @@ mod highlight;
 mod logging;
 mod long_text;
 mod markdown;
+mod model_check;
 mod model_picker;
 mod notify;
 mod permissions;
@@ -311,6 +312,68 @@ impl Ui {
         );
     }
 
+    /// A project's spawn arguments, with a model that no longer exists
+    /// replaced by the configured default.
+    ///
+    /// Measured: renaming a provider in `models.json` left three projects
+    /// pinned to the old id, and pi answers that by exiting at startup —
+    /// `Model "llamacpp-qwen4/qwen4:low" not found` — which reaches PiG only
+    /// as "pi exited before answering command". The project is unusable and
+    /// nothing says why.
+    fn checked_spawn_args(&self, project: &ProjectEntry) -> Vec<String> {
+        let args = project.spawn_args.clone();
+
+        // The model rides in `--model provider/id[:level]`.
+        let Some(at) = args.iter().position(|a| a == "--model") else {
+            return args;
+        };
+        let Some(spec) = args.get(at + 1).cloned() else {
+            return args;
+        };
+
+        let custom = pi_client::project::providers::models_file()
+            .and_then(|p| pi_client::project::providers::read(&p).ok())
+            .map(|ps| ps.into_iter().map(|p| p.id).collect::<Vec<_>>())
+            // A models.json that cannot be read is not evidence that a
+            // provider is gone, so nothing is replaced on its say-so.
+            .unwrap_or_else(|| vec![spec.split('/').next().unwrap_or("").to_string()]);
+
+        let fallback = Config::load(&self.paths.config_file())
+            .ok()
+            .and_then(|c| c.defaults.model);
+
+        match model_check::resolve(
+            Some(&spec),
+            &custom,
+            model_check::BUILTIN_PROVIDERS,
+            fallback.as_deref(),
+        ) {
+            model_check::ModelChoice::Keep(_) => args,
+            model_check::ModelChoice::Fallback {
+                missing,
+                replacement,
+            } => {
+                let message = model_check::explain(&missing, replacement.as_deref());
+                tracing::warn!(project = %project.name, missing, "configured model is gone");
+                self.window.present(&Presentation::Toast {
+                    message: message.clone(),
+                });
+
+                let mut args = args;
+                match replacement {
+                    Some(r) => args[at + 1] = r,
+                    // Drop the flag entirely: pi then uses its own default,
+                    // which is the only thing left that is certain to work.
+                    None => {
+                        args.remove(at + 1);
+                        args.remove(at);
+                    }
+                }
+                args
+            }
+        }
+    }
+
     /// Record what the working tree looks like, to compare against later.
     ///
     /// Taken when a run starts, so the comparison reports what *this run*
@@ -330,10 +393,14 @@ impl Ui {
                 .spawn(async move { pi_client::git::run::status(&path).await })
                 .await;
             // Not a repository is the ordinary case and not worth a word.
-            if let Ok(Ok(status)) = status {
-                ui.tree_before
-                    .borrow_mut()
-                    .insert(id, agent_changes::snapshot(&status));
+            match status {
+                Ok(Ok(status)) => {
+                    let snap = agent_changes::snapshot(&status);
+                    tracing::info!(project_id = %id, entries = snap.len(), "tree snapshot taken");
+                    ui.tree_before.borrow_mut().insert(id, snap);
+                }
+                Ok(Err(e)) => tracing::info!(project_id = %id, error = %e, "no tree snapshot"),
+                Err(e) => tracing::warn!(project_id = %id, error = %e, "snapshot task failed"),
             }
         });
     }
@@ -341,6 +408,7 @@ impl Ui {
     /// Report in the transcript what the run changed, if anything.
     fn report_tree_changes(&self, project_id: &str) {
         let Some(before) = self.tree_before.borrow_mut().remove(project_id) else {
+            tracing::info!(project_id, "no snapshot to compare against");
             return;
         };
         let Some(project) = self.project(project_id) else {
@@ -362,6 +430,7 @@ impl Ui {
             let touched = agent_changes::touched(&before, &agent_changes::snapshot(&status));
             // Nothing changed means no row at all, rather than a line saying
             // "0 files" after every answer to a question.
+            tracing::info!(project_id = %id, touched = touched.len(), "tree comparison done");
             if touched.is_empty() {
                 return;
             }
@@ -1560,7 +1629,7 @@ impl Ui {
         let ui = self.clone();
         let project = project.clone();
         self.resolve_trust(&project.clone(), move |decision| {
-            let mut args = project.spawn_args.clone();
+            let mut args = ui.checked_spawn_args(&project);
             if let Some(decision) = decision {
                 tracing::info!(
                     project = %project.name,
@@ -4211,6 +4280,23 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         listed.contains("AGENTS.md"),
                     );
                     session.load(Vec::new());
+                }
+
+                {
+                    // The stale-model guard, against the real models.json.
+                    let custom = pi_client::project::providers::models_file()
+                        .and_then(|p| pi_client::project::providers::read(&p).ok())
+                        .map(|ps| ps.into_iter().map(|p| p.id).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    for probe in ["llamacpp-qwen4/qwen4", "anthropic/claude-fable-5"] {
+                        let got = model_check::resolve(
+                            Some(probe),
+                            &custom,
+                            model_check::BUILTIN_PROVIDERS,
+                            Some("anthropic/claude-fable-5"),
+                        );
+                        eprintln!("SELFTEST: model_check {probe} -> {got:?}");
+                    }
                 }
 
                 // The switch marker's lifecycle, against the real session:
