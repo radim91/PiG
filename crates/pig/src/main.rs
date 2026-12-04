@@ -4001,6 +4001,26 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     }
                 }
 
+                {
+                    // The startup placeholder must show PiG's icon, not the
+                    // generic cog GTK uses for an unknown binary.
+                    let theme = gtk::IconTheme::for_display(&gtk::gdk::Display::default().unwrap());
+                    let paintable = theme.lookup_icon(
+                        APP_ID,
+                        &[],
+                        128,
+                        1,
+                        gtk::TextDirection::None,
+                        gtk::IconLookupFlags::empty(),
+                    );
+                    let file = paintable.file().and_then(|f| f.path());
+                    eprintln!(
+                        "SELFTEST: placeholder icon={APP_ID} resolvable={} file={:?}",
+                        theme.has_icon(APP_ID),
+                        file.as_deref().and_then(|p| p.file_name()),
+                    );
+                }
+
                 // The switch marker's lifecycle, against the real session:
                 // it cannot be unit tested because ChatSession builds widgets.
                 let before = session.is_switching();

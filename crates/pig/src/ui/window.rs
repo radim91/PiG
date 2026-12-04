@@ -783,7 +783,11 @@ impl MainWindow {
 
 fn placeholder() -> adw::StatusPage {
     adw::StatusPage::builder()
-        .icon_name("application-x-executable-symbolic")
+        // The app's own icon, not `application-x-executable-symbolic`: that
+        // is the generic cog GTK shows for a binary it knows nothing about,
+        // and it is the first thing seen at startup, before a project is
+        // picked.
+        .icon_name(crate::APP_ID)
         .title("No Chat Selected")
         .description("Choose a project in the sidebar, or add one to get started.")
         .build()
