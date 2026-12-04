@@ -1050,7 +1050,8 @@ impl Ui {
                         n => format!("{} · {n} archived", totals.label()),
                     }
                 };
-                self.window.show_chats(&project.name, &subtitle);
+                self.window
+                    .show_chats(&project.name, &subtitle, project.accent);
                 self.window.set_archive_visible(!list.archived.is_empty());
                 *self.chats.borrow_mut() = list;
                 self.refresh_recent();
@@ -4018,6 +4019,27 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         "SELFTEST: placeholder icon={APP_ID} resolvable={} file={:?}",
                         theme.has_icon(APP_ID),
                         file.as_deref().and_then(|p| p.file_name()),
+                    );
+                }
+
+                {
+                    // The chat page's header must carry the project's colour,
+                    // and it must change with the project rather than
+                    // accumulating classes.
+                    use pi_client::project::Accent;
+                    ui.window.set_chats_accent(Accent::Red);
+                    for _ in 0..3 {
+                        tick().await;
+                    }
+                    let first = ui.window.chats_accent_report();
+                    ui.window.set_chats_accent(Accent::Lime);
+                    for _ in 0..3 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: chats accent first={first} then={} palette={}",
+                        ui.window.chats_accent_report(),
+                        Accent::ALL.len(),
                     );
                 }
 

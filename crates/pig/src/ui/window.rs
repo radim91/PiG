@@ -23,6 +23,8 @@ pub struct MainWindow {
     recent_box: gtk::Box,
     chats_page: adw::NavigationPage,
     chats_title: adw::WindowTitle,
+    /// Colour swatch beside the chat page's project name.
+    chats_accent: gtk::Box,
     archive_button: gtk::Button,
     pub content: adw::Bin,
     pub content_title: adw::WindowTitle,
@@ -104,7 +106,28 @@ impl MainWindow {
             .build();
 
         let chats_title = adw::WindowTitle::new("Chats", "");
-        let chats_header = adw::HeaderBar::builder().title_widget(&chats_title).build();
+
+        // The project's colour beside its name, matching the bar on its row
+        // in the list above: having drilled in, the row that carried the
+        // colour is no longer on screen, so the only thing identifying which
+        // project this is was its name — the very thing the colours exist to
+        // disambiguate.
+        let chats_accent = gtk::Box::builder()
+            .width_request(4)
+            .height_request(22)
+            .valign(gtk::Align::Center)
+            .build();
+        let chats_title_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(10)
+            .halign(gtk::Align::Center)
+            .build();
+        chats_title_box.append(&chats_accent);
+        chats_title_box.append(&chats_title);
+
+        let chats_header = adw::HeaderBar::builder()
+            .title_widget(&chats_title_box)
+            .build();
         chats_header.pack_end(
             &gtk::Button::builder()
                 .icon_name("document-new-symbolic")
@@ -302,6 +325,7 @@ impl MainWindow {
             recent_box,
             chats_page,
             chats_title,
+            chats_accent,
             archive_button,
             content,
             content_title,
@@ -546,15 +570,48 @@ impl MainWindow {
         self.archive_button.set_visible(visible);
     }
 
+    /// Colour the swatch beside the chat page's project name.
+    ///
+    /// The previous accent class is removed first: they are additive, so
+    /// switching projects would otherwise leave the swatch painted by
+    /// whichever colour was applied first.
+    pub fn set_chats_accent(&self, accent: pi_client::project::Accent) {
+        for class in self.chats_accent.css_classes() {
+            if class.starts_with("pig-accent-") {
+                self.chats_accent.remove_css_class(&class);
+            }
+        }
+        self.chats_accent.add_css_class(&accent_css_class(accent));
+        self.chats_accent.add_css_class("pig-accent-swatch");
+    }
+
+    /// Accent classes on the chat header's swatch, for the self-test.
+    pub fn chats_accent_report(&self) -> String {
+        let classes: Vec<String> = self
+            .chats_accent
+            .css_classes()
+            .iter()
+            .filter(|c| c.starts_with("pig-accent-") && *c != "pig-accent-swatch")
+            .map(|c| c.to_string())
+            .collect();
+        classes.join(",")
+    }
+
     /// Subtitle of the chat-list page, used for per-project usage totals.
     pub fn set_chats_subtitle(&self, subtitle: &str) {
         self.chats_title.set_subtitle(subtitle);
     }
 
     /// Drill into a project's chat list.
-    pub fn show_chats(&self, project_name: &str, subtitle: &str) {
+    pub fn show_chats(
+        &self,
+        project_name: &str,
+        subtitle: &str,
+        accent: pi_client::project::Accent,
+    ) {
         self.chats_title.set_title(project_name);
         self.chats_title.set_subtitle(subtitle);
+        self.set_chats_accent(accent);
         if self.sidebar_nav.find_page("chats").is_none() {
             self.sidebar_nav.add(&self.chats_page);
         }
@@ -940,7 +997,15 @@ where
             popover_ref.popdown();
         });
 
-        grid.attach(&button, (position % 3) as i32, (position / 3) as i32, 1, 1);
+        // Five per row: at three the enlarged palette was a tall narrow
+        // column that overflowed the popover rather than a grid to scan.
+        grid.attach(
+            &button,
+            (position % ACCENT_COLUMNS) as i32,
+            (position / ACCENT_COLUMNS) as i32,
+            1,
+            1,
+        );
     }
 
     popover.set_child(Some(&grid));
@@ -954,6 +1019,9 @@ where
 /// (verify with `PIG_SELFTEST=1`'s `accent bar=` line). Named rather than
 /// inlined so the two margins that depend on it stay in step.
 const ROW_PADDING: i32 = 14;
+
+/// Swatches per row in the accent picker.
+const ACCENT_COLUMNS: usize = 5;
 
 /// CSS class name for an accent, matching the provider installed at startup.
 pub fn accent_css_class(accent: pi_client::project::Accent) -> String {
@@ -1015,6 +1083,10 @@ pub fn install_accent_styles(display: &gtk::gdk::Display) {
         css,
         ".pig-accent-bar {{ margin-left: -{ROW_PADDING}px; margin-right: {ROW_PADDING}px; }}"
     );
+
+    // The swatch in the chat page's header needs no such pull: it sits in a
+    // centred title box, not in a padded list row.
+    let _ = writeln!(css, ".pig-accent-swatch {{ border-radius: 2px; }}");
 
     // The composer's text area, distinguished from the controls row beneath
     // it: at the same flat background the two read as one block of chrome,

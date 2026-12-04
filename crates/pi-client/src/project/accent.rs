@@ -26,6 +26,16 @@ pub enum Accent {
     Pink,
     Purple,
     Slate,
+    // Added because nine colours ran out quickly once a few checkouts of the
+    // same tree were registered. Each is a distinct hue rather than a lighter
+    // shade of one already present: two colours that differ only in lightness
+    // are not distinguishable in a 4px bar.
+    Indigo,
+    Cyan,
+    Lime,
+    Amber,
+    Brown,
+    Magenta,
 }
 
 impl Accent {
@@ -40,6 +50,12 @@ impl Accent {
         Accent::Pink,
         Accent::Purple,
         Accent::Slate,
+        Accent::Indigo,
+        Accent::Cyan,
+        Accent::Lime,
+        Accent::Amber,
+        Accent::Brown,
+        Accent::Magenta,
     ];
 
     /// Stable identifier, as written to `projects.toml`.
@@ -54,6 +70,12 @@ impl Accent {
             Accent::Pink => "pink",
             Accent::Purple => "purple",
             Accent::Slate => "slate",
+            Accent::Indigo => "indigo",
+            Accent::Cyan => "cyan",
+            Accent::Lime => "lime",
+            Accent::Amber => "amber",
+            Accent::Brown => "brown",
+            Accent::Magenta => "magenta",
         }
     }
 
@@ -81,6 +103,12 @@ impl Accent {
             Accent::Pink => "Pink",
             Accent::Purple => "Purple",
             Accent::Slate => "Slate",
+            Accent::Indigo => "Indigo",
+            Accent::Cyan => "Cyan",
+            Accent::Lime => "Lime",
+            Accent::Amber => "Amber",
+            Accent::Brown => "Brown",
+            Accent::Magenta => "Magenta",
         }
     }
 
@@ -99,6 +127,12 @@ impl Accent {
             Accent::Pink => "#d56199",
             Accent::Purple => "#9141ac",
             Accent::Slate => "#6f8396",
+            Accent::Indigo => "#5a5fd8",
+            Accent::Cyan => "#0f9ec4",
+            Accent::Lime => "#6fa32b",
+            Accent::Amber => "#b07500",
+            Accent::Brown => "#8f6b4a",
+            Accent::Magenta => "#b5399c",
         }
     }
 
@@ -123,6 +157,51 @@ mod tests {
         for accent in Accent::ALL {
             assert_eq!(Accent::parse(accent.as_str()), Some(*accent));
         }
+    }
+
+    #[test]
+    fn no_two_accents_share_a_colour_or_a_name() {
+        // A palette exists to tell projects apart; two entries rendering the
+        // same defeat it, and a duplicate identifier would make `parse`
+        // return whichever came first.
+        let mut hexes: Vec<&str> = Accent::ALL.iter().map(|a| a.hex()).collect();
+        hexes.sort_unstable();
+        let before = hexes.len();
+        hexes.dedup();
+        assert_eq!(hexes.len(), before, "two accents share a colour");
+
+        let mut ids: Vec<&str> = Accent::ALL.iter().map(|a| a.as_str()).collect();
+        ids.sort_unstable();
+        let before = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), before, "two accents share an identifier");
+
+        let mut labels: Vec<&str> = Accent::ALL.iter().map(|a| a.label()).collect();
+        labels.sort_unstable();
+        let before = labels.len();
+        labels.dedup();
+        assert_eq!(labels.len(), before, "two accents share a label");
+    }
+
+    #[test]
+    fn every_colour_is_a_valid_six_digit_hex() {
+        // It goes straight into CSS; a malformed one fails silently there.
+        for accent in Accent::ALL {
+            let hex = accent.hex();
+            assert_eq!(hex.len(), 7, "{hex}");
+            assert!(hex.starts_with('#'), "{hex}");
+            assert!(
+                hex[1..].chars().all(|c| c.is_ascii_hexdigit()),
+                "{hex} is not hex"
+            );
+        }
+    }
+
+    #[test]
+    fn the_palette_is_large_enough_to_be_useful() {
+        // Nine ran out as soon as a few checkouts of one tree were
+        // registered, which is the case the colours exist for.
+        assert!(Accent::ALL.len() >= 15, "{} colours", Accent::ALL.len());
     }
 
     #[test]
