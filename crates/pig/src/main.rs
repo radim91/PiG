@@ -3104,6 +3104,26 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            {
+                // A new chat must say so, and stop saying so once it has a
+                // message. Driven on a scratch session: the live one is full.
+                let fresh = std::rc::Rc::new(session_ui::ChatSession::new());
+                ui.window.set_content(&fresh.view.root);
+                fresh.load(Vec::new());
+                for _ in 0..10 {
+                    tick().await;
+                }
+                let empty = fresh.view.empty_state_shown();
+                fresh.echo_user("hello".into());
+                for _ in 0..10 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: empty state on_new_chat={empty} after_message={}",
+                    fresh.view.empty_state_shown()
+                );
+                ui.window.set_content(&session.view.root);
+            }
             // Providers: the menu action exists, the real file parses, and
             // reference checking — what stands between a delete and a project
             // pinned to a model that no longer exists — reports correctly.

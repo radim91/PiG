@@ -140,6 +140,8 @@ pub struct ChatView {
     first_row: std::cell::Cell<usize>,
     /// The "N earlier messages not shown" label, when one is present.
     elision_note: std::cell::RefCell<Option<gtk::Widget>>,
+    /// The "Start a chat" placeholder, shown while the transcript is empty.
+    empty_state: std::cell::RefCell<Option<gtk::Widget>>,
 }
 
 impl ChatView {
@@ -469,6 +471,7 @@ impl ChatView {
             rows: std::cell::RefCell::new(Vec::new()),
             first_row: std::cell::Cell::new(0),
             elision_note: std::cell::RefCell::new(None),
+            empty_state: std::cell::RefCell::new(None),
             attachments: Rc::new(RefCell::new(Vec::new())),
         };
         view.install_drop_target();
@@ -966,6 +969,11 @@ impl ChatView {
         self.permission_label.text().to_string()
     }
 
+    /// Whether the "Start a chat" placeholder is on screen.
+    pub fn empty_state_shown(&self) -> bool {
+        self.empty_state.borrow().is_some()
+    }
+
     /// Whether the interrupt-command button is offered.
     pub fn stop_tool_visible(&self) -> bool {
         self.stop_tool_button.is_visible()
@@ -988,6 +996,12 @@ impl ChatView {
             Change::None => return,
             Change::Reset => self.rebuild(conversation),
             Change::Appended(idx) => {
+                // The first message clears the placeholder. Only `rebuild`
+                // would otherwise remove it, and an append does not go
+                // through there, so it would sit above the conversation.
+                if let Some(placeholder) = self.empty_state.take() {
+                    self.list.remove(&placeholder);
+                }
                 if let Some(turn) = conversation.turns().get(*idx) {
                     let widget = turn_widget(turn);
                     self.list.append(&widget);
@@ -1043,6 +1057,22 @@ impl ChatView {
             self.elision_note.replace(Some(note.upcast()));
         } else if let Some(note) = self.elision_note.take() {
             self.list.remove(&note);
+        }
+
+        // A new chat is otherwise a blank area with no hint that the composer
+        // below is where to begin, so say so.
+        if let Some(previous) = self.empty_state.take() {
+            self.list.remove(&previous);
+        }
+        if turns.is_empty() {
+            let placeholder = adw::StatusPage::builder()
+                .icon_name("chat-bubbles-text-symbolic")
+                .title("Start a chat")
+                .description("Type a message below to begin.")
+                .vexpand(true)
+                .build();
+            self.list.append(&placeholder);
+            self.empty_state.replace(Some(placeholder.upcast()));
         }
 
         for turn in &turns[first..] {
