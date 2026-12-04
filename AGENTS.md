@@ -469,7 +469,23 @@ sidebar_scroll = 0
   messages is stated rather than silently dropped. `rows` is the visible tail, so
   conversation indices must be offset by `first_row` before indexing it.
 
-  Two rules govern following, and both are free functions so they can be tested
+  **Following is explicit state, not a reading of the scrollbar.** It starts on, is
+  given up only by scrolling *up* past `UNFOLLOW_THRESHOLD` (180px, deliberately well
+  above the 64px that merely reveals the jump-to-bottom button), and is re-armed by
+  arriving at the end, by pressing that button, and by opening a chat. Pressing
+  jump-to-bottom is a request to keep watching the end, not to go there once.
+
+  Deriving it from position is what made following unreliable: the adjustment moves on
+  its own during a layout pass, so the same question got different answers between two
+  deltas of one reply, and a block arriving in one piece — a collapsed reasoning row is
+  72px measured — read as a gap the user never created. The deferred retry has the same
+  rule now: it stops when `following` is false rather than guessing from distances.
+
+  A settled reply no longer jumps to the start of the turn. That was meant to put the
+  reader at the beginning of a long answer, but it fights following — the view moves on
+  its own just as the user settles on the end.
+
+  Two older rules still apply, and both are free functions so they can be tested
   without a display — a self-test driving the real widget proved unreliable here,
   because a live session keeps streaming and the scroll extent moves between samples.
 

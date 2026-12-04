@@ -3936,19 +3936,28 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         break;
                     }
                 }
+                // Following is sticky: it survives content arriving, and is
+                // given up only by scrolling up.
                 scratch.view.scroll_to(1e9);
                 for _ in 0..20 {
                     tick().await;
                 }
-                let (at_end, _) = scratch.view.scroll_position();
-                scratch.view.scroll_to_last_turn_start();
+                let followed_at_end = scratch.view.is_following();
+
+                scratch.view.scroll_to(0.0);
                 for _ in 0..20 {
                     tick().await;
                 }
-                let (at_start, _) = scratch.view.scroll_position();
+                let followed_after_scroll_up = scratch.view.is_following();
+
+                // The jump-to-bottom button re-arms it, as asked for.
+                scratch.view.jump_to_end();
+                for _ in 0..20 {
+                    tick().await;
+                }
                 eprintln!(
-                    "SELFTEST: settle ready={ready} end={at_end:.0} start={at_start:.0} jumped_up={}",
-                    at_start < at_end - 50.0
+                    "SELFTEST: follow ready={ready} at_end={followed_at_end} after_up={followed_after_scroll_up} after_button={}",
+                    scratch.view.is_following()
                 );
                 ui.window.set_content(&session.view.root);
             }
@@ -5133,16 +5142,15 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // Fold into the project's own transcript whether or not it is the
             // one on screen: an unwatched run keeps streaming into its session.
             if let Some(session) = ui.sessions.get(&project_id) {
-                let following = session.view.at_bottom();
                 session.apply(&event);
 
-                // A finished reply leaves the view at its *end*, which is the
-                // wrong place to start reading a long answer. Jump to where
-                // it begins — but only for a user who was following along;
-                // someone reading further up must not be moved.
-                if event.is_settled() && following && ui.is_current(&project_id) {
-                    session.view.scroll_to_last_turn_start();
-                }
+                // Deliberately does *not* jump to the start of the finished
+                // reply. That was meant to put the reader at the beginning of
+                // a long answer, but it fights following: the view moves on
+                // its own just as the user settles on the end, and it made
+                // the "am I still watching?" question unanswerable. Watching
+                // the end is the behaviour; the scrollbar is there for
+                // reading back.
                 if event.is_settled() {
                     // The agent has very likely created, renamed or deleted
                     // files; the cached list for `@` is now stale.

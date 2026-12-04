@@ -79,6 +79,23 @@ fn is_at_bottom(value: f64, upper: f64, page_size: f64) -> bool {
     upper - page_size - value <= SCROLL_BUTTON_THRESHOLD
 }
 
+/// How far the user must scroll *up* to stop following.
+///
+/// Deliberately larger than `SCROLL_BUTTON_THRESHOLD`: following is given up
+/// only on a deliberate movement, not on the few pixels a layout pass shifts
+/// things by. Inferring "the user scrolled away" from proximity to the bottom
+/// is what made following unreliable — a block arriving in one piece (a
+/// collapsed reasoning row is 72px) reads as a gap the user never created.
+const UNFOLLOW_THRESHOLD: f64 = 180.0;
+
+/// Whether a scroll movement means the user wants to stop following.
+///
+/// Only upward movement counts. Content growing below, or a scroll that lands
+/// *nearer* the end, is not someone asking to read history.
+fn stops_following(previous: f64, current: f64) -> bool {
+    previous - current > UNFOLLOW_THRESHOLD
+}
+
 /// Whether a deferred scroll should keep chasing the bottom.
 ///
 /// Separated from the widget so the rule can be tested without a display.
@@ -108,6 +125,18 @@ pub struct ChatView {
     scroller: gtk::ScrolledWindow,
     /// Floating jump-to-bottom, visible only when scrolled away from the end.
     scroll_down_button: gtk::Button,
+    /// Whether the view is pinned to the end of the transcript.
+    ///
+    /// Explicit state rather than something inferred from the scrollbar each
+    /// time. Deriving it from position made following unreliable: the
+    /// adjustment moves on its own during a layout pass, so the same question
+    /// got different answers between two deltas of one reply. It is set by
+    /// opening a chat and by pressing jump-to-bottom, and cleared only when
+    /// the user scrolls up deliberately.
+    following: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Last value the follow logic saw, to tell a user scroll from a layout
+    /// shift.
+    last_scroll: std::rc::Rc<std::cell::Cell<f64>>,
     entry: gtk::TextView,
     send_button: gtk::Button,
     stop_button: gtk::Button,
@@ -423,11 +452,18 @@ impl ChatView {
         let transcript = gtk::Overlay::builder().child(&scroller).build();
         transcript.add_overlay(&scroll_down_button);
 
+        // Following starts on, and is given up only by scrolling up.
+        let following = std::rc::Rc::new(std::cell::Cell::new(true));
+        let last_scroll = std::rc::Rc::new(std::cell::Cell::new(f64::NAN));
+
         // Track how far the transcript is from its end, and reveal the button
         // only when there is somewhere to jump to.
         {
             let adj = scroller.vadjustment();
             let button = scroll_down_button.clone();
+            let following = following.clone();
+            let last_scroll = last_scroll.clone();
+
             let update = move |adj: &gtk::Adjustment| {
                 // A tolerance, not equality: the adjustment lands a fraction
                 // short of `upper` after a layout pass, which would leave the
@@ -435,19 +471,45 @@ impl ChatView {
                 let distance = adj.upper() - adj.page_size() - adj.value();
                 button.set_visible(distance > SCROLL_BUTTON_THRESHOLD);
             };
+
             adj.connect_value_changed({
                 let update = update.clone();
-                move |adj| update(adj)
+                let following = following.clone();
+                let last_scroll = last_scroll.clone();
+                move |adj| {
+                    let previous = last_scroll.replace(adj.value());
+                    // Scrolling up by a deliberate amount is the only thing
+                    // that stops following. Everything else — growth below,
+                    // a layout pass, our own scroll-to-bottom — leaves it on.
+                    if !previous.is_nan() && stops_following(previous, adj.value()) {
+                        following.set(false);
+                    }
+                    // Arriving back at the end resumes it, so scrolling down
+                    // by hand works as well as the button does.
+                    if is_at_bottom(adj.value(), adj.upper(), adj.page_size()) {
+                        following.set(true);
+                    }
+                    update(adj);
+                }
             });
+
             // Also on content growth: a streaming reply moves the bottom away
             // from a user who is reading history, without them scrolling.
+            // Deliberately does not touch `following`: the user did nothing.
             adj.connect_changed(move |adj| update(adj));
         }
 
         {
             let adj = scroller.vadjustment();
+            let following = following.clone();
+            let last_scroll = last_scroll.clone();
             scroll_down_button.connect_clicked(move |_| {
-                adj.set_value(adj.upper() - adj.page_size());
+                // Pressing this is a request to keep watching the end, not
+                // just to go there once.
+                let target = adj.upper() - adj.page_size();
+                last_scroll.set(target);
+                following.set(true);
+                adj.set_value(target);
             });
         }
 
@@ -466,6 +528,8 @@ impl ChatView {
             list,
             scroller,
             scroll_down_button,
+            following,
+            last_scroll,
             entry,
             send_button,
             stop_button,
@@ -1085,12 +1149,14 @@ impl ChatView {
 
     /// Apply one incremental change from the conversation model.
     pub fn apply(&self, conversation: &Conversation, change: &Change) {
-        // Sampled *before* the change: adding a row grows the extent, so
-        // asking afterwards reports the new content as a gap and concludes
-        // the user has scrolled away. Measured: the first reasoning block
-        // added 72px at once, past the tolerance, and following stopped for
-        // the rest of the reply.
-        let was_following = self.at_bottom();
+        // Read, not inferred: `following` is explicit state, so it no longer
+        // matters whether this is asked before or after the change. The old
+        // version sampled the scrollbar and had to be sampled *before*,
+        // because adding a row grows the extent and the new content then
+        // reads as a gap the user never created. Measured: the first
+        // reasoning block added 72px at once, past the tolerance, and
+        // following stopped for the rest of the reply.
+        let was_following = self.following.get();
 
         match change {
             Change::None => return,
@@ -1130,6 +1196,11 @@ impl ChatView {
         // reply while it was still being written: every delta yanked the view
         // down again. A reset is the exception — a different chat opens at
         // its end, wherever the previous one was scrolled to.
+        // A reset opens a chat at its end, and re-arms following: a chat the
+        // user just opened is one they want to watch.
+        if matches!(change, Change::Reset) {
+            self.following.set(true);
+        }
         if matches!(change, Change::Reset) || was_following {
             self.scroll_to_bottom();
         }
@@ -1295,6 +1366,17 @@ impl ChatView {
         }
     }
 
+    /// Whether the view is pinned to the end of the transcript.
+    pub fn is_following(&self) -> bool {
+        self.following.get()
+    }
+
+    /// Go to the end and keep watching it, as the button does.
+    pub fn jump_to_end(&self) {
+        self.following.set(true);
+        self.scroll_to_bottom();
+    }
+
     /// Whether the jump-to-bottom button is currently offered.
     pub fn scroll_button_visible(&self) -> bool {
         self.scroll_down_button.is_visible()
@@ -1325,39 +1407,6 @@ impl ChatView {
         (adj.value(), adj.upper() - adj.page_size())
     }
 
-    /// Bring the top of the last turn into view.
-    ///
-    /// Used when a reply finishes: following the output leaves the view at
-    /// the *end* of a long answer, which is the wrong place to start reading
-    /// it. Does nothing when the turn already fits on screen, so a short
-    /// reply is not pushed around for no reason.
-    pub fn scroll_to_last_turn_start(&self) {
-        let Some(row) = self.rows.borrow().last().cloned() else {
-            return;
-        };
-        let adj = self.scroller.vadjustment();
-        let list = self.list.clone();
-
-        // Deferred for the same reason as scroll_to_bottom: the row has no
-        // allocation until the next layout pass.
-        //
-        // Measured against the list rather than the viewport, because the
-        // list is the scrolled content: a row's y there *is* its scroll
-        // offset, whereas against the viewport it is only where the row
-        // currently happens to sit on screen.
-        glib::idle_add_local_once(move || {
-            let Some(bounds) = row.compute_bounds(&list) else {
-                return;
-            };
-            // Already fits: leave the view where it is rather than pushing a
-            // short reply around.
-            if (bounds.height() as f64) <= adj.page_size() {
-                return;
-            }
-            adj.set_value((bounds.y() as f64).clamp(adj.lower(), adj.upper() - adj.page_size()));
-        });
-    }
-
     fn scroll_to_bottom(&self) {
         // Defer: the new row has no allocation until the next layout pass, so
         // scrolling now would land short of the true bottom.
@@ -1372,24 +1421,24 @@ impl ChatView {
         // that keeps growing cannot spin here.
         //
         // The retry also has to let go: if the user scrolls up while it is
-        // still running, continuing would drag them straight back down.
-        //
-        // "Scrolled away" is judged against where this scroll left the view,
-        // not against the bottom. Comparing to the bottom made the retry
-        // abandon itself: content added since the last pass is a gap by that
-        // measure, so a block arriving in one piece — a collapsed reasoning
-        // row is 72px — cancelled the very scroll meant to follow it.
+        // still running, continuing would drag them straight back down. That
+        // is now the `following` flag rather than a guess from the scroll
+        // position — the old version compared distances and cancelled itself
+        // whenever a block arrived in one piece.
         let adj = self.scroller.vadjustment();
         let attempts = std::cell::Cell::new(0u8);
-        let last_set = std::cell::Cell::new(f64::NAN);
+        let following = self.following.clone();
+        let last_scroll = self.last_scroll.clone();
         glib::idle_add_local(move || {
-            let target = adj.upper() - adj.page_size();
-            if user_moved_away(adj.value(), last_set.get()) {
+            if !following.get() {
                 return glib::ControlFlow::Break;
             }
+            let target = adj.upper() - adj.page_size();
             let settled = (adj.value() - target).abs() < 1.0;
+            // Recorded before the move so the value-changed handler sees this
+            // as our own scroll, not as the user jumping somewhere.
+            last_scroll.set(target);
             adj.set_value(target);
-            last_set.set(adj.value());
             attempts.set(attempts.get() + 1);
             if settled || attempts.get() >= 4 {
                 glib::ControlFlow::Break
@@ -1902,30 +1951,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fresh_retry_never_thinks_the_user_moved() {
-        // The first pass has nothing to compare against.
-        assert!(!user_moved_away(0.0, f64::NAN));
-        assert!(!user_moved_away(9999.0, f64::NAN));
+    fn growth_below_never_stops_following() {
+        // The bug this replaces: following was inferred from distance to the
+        // bottom, so a block arriving in one piece — a collapsed reasoning
+        // row is 72px measured — read as the user scrolling away, and
+        // following stopped the moment the model started thinking.
+        assert!(!stops_following(1000.0, 1000.0));
+        assert!(!stops_following(1000.0, 1072.0), "content grew below");
+        // Small upward drift from a layout pass is not a user action.
+        assert!(!stops_following(1000.0, 1000.0 - SCROLL_BUTTON_THRESHOLD));
     }
 
     #[test]
-    fn content_arriving_between_passes_does_not_cancel_the_scroll() {
-        // The bug this exists for: a collapsed reasoning row appears in one
-        // piece (72px measured), and judging against the bottom read that as
-        // the user scrolling away. Judged against where the last pass left
-        // the view, it is no movement at all.
-        assert!(!user_moved_away(1391.0, 1391.0));
-        assert!(!user_moved_away(1391.0 + SCROLL_BUTTON_THRESHOLD, 1391.0));
+    fn scrolling_up_deliberately_stops_following() {
+        // The one gesture that means "let me read": a real upward movement.
+        assert!(stops_following(1000.0, 1000.0 - UNFOLLOW_THRESHOLD - 1.0));
+        assert!(stops_following(2000.0, 0.0));
     }
 
     #[test]
-    fn scrolling_away_between_passes_cancels_the_scroll() {
-        // Otherwise the retry drags a reader back down mid-pass.
-        assert!(user_moved_away(0.0, 1391.0));
-        assert!(user_moved_away(
-            1391.0 - SCROLL_BUTTON_THRESHOLD - 1.0,
-            1391.0
-        ));
+    fn the_button_can_appear_without_following_being_given_up() {
+        // The two thresholds exist for different questions. A gap wide
+        // enough to offer the jump-to-bottom button must not, on its own,
+        // mean the user asked to stop following — otherwise a streaming
+        // reply switches itself off.
+        let gap = SCROLL_BUTTON_THRESHOLD + 1.0;
+        assert!(gap > SCROLL_BUTTON_THRESHOLD, "button would show");
+        assert!(!stops_following(1000.0, 1000.0 - gap), "but still follows");
     }
 
     #[test]
