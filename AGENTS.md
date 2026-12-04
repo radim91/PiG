@@ -703,6 +703,43 @@ sidebar_scroll = 0
   `stop()` awaits the listener's release. Signalling alone leaves the port bound for a
   moment, and changing exposure re-binds the same port immediately — measured as
   `EADDRINUSE`, and covered by a test that fails when the await is removed.
+- **Git**: branch and tracking state, changed files with staging, commit, fetch, pull
+  and push, in the details panel (`pi-client`'s `git/`, `ui/git_panel.rs`,
+  `git_actions.rs`).
+
+  Driven through the `git` **binary**, not `git2`/`gix`. The library would be a large
+  dependency for a handful of commands, and — more to the point — credentials, SSH
+  agent, signing keys, hooks and `includeIf` are all things real `git` already honours
+  and a library would have to be taught one at a time. `git status --porcelain=v2
+  --branch` is the documented machine-readable format and measured at 4ms on this
+  repository.
+
+  `GIT_TERMINAL_PROMPT=0` on every call: a terminal prompt from a GUI child hangs
+  forever with nobody to answer it, so a credential helper needing input fails visibly
+  instead. Network operations are deliberately not time-bounded — a fetch over a slow
+  link is not a failure.
+
+  Pull is `--rebase`: a merge commit created by a button the user pressed without being
+  asked how to integrate is a decision made for them, and an awkward one to undo. Push
+  sets an upstream when the branch has none, since git otherwise refuses a first push
+  with advice to act on elsewhere.
+
+  Commit messages go through a file in `.git`, not `-m`, so a multi-line message
+  survives unescaped. In `.git` rather than a shared temp directory: concurrent commits
+  sharing one pid-named temp file failed erratically in tests, and the file holds the
+  user's prose meanwhile.
+
+  Conflicts block a commit before git is asked. Committing over conflict markers
+  records them, which is hard to notice and expensive to undo; the button says which of
+  the three blockers applies. Rules like that live in `git_actions.rs` as free
+  functions, so the part that can be wrong in a damaging way is testable without a
+  display.
+
+  A directory that is not a repository shows **no section at all**, rather than an
+  empty one: most directories are not repositories and a permanent "no git here" is
+  noise. Status is refreshed when a project is opened, a chat is switched, and a run
+  settles — the moment the working tree has most likely just changed.
+
 - **Token usage statistics**: per chat and per project, from `get_session_stats` and message usage.
 - **Compaction**: manual `compact` plus a `set_auto_compaction` toggle, paired with the
   context-usage indicator since compaction is the action that follows a full context.

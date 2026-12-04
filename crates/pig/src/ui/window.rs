@@ -380,6 +380,7 @@ impl MainWindow {
         usage: Option<&crate::usage::UsageSummary>,
         mcp: &[pi_client::project::McpServer],
         bridge: Option<gtk::Widget>,
+        git: Option<gtk::Widget>,
     ) {
         while let Some(child) = self.details_content.first_child() {
             self.details_content.remove(&child);
@@ -416,6 +417,12 @@ impl MainWindow {
 
         // Above usage: it is a control, and controls are what the panel is
         // opened for; statistics are read on the way past.
+        // Git above the bridge: it is what the panel is opened for while
+        // actually working, whereas the bridge is set up once.
+        if let Some(git) = git {
+            self.details_content.append(&git);
+        }
+
         if let Some(bridge) = bridge {
             self.details_content.append(&bridge);
         }

@@ -15,6 +15,7 @@
 
 pub mod bridge;
 pub mod config;
+pub mod git;
 pub mod project;
 pub mod rpc;
 pub mod session;
