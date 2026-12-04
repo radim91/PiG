@@ -17,6 +17,11 @@ pub struct Settings {
     pub notify_on_finish: bool,
     /// Extra instructions appended to every agent's system prompt.
     pub agent_rules: Option<String>,
+    /// The user picked "Pi's own default" deliberately.
+    ///
+    /// Distinguishes that from a `None` produced by a selection that was
+    /// never established, which must not clear a configured model.
+    pub cleared_model: bool,
 }
 
 /// The three approval modes, in the order the composer offers them.
@@ -31,6 +36,19 @@ const POLICIES: [DefaultPolicy; 3] = [
 /// Offered explicitly rather than as an empty row: a blank entry reads as a
 /// configuration that failed to load.
 const NO_MODEL: &str = "Pi's own default";
+
+/// Whether a save may overwrite the stored model.
+///
+/// A `None` only counts as "use pi's own default" when the user picked that
+/// entry. A `None` arriving any other way is a selection that was never
+/// established — measured, a save landed with `model=None` before any control
+/// had been touched, which cleared a configured model from `config.toml`.
+pub fn should_write_model(stored: Option<&str>, chosen: Option<&str>, cleared: bool) -> bool {
+    match (stored, chosen) {
+        (Some(_), None) => cleared,
+        _ => true,
+    }
+}
 
 /// Show the settings dialog.
 ///
@@ -146,8 +164,18 @@ pub fn present(
         let rules_view = rules_view.clone();
         let choices = choices.clone();
         move || {
+            // `selected()` reports `GTK_INVALID_LIST_POSITION` (u32::MAX)
+            // before a selection is established, which `get` turns into
+            // `None` — indistinguishable from "Pi's own default" and enough
+            // to wipe a configured model. Measured: a settings save landed
+            // with model=None before any control had been touched.
+            let position = model_row.selected() as usize;
+            if position >= choices.len() {
+                tracing::debug!(position, "no model selection yet; not saving");
+                return;
+            }
             let model = choices
-                .get(model_row.selected() as usize)
+                .get(position)
                 .filter(|c| c.as_str() != NO_MODEL)
                 .cloned();
             let buffer = rules_view.buffer();
@@ -156,6 +184,9 @@ pub fn present(
             let rules = rules.trim();
 
             on_save(Settings {
+                cleared_model: choices
+                    .get(position)
+                    .is_some_and(|c| c.as_str() == NO_MODEL),
                 model,
                 // Blank means "no rules", not an empty instruction block.
                 agent_rules: (!rules.is_empty()).then(|| rules.to_string()),
@@ -195,6 +226,31 @@ pub fn present(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configured_model_is_not_cleared_by_accident() {
+        // The fault this exists for: opening the dialog wrote model=None and
+        // the configured model was gone.
+        assert!(!should_write_model(Some("anthropic/x"), None, false));
+    }
+
+    #[test]
+    fn choosing_pis_own_default_does_clear_it() {
+        // The deliberate case must still work, or the setting is one-way.
+        assert!(should_write_model(Some("anthropic/x"), None, true));
+    }
+
+    #[test]
+    fn an_ordinary_change_is_always_written() {
+        assert!(should_write_model(
+            Some("anthropic/x"),
+            Some("openai/y"),
+            false
+        ));
+        assert!(should_write_model(None, Some("openai/y"), false));
+        // Nothing stored and nothing chosen: harmless either way.
+        assert!(should_write_model(None, None, false));
+    }
 
     #[test]
     fn every_policy_has_a_distinct_description() {

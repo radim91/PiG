@@ -221,6 +221,8 @@ impl Ui {
             permission_policy: permissions::inherited_default(&config.defaults.permission_policy),
             notify_on_finish: config.defaults.notify_on_finish,
             agent_rules: config.defaults.agent_rules.clone(),
+            // Only ever set by the dialog, never by the current state.
+            cleared_model: false,
         };
 
         // Offered from whatever project is open: that list came from pi
@@ -245,7 +247,22 @@ impl Ui {
                 // applies each change on its own, and a stale copy would undo
                 // whichever one was made first.
                 let mut config = Config::load(&file).unwrap_or_default();
-                config.defaults.model = chosen.model.clone();
+                // Never silently clear a configured model: the only way to
+                // get `None` here is the explicit "Pi's own default" entry,
+                // so a `None` arriving while the list does not even offer the
+                // configured value is a bug, not a choice.
+                if ui::settings_dialog::should_write_model(
+                    config.defaults.model.as_deref(),
+                    chosen.model.as_deref(),
+                    chosen.cleared_model,
+                ) {
+                    config.defaults.model = chosen.model.clone();
+                } else {
+                    tracing::warn!(
+                        previous = ?config.defaults.model,
+                        "ignoring a model clear that was not asked for"
+                    );
+                }
                 config.defaults.permission_policy = chosen.permission_policy.as_str().into();
                 config.defaults.notify_on_finish = chosen.notify_on_finish;
                 config.defaults.agent_rules = chosen.agent_rules.clone();
@@ -3929,6 +3946,25 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     );
 
                     let _ = std::fs::remove_file(&tmp);
+
+                    // Opening the dialog must not write anything: measured,
+                    // the first `settings saved` landed with model=None
+                    // before the user touched a control, wiping a configured
+                    // model from config.toml.
+                    let file = ui.paths.config_file();
+                    let before = std::fs::read_to_string(&file).unwrap_or_default();
+                    ui.show_settings();
+                    for _ in 0..10 {
+                        tick().await;
+                    }
+                    let after = std::fs::read_to_string(&file).unwrap_or_default();
+                    eprintln!("SELFTEST: settings opening_is_readonly={}", before == after);
+                    if let Some(d) = ui.window.window.visible_dialog() {
+                        d.close();
+                    }
+                    for _ in 0..5 {
+                        tick().await;
+                    }
 
                     // And the dialog itself, against the real window.
                     ui.show_settings();
