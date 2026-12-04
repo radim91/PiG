@@ -271,6 +271,9 @@ impl Conversation {
         self.turns = turns;
         self.active = None;
         self.pending.clear();
+        // Chats in a project share this object, so a stale `running` would
+        // mark a freshly opened chat as busy with nothing started in it.
+        self.running = false;
         Change::Reset
     }
 
@@ -909,6 +912,19 @@ mod tests {
         assert_eq!(blocks[1], Block::Text("answer".into()));
         // Thinking must not leak into the visible text.
         assert_eq!(c.turns()[0].text(), "answer");
+    }
+
+    #[test]
+    fn loading_another_chat_clears_the_run_state() {
+        // Chats in a project share one Conversation object, so a load that
+        // leaves `running` set marks the newly opened chat as busy when
+        // nothing was ever started in it.
+        let mut c = Conversation::new();
+        c.apply(&Event::AgentStart);
+        assert!(c.is_running());
+
+        c.load(Vec::new());
+        assert!(!c.is_running(), "a freshly loaded chat is not running");
     }
 
     #[test]

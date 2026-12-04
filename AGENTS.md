@@ -546,6 +546,20 @@ sidebar_scroll = 0
   exact blocks it replaced, so counting them needs no diff algorithm. A `write` reports
   only additions, since the previous contents are not in the call and guessing zero
   would be a claim rather than an omission.
+  **Switching a chat aborts the run, and the abort arrives late.** Measured against
+  pi 1.6.1: both `switch_session` and `new_session` end work in progress, and the
+  resulting `agent_settled { aborted: true }` lands ~7ms *after* the command — so it
+  is folded into the chat just opened, which then shows "Aborted" for a run it never
+  started. A chat session is therefore marked while a switch is in flight
+  (`session_ui.rs`), and the tail of the interrupted run — `agent_end`,
+  `agent_settled`, and any still-draining message or tool events — is dropped.
+  `agent_start` is deliberately not dropped: it belongs to the new chat, and
+  swallowing it would leave that chat unable to ever become live.
+
+  Run state is also cleared by `Conversation::load`. Chats in a project share one
+  `Conversation`, so a stale `running` marked a freshly opened chat as busy with
+  nothing started in it.
+
 - **Models & reasoning**: per-chat model switching and thinking level via `get_available_models`,
   `set_model`, `get_available_thinking_levels`, `set_thinking_level`. Includes turning reasoning off.
 

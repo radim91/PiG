@@ -1076,6 +1076,12 @@ impl Ui {
         // spawning another process. Sequenced so the stats query answers for
         // the new chat, and tracked throughout, because an extension can veto
         // the switch and we must not keep showing a chat the child is not on.
+        // Measured against pi 1.6.1: switching ends the run in progress and
+        // its `agent_settled { aborted: true }` lands ~7ms *after* the
+        // command. Marked before sending so that tail is attributed to the
+        // chat being left, not the one being opened.
+        session.begin_switch();
+
         self.host.borrow().send_sequence(
             project_id,
             vec![
@@ -3072,6 +3078,13 @@ fn activate(
             // Starting a new chat must not abort the one in progress.
             ui.detach_running_chat(&project_id);
 
+            // `new_session` aborts the run in progress exactly as
+            // `switch_session` does (measured: `agent_settled` 7ms later), so
+            // that tail must not land in the chat being created.
+            if let Some(session) = ui.sessions.get(&project_id) {
+                session.begin_switch();
+            }
+
             // Tracked: the new session writes a file the chat list must pick up.
             if !ui
                 .host
@@ -3459,6 +3472,18 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     }
                 };
                 eprintln!("SELFTEST: bridge loopback_default={loop_ok} port={port}");
+                // The switch marker's lifecycle, against the real session:
+                // it cannot be unit tested because ChatSession builds widgets.
+                let before = session.is_switching();
+                session.begin_switch();
+                let during = session.is_switching();
+                let dropped = session.apply(&pi_client::rpc::Event::AgentSettled { aborted: true })
+                    == conversation::Change::None;
+                session.end_switch();
+                eprintln!(
+                    "SELFTEST: switch marker before={before} during={during} abort_dropped={dropped} after={}",
+                    session.is_switching()
+                );
 
                 // Exposing it must produce a QR URL with the token in the
                 // fragment, and a panel line that does not show the token.
@@ -4938,17 +4963,34 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // An extension can veto a switch; if it did, the child is still on
             // the previous chat, so the view must not claim otherwise.
             "switch_session" if project_host::was_cancelled(&data) => {
+                if let Some(session) = ui.sessions.get(&project_id) {
+                    session.end_switch();
+                }
                 tracing::warn!(project_id = %project_id, "session switch was cancelled");
                 ui.window.present(&Presentation::Toast {
                     message: "Switching chats was cancelled".into(),
                 });
                 ui.refresh_chats(&project_id, None);
             }
+            // The switch landed: the child is on the new chat, so events from
+            // here on belong to it.
+            "switch_session" => {
+                if let Some(session) = ui.sessions.get(&project_id) {
+                    session.end_switch();
+                }
+            }
             // `new_session` succeeding does not yet create a file: Pi writes a
             // session lazily, on its first message. So there is nothing to
             // list here — the refresh happens when the run settles instead.
-            "new_session" if !project_host::was_cancelled(&data) => {}
+            "new_session" if !project_host::was_cancelled(&data) => {
+                if let Some(session) = ui.sessions.get(&project_id) {
+                    session.end_switch();
+                }
+            }
             "new_session" => {
+                if let Some(session) = ui.sessions.get(&project_id) {
+                    session.end_switch();
+                }
                 tracing::warn!(project_id = %project_id, "new session was cancelled");
                 ui.window.present(&Presentation::Toast {
                     message: "Creating a chat was cancelled".into(),

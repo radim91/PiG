@@ -23,6 +23,14 @@ pub struct ChatSession {
     /// Whether the composer signals have been connected. Connecting twice would
     /// submit every message twice.
     wired: std::cell::Cell<bool>,
+    /// Set while a `switch_session` is in flight.
+    ///
+    /// **Measured against pi 1.6.1:** switching ends the run in progress, and
+    /// the resulting `agent_settled { aborted: true }` arrives *after* the
+    /// switch command — 7ms after, in a probe. Without this the abort is
+    /// folded into the chat just opened, which then shows "Aborted" for a run
+    /// it never started.
+    switching: std::cell::Cell<bool>,
 }
 
 impl ChatSession {
@@ -32,6 +40,7 @@ impl ChatSession {
             view: ChatView::new(),
             session_path: RefCell::new(None),
             wired: std::cell::Cell::new(false),
+            switching: std::cell::Cell::new(false),
         }
     }
 
@@ -40,8 +49,30 @@ impl ChatSession {
         !self.wired.replace(true)
     }
 
+    /// Mark that a chat switch has been requested.
+    pub fn begin_switch(&self) {
+        self.switching.set(true);
+    }
+
+    /// Whether a switch is in flight, for the self-test.
+    pub fn is_switching(&self) -> bool {
+        self.switching.get()
+    }
+
+    /// Mark the switch complete: events from here on belong to the new chat.
+    pub fn end_switch(&self) {
+        self.switching.set(false);
+    }
+
     /// Fold an event into the transcript and update the widget.
     pub fn apply(&self, event: &Event) -> Change {
+        if self.switching.get() && is_previous_chats_business(event) {
+            tracing::debug!(
+                event = event.type_name(),
+                "dropped: belongs to the chat being left"
+            );
+            return Change::None;
+        }
         let change = self.conversation.borrow_mut().apply(event);
         if change != Change::None {
             self.view.apply(&self.conversation.borrow(), &change);
@@ -87,6 +118,23 @@ impl ChatSession {
 
     pub fn is_running(&self) -> bool {
         self.conversation.borrow().is_running()
+    }
+}
+
+/// Whether an event arriving during a switch belongs to the chat being left.
+///
+/// Only the tail of an interrupted run: the abort pi raises by switching, and
+/// anything still streaming from it. A `session_switched` or a fresh
+/// `agent_start` is about the *new* chat and must get through, or the chat
+/// would never become live again.
+pub fn is_previous_chats_business(event: &Event) -> bool {
+    match event {
+        // The one this exists for.
+        Event::AgentSettled { .. } | Event::AgentEnd { .. } => true,
+        // Deltas still draining from the interrupted reply.
+        Event::MessageUpdate { .. } | Event::MessageEnd { .. } => true,
+        Event::ToolExecutionStart { .. } | Event::ToolExecutionEnd { .. } => true,
+        _ => false,
     }
 }
 
@@ -136,4 +184,47 @@ impl SessionRegistry {
     pub fn is_empty(&self) -> bool {
         self.sessions.borrow().is_empty()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Measured against pi 1.6.1: switching chats ends the run in progress,
+    /// and the abort lands ~7ms *after* the switch command. These assert the
+    /// rule that keeps that tail out of the chat just opened.
+    #[test]
+    fn the_abort_caused_by_switching_is_not_the_new_chats() {
+        assert!(is_previous_chats_business(&Event::AgentSettled {
+            aborted: true
+        }));
+        assert!(is_previous_chats_business(&Event::AgentEnd {
+            messages: Vec::new(),
+            will_retry: false,
+        }));
+    }
+
+    #[test]
+    fn output_still_draining_from_the_old_run_is_dropped() {
+        // Deltas from the interrupted reply would otherwise append to the
+        // transcript of the chat being opened.
+        assert!(is_previous_chats_business(&Event::MessageUpdate {
+            usage: Default::default(),
+            assistant_message_event: pi_client::rpc::AssistantMessageEvent::TextDelta {
+                content_index: 0,
+                delta: "tail".into(),
+            },
+        }));
+    }
+
+    #[test]
+    fn a_new_run_in_the_new_chat_gets_through() {
+        // Dropping this would leave the chat unable to ever become live
+        // again — a worse failure than the one being fixed.
+        assert!(!is_previous_chats_business(&Event::AgentStart));
+    }
+
+    // The marker's own lifecycle needs a ChatSession, which builds widgets
+    // and so cannot run headless; the self-test covers it against the real
+    // window instead.
 }
