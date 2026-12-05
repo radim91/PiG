@@ -4598,7 +4598,7 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                             // Czech, not ASCII: the highlight bug was the
                             // difference between character and byte offsets,
                             // which only shows up in multibyte text.
-                            let text = if i == 3 {
+                            let text = if i == 3 || i == 70 {
                                 "příliš žluťoučký kůň úpěl ďábelské ódy".to_string()
                             } else {
                                 format!("filler {i}")
@@ -4648,6 +4648,21 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         "SELFTEST: search highlighted_labels={} selects_needle={}",
                         session.view.highlighted_labels(),
                         session.view.highlights_select("žluť"),
+                    );
+
+                    // Stepping to the next match has to take the view there.
+                    session
+                        .view
+                        .step_search(&session.conversation.borrow(), true);
+                    for _ in 0..40 {
+                        tick().await;
+                    }
+                    let second_row = 70usize.saturating_sub(session.view.row_window().0);
+                    eprintln!(
+                        "SELFTEST: search step2 window={:?} hit_in_viewport={} current_marks={}",
+                        session.view.row_window(),
+                        session.view.row_in_viewport(second_row),
+                        session.view.current_marks(),
                     );
 
                     session.view.close_search(&session.conversation.borrow());

@@ -113,6 +113,51 @@ pub fn byte_ranges_in(text: &str, needle: &str, case_sensitive: bool) -> Vec<(us
         .collect()
 }
 
+/// Which occurrence is being stepped to.
+pub type Current = Option<(usize, usize)>;
+
+/// Whether `span` in `turn` is the one the search is currently on.
+///
+/// Drives the colour: an ordinary match and the current one are drawn
+/// differently, because stepping between two matches already on screen
+/// otherwise changes nothing visible and the control looks broken.
+pub fn is_current(turn: usize, span: &Span, current: Current) -> bool {
+    current.is_some_and(|(t, offset)| t == turn && offset == span.start_char)
+}
+
+/// One occurrence, in both coordinate systems.
+///
+/// `start_char` identifies which occurrence this is (so the current one can
+/// be drawn differently); the byte pair is what a Pango attribute takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start_char: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+}
+
+/// Every occurrence of `needle`, with both kinds of offset.
+pub fn spans_in(text: &str, needle: &str, case_sensitive: bool) -> Vec<Span> {
+    let char_len = needle.chars().count();
+    occurrences(text, needle, case_sensitive)
+        .into_iter()
+        .filter_map(|start| {
+            let byte_at = |n: usize| {
+                text.char_indices()
+                    .nth(n)
+                    .map(|(b, _)| b)
+                    .unwrap_or(text.len())
+            };
+            let (start_byte, end_byte) = (byte_at(start), byte_at(start + char_len));
+            (start_byte < end_byte).then_some(Span {
+                start_char: start,
+                start_byte,
+                end_byte,
+            })
+        })
+        .collect()
+}
+
 /// Character offsets where `needle` occurs in `text`.
 ///
 /// Built by lowering each character individually and recording where it came
@@ -264,6 +309,19 @@ mod tests {
         // An unbounded list is only ever walked in one direction.
         let texts = vec!["a".repeat(2000)];
         assert_eq!(find(&texts, &Query::new("a", false)).len(), 500);
+    }
+
+    #[test]
+    fn the_current_match_is_identified_by_turn_and_offset() {
+        let spans = spans_in("a cat and a cat", "cat", false);
+        assert_eq!(spans.len(), 2);
+        // First occurrence current.
+        assert!(is_current(2, &spans[0], Some((2, 2))));
+        assert!(!is_current(2, &spans[1], Some((2, 2))));
+        // A different turn does not mark it, even at the same offset.
+        assert!(!is_current(3, &spans[0], Some((2, 2))));
+        // Nothing current while the bar is closed.
+        assert!(!is_current(2, &spans[0], None));
     }
 
     #[test]

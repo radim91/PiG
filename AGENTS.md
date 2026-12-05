@@ -1094,6 +1094,13 @@ strip.
   and tool output get the same treatment through a separate plain-label path, since
   their `text()` is not markup and the offsets differ.
 
+  The **current** match is drawn in a stronger colour than the rest. Stepping between
+  two matches already inside the window needs no scroll — the view is already there —
+  so without a distinct mark the control changes nothing on screen and looks broken
+  even though it worked. The rule is a free function (`search::is_current`), and the
+  self-test asserts exactly one span is drawn as current (`current_marks`), which
+  reports 0 with the marking removed.
+
   Pango attribute indices are **bytes**, not characters — measured, the needle in
   "příliš žluťoučký" starts at character 7 and byte 10, so a character offset shifts the
   mark three characters along. The self-test asserts the highlighted range *slices to

@@ -1330,6 +1330,7 @@ impl ChatView {
                     self.list.remove(&placeholder);
                 }
                 if let Some(turn) = conversation.turns().get(*idx) {
+                    set_render_turn(*idx);
                     let widget = turn_widget(turn, self.on_continue.borrow().as_ref());
                     self.list.append(&widget);
                     self.rows.borrow_mut().push(widget);
@@ -1449,6 +1450,7 @@ impl ChatView {
         self.search_bar.set_visible(false);
         self.search_entry.set_text("");
         set_highlight(None);
+        set_current_match(None);
         self.search_hits.borrow_mut().clear();
         self.search_current.set(0);
         self.search_count.set_label("");
@@ -1502,6 +1504,14 @@ impl ChatView {
             n
         }
         self.rows.borrow().iter().map(walk).sum()
+    }
+
+    /// How many spans the last render drew as the current match.
+    ///
+    /// One when the search is on a hit, zero otherwise. A count of zero while
+    /// stepping is the bug where the control looks like it does nothing.
+    pub fn current_marks(&self) -> usize {
+        CURRENT_MARKED.get()
     }
 
     /// Whether every highlight range in the rendered rows selects exactly
@@ -1650,8 +1660,11 @@ impl ChatView {
         self.update_search_label();
 
         // Highlighted as part of the rebuild, so every occurrence in the
-        // rendered window is marked, not just the one being stepped to.
+        // rendered window is marked. The current one is drawn in a stronger
+        // colour: without that, stepping between two matches already on
+        // screen changes nothing visible and the button looks broken.
         set_highlight(Some(&self.search_text()));
+        set_current_match(Some((hit.turn, hit.offset)));
 
         // Anchored, then rebuilt: the matched turn may not be rendered at all,
         // so this is a window move rather than a scroll.
@@ -1748,6 +1761,7 @@ impl ChatView {
         //
         // Each note sits on its own side, since "N earlier" at the bottom
         // reads as a caption on the wrong thing.
+        CURRENT_MARKED.set(0);
         let end = (first + VISIBLE_TURNS).min(turns.len());
         let hidden_after = turns.len().saturating_sub(end);
 
@@ -1771,7 +1785,8 @@ impl ChatView {
         // Only the window, not everything from `first` onward: anchoring on a
         // search hit four hundred turns back would otherwise build the whole
         // remaining transcript.
-        for turn in &turns[first..end] {
+        for (offset, turn) in turns[first..end].iter().enumerate() {
+            set_render_turn(first + offset);
             let widget = turn_widget(turn, self.on_continue.borrow().as_ref());
             self.list.append(&widget);
             rows.push(widget);
@@ -1823,6 +1838,7 @@ impl ChatView {
             self.rebuild(conversation);
             return;
         };
+        set_render_turn(idx);
         let new = turn_widget(turn, self.on_continue.borrow().as_ref());
         self.list.insert_child_after(&new, Some(&old));
         self.list.remove(&old);
@@ -2571,6 +2587,50 @@ thread_local! {
     static HIGHLIGHT: std::cell::RefCell<Option<String>> = const {
         std::cell::RefCell::new(None)
     };
+
+    /// Which occurrence is the one being stepped to: turn index and the
+    /// character offset within it.
+    ///
+    /// Drawn differently from the rest. Without it, stepping between two
+    /// matches in the same window changes nothing on screen — both are
+    /// already marked and the view has no reason to move — so the button
+    /// looks broken even when it worked.
+    static CURRENT: std::cell::RefCell<Option<(usize, usize)>> = const {
+        std::cell::RefCell::new(None)
+    };
+
+    /// Turn currently being rendered, so a label can tell whether the
+    /// current match is inside it.
+    static RENDER_TURN: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+thread_local! {
+    /// How many spans were drawn as the current match in the last render.
+    static CURRENT_MARKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Colours for an ordinary match and for the one being stepped to.
+const MATCH_BG: (u16, u16, u16) = (0xFFFF, 0xE0, 0x8A);
+const CURRENT_BG: (u16, u16, u16) = (0xFFFF, 0xA8, 0x2A);
+
+fn background_for(span: &crate::search::Span) -> (u16, u16, u16) {
+    let current = CURRENT.with(|c| *c.borrow());
+    if crate::search::is_current(RENDER_TURN.get(), span, current) {
+        CURRENT_MARKED.set(CURRENT_MARKED.get() + 1);
+        CURRENT_BG
+    } else {
+        MATCH_BG
+    }
+}
+
+/// Record which occurrence is the current one, or clear it.
+fn set_current_match(current: Option<(usize, usize)>) {
+    CURRENT.with(|c| *c.borrow_mut() = current);
+}
+
+/// Mark the turn about to be rendered.
+fn set_render_turn(turn: usize) {
+    RENDER_TURN.set(turn);
 }
 
 /// Set or clear the query that rendered labels highlight.
@@ -2596,13 +2656,15 @@ fn highlight_plain(label: &gtk::Label) {
         return;
     };
     let text = label.text().to_string();
-    let ranges = crate::search::byte_ranges_in(&text, &query, false);
-    if ranges.is_empty() {
+    let spans = crate::search::spans_in(&text, &query, false);
+    if spans.is_empty() {
         return;
     }
     let attributes = gtk::pango::AttrList::new();
-    for (start, end) in ranges {
-        let mut attribute = gtk::pango::AttrColor::new_background(0xFFFF, 0xD5, 0x4C);
+    for span in spans {
+        let (start, end) = (span.start_byte, span.end_byte);
+        let (r, g, b) = background_for(&span);
+        let mut attribute = gtk::pango::AttrColor::new_background(r, g, b);
         attribute.set_start_index(start as u32);
         attribute.set_end_index(end as u32);
         attributes.insert(attribute);
@@ -2647,15 +2709,17 @@ fn markup_label(markup: &str) -> gtk::Label {
 fn highlight_attributes(markup: &str, query: &str) -> Option<(String, gtk::pango::AttrList)> {
     let (attributes, text, _) = gtk::pango::parse_markup(markup, '\0').ok()?;
 
-    let ranges = crate::search::byte_ranges_in(&text, query, false);
-    if ranges.is_empty() {
+    let spans = crate::search::spans_in(&text, query, false);
+    if spans.is_empty() {
         return None;
     }
 
-    for (start, end) in ranges {
+    for span in spans {
+        let (start, end) = (span.start_byte, span.end_byte);
+        let (r, g, b) = background_for(&span);
         // A translucent background, so it reads as a marker over whatever the
         // theme already puts there rather than replacing the text colour.
-        let mut attribute = gtk::pango::AttrColor::new_background(0xFFFF, 0xD5, 0x4C);
+        let mut attribute = gtk::pango::AttrColor::new_background(r, g, b);
         attribute.set_start_index(start as u32);
         attribute.set_end_index(end as u32);
         attributes.insert(attribute);
