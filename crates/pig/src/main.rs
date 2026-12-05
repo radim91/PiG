@@ -801,28 +801,71 @@ impl Ui {
         }
     }
 
-    /// Export the open chat to HTML, asking where to put it.
+    /// Export the open chat, asking for format and destination.
     ///
-    /// The path is always chosen by the user: `export_html` without one writes
-    /// into the child's cwd, which is the user's project directory, and PiG
-    /// writes no files there (AGENTS.md § Storage).
+    /// Shows a format chooser (HTML / Markdown), then a file dialog.
+    /// HTML export uses Pi's `export_html` RPC; Markdown is built locally.
     fn export_chat(&self, project_id: &str) {
-        let title = self
-            .chats
+        let Some(session) = self.sessions.get(project_id) else {
+            self.window.present(&Presentation::Toast {
+                message: "No chat open".into(),
+            });
+            return;
+        };
+
+        let title = session
+            .session_path
             .borrow()
-            .entries
-            .iter()
-            .find(|e| {
-                Some(&e.path)
-                    == self
-                        .sessions
-                        .get(project_id)
-                        .and_then(|s| s.session_path.borrow().clone())
-                        .as_ref()
+            .as_ref()
+            .and_then(|path| {
+                self.chats
+                    .borrow()
+                    .entries
+                    .iter()
+                    .find(|e| e.path == *path)
+                    .map(|e| e.title.clone())
             })
-            .map(|e| e.title.clone())
             .unwrap_or_else(|| "chat".to_string());
 
+        // Check if there's anything to export
+        let conversation = session.conversation.borrow();
+        if conversation.is_empty() {
+            self.window.present(&Presentation::Toast {
+                message: "Nothing to export yet — send a message first".into(),
+            });
+            return;
+        }
+        drop(conversation);
+
+        let ui = self.clone();
+        let id = project_id.to_string();
+        let title_clone = title.clone();
+
+        // Show format chooser dialog
+        let dialog = adw::AlertDialog::builder()
+            .heading("Export Chat")
+            .body("Choose the export format:")
+            .build();
+
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("html", "HTML");
+        dialog.add_response("markdown", "Markdown");
+        dialog.set_default_response(Some("html"));
+        dialog.set_close_response("cancel");
+
+        dialog.connect_response(None, move |_, response| {
+            match response {
+                "html" => ui.export_html(&id, &title_clone),
+                "markdown" => ui.export_markdown(&id, &title_clone),
+                _ => {} // cancelled
+            }
+        });
+
+        dialog.present(Some(&self.window.window));
+    }
+
+    /// Export the open chat to HTML via Pi's RPC.
+    fn export_html(&self, project_id: &str, title: &str) {
         let ui = self.clone();
         let id = project_id.to_string();
 
@@ -840,8 +883,8 @@ impl Ui {
         }
 
         let dialog = gtk::FileDialog::builder()
-            .title("Export Chat")
-            .initial_name(export::suggested_filename(&title))
+            .title("Export Chat as HTML")
+            .initial_name(export::suggested_filename(title))
             .modal(true)
             .build();
 
@@ -866,11 +909,8 @@ impl Ui {
         );
     }
 
-    /// Export the open chat to Markdown, asking where to put it.
-    ///
-    /// Unlike HTML export, this is built locally from the conversation model
-    /// and does not require a running Pi child.
-    fn export_chat_markdown(&self, project_id: &str) {
+    /// Export the open chat to Markdown, built locally from the conversation.
+    fn export_markdown(&self, project_id: &str, title: &str) {
         let Some(session) = self.sessions.get(project_id) else {
             self.window.present(&Presentation::Toast {
                 message: "No chat open".into(),
@@ -878,36 +918,15 @@ impl Ui {
             return;
         };
 
-        let title = session
-            .session_path
-            .borrow()
-            .as_ref()
-            .and_then(|path| {
-                self.chats
-                    .borrow()
-                    .entries
-                    .iter()
-                    .find(|e| e.path == *path)
-                    .map(|e| e.title.clone())
-            })
-            .unwrap_or_else(|| "chat".to_string());
-
         let conversation = session.conversation.borrow();
-        if conversation.is_empty() {
-            self.window.present(&Presentation::Toast {
-                message: "Nothing to export yet — send a message first".into(),
-            });
-            return;
-        }
-
-        let markdown = export_markdown::render(&conversation, &title);
+        let markdown = export_markdown::render(&conversation, title);
         drop(conversation);
 
         let ui = self.clone();
 
         let dialog = gtk::FileDialog::builder()
             .title("Export Chat as Markdown")
-            .initial_name(export_markdown::suggested_filename(&title))
+            .initial_name(export_markdown::suggested_filename(title))
             .modal(true)
             .build();
 
@@ -3754,18 +3773,7 @@ fn activate(
     ));
     app.add_action(&export);
 
-    let export_md = gtk::gio::SimpleAction::new("export-chat-markdown", None);
-    export_md.connect_activate(glib::clone!(
-        #[strong]
-        ui,
-        move |_, _| {
-            let Some(project_id) = ui.current.borrow().clone() else {
-                return;
-            };
-            ui.export_chat_markdown(&project_id);
-        }
-    ));
-    app.add_action(&export_md);
+
 
     let compact = gtk::gio::SimpleAction::new("compact", None);
     compact.connect_activate(glib::clone!(
