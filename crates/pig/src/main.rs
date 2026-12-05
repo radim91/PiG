@@ -4623,16 +4623,24 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
 
                     session.view.open_search();
                     session.view.set_search_text("needle");
-                    for _ in 0..10 {
+                    // The scroll into view is deferred until the rebuilt rows
+                    // have an allocation, so sampling too early reports a
+                    // false negative.
+                    for _ in 0..40 {
                         tick().await;
                     }
                     let (first, rows) = session.view.row_window();
+                    // The real question: is the match inside the viewport,
+                    // not merely inside the window?
+                    let hit_row = 3usize.saturating_sub(first);
                     eprintln!(
-                        "SELFTEST: search visible={} shown={} first_row={first} rows={rows} found={}",
+                        "SELFTEST: search visible={} shown={} first_row={first} rows={rows} found={} hit_in_viewport={}",
                         session.view.search_visible(),
                         session.view.search_status(),
                         session.view.search_hit_count(),
+                        session.view.row_in_viewport(hit_row),
                     );
+                    eprintln!("SELFTEST: search scroll {}", session.view.scroll_report());
 
                     session.view.close_search(&session.conversation.borrow());
                     for _ in 0..5 {

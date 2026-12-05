@@ -1468,6 +1468,42 @@ impl ChatView {
         self.search_entry.set_text(text);
     }
 
+    /// Whether the row at `index` is inside the visible part of the scroller.
+    ///
+    /// The question the feature is actually judged on: the window may contain
+    /// the match while the viewport is scrolled somewhere else inside it.
+    pub fn row_in_viewport(&self, index: usize) -> bool {
+        let Some(widget) = self.rows.borrow().get(index).cloned() else {
+            return false;
+        };
+        let Some(bounds) = widget.compute_bounds(&self.list) else {
+            return false;
+        };
+        let adj = self.scroller.vadjustment();
+        let top = bounds.y() as f64;
+        let bottom = top + bounds.height() as f64;
+        top < adj.value() + adj.page_size() && bottom > adj.value()
+    }
+
+    /// Diagnostic for the self-test: allocation and scroll state.
+    pub fn scroll_report(&self) -> String {
+        let adj = self.scroller.vadjustment();
+        let allocated = self
+            .rows
+            .borrow()
+            .iter()
+            .map(|w| w.height())
+            .collect::<Vec<_>>();
+        format!(
+            "value={:.0} page={:.0} upper={:.0} rows_allocated={} first_h={:?}",
+            adj.value(),
+            adj.page_size(),
+            adj.upper(),
+            allocated.iter().filter(|h| **h > 0).count(),
+            allocated.first(),
+        )
+    }
+
     /// The count label, for the self-test.
     pub fn search_status(&self) -> String {
         self.search_count.text().to_string()
@@ -1543,29 +1579,54 @@ impl ChatView {
         // Into view within the rebuilt list.
         if let Some(row) = hit.turn.checked_sub(self.first_row.get()) {
             if let Some(widget) = self.rows.borrow().get(row).cloned() {
-                self.scroll_to_widget(&widget);
+                self.scroll_to_widget(widget);
             }
         }
     }
 
     /// Scroll just enough that `widget` is visible.
     ///
+    /// Deferred to the next main-loop pass. Measuring straight after a
+    /// rebuild finds nothing to measure: the rows have no allocation until
+    /// the layout pass runs, so `compute_bounds` yields nothing and the
+    /// scroll silently does not happen — which is exactly what "it does not
+    /// take me to the match" looks like.
+    ///
     /// Deliberately not centred: a match is read with the lines around it,
     /// and centring pushes the start of a turn off the top.
-    fn scroll_to_widget(&self, widget: &gtk::Widget) {
-        let adj = self.scroller.vadjustment();
-        let Some(bounds) = widget.compute_bounds(&self.list) else {
-            return;
-        };
-        let top = bounds.y() as f64;
-        let bottom = top + bounds.height() as f64;
-        let visible_top = adj.value();
-        let visible_bottom = visible_top + adj.page_size();
-        if top < visible_top {
-            adj.set_value(top);
-        } else if bottom > visible_bottom {
-            adj.set_value((bottom - adj.page_size()).max(0.0));
-        }
+    fn scroll_to_widget(&self, widget: gtk::Widget) {
+        let widget = std::rc::Rc::new(widget);
+        let scroller = self.scroller.clone();
+        let list = self.list.clone();
+        let attempts = std::cell::Cell::new(0u8);
+        // A timeout rather than an idle: an idle callback can run repeatedly
+        // before the layout pass, so four "attempts" can all see an
+        // unallocated widget and give up. Measured — with `idle_add_local`
+        // the scroll happened in two runs out of three.
+        glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+            attempts.set(attempts.get() + 1);
+            let adj = scroller.vadjustment();
+            let Some(bounds) = widget.compute_bounds(&list) else {
+                // Not laid out yet; try again next pass, a bounded number of
+                // times so a widget that never allocates cannot spin here.
+                return if attempts.get() < 10 {
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                };
+            };
+            let top = bounds.y() as f64;
+            let bottom = top + bounds.height() as f64;
+            let visible_top = adj.value();
+            let visible_bottom = visible_top + adj.page_size();
+
+            if top < visible_top {
+                adj.set_value(top);
+            } else if bottom > visible_bottom {
+                adj.set_value((bottom - adj.page_size()).max(0.0));
+            }
+            glib::ControlFlow::Break
+        });
     }
 
     /// A dim caption row used for the elision notices.

@@ -1078,6 +1078,15 @@ strip.
   and the elision note was always placed at the top regardless of which side it
   described.
 
+  The scroll to a match is **deferred and retried**, not done immediately. Straight
+  after a rebuild the rows have no allocation, so `compute_bounds` yields nothing and
+  the scroll silently does not happen — which is exactly what "it does not take me to
+  the match" looks like. An idle callback is not enough either: it can run several
+  times before the layout pass, so four attempts all saw an unallocated widget and the
+  scroll happened in two runs out of three. A 16ms timeout with ten attempts is stable
+  across repeated runs; the self-test asserts the matched row is inside the *viewport*,
+  not merely inside the window, and fails deterministically with the retry removed.
+
   Offsets are counted in **characters**, converted per-character rather than by
   searching a lowercased copy: `İ` lowercases to two characters, so a byte or
   lowered-string offset lands off by one in exactly the text this application is full
