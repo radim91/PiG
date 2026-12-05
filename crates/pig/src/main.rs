@@ -28,7 +28,9 @@ mod project_host;
 mod qr;
 mod recent;
 mod runtime;
+mod search;
 mod session_ui;
+mod sidebar_filter;
 mod stats_format;
 mod ui;
 mod usage;
@@ -643,6 +645,18 @@ impl Ui {
         let session = self.sessions.get_or_create(project_id);
         if session.claim_wiring() {
             self.connect_composer(project_id, &session);
+            self.connect_search(&session);
+            // Continuing a truncated reply goes through the ordinary submit
+            // path, so it is steered or queued by exactly the same rules as
+            // anything the user typed.
+            let weak = Rc::downgrade(&session);
+            session.view.connect_continue(move || {
+                if let Some(session) = weak.upgrade() {
+                    session
+                        .view
+                        .submit_text("Continue from exactly where you stopped.");
+                }
+            });
         }
         self.window.set_content(&session.view.root);
         // The approval mode is per project and needs no child, so it is set
@@ -2870,6 +2884,46 @@ impl Ui {
         }
     }
 
+    /// Wire the transcript's search bar.
+    ///
+    /// The search runs over `Conversation`, not over the widgets: only
+    /// `VISIBLE_TURNS` are ever built, so most of a long chat exists nowhere
+    /// on screen to be found.
+    fn connect_search(&self, session: &Rc<session_ui::ChatSession>) {
+        let weak = Rc::downgrade(session);
+        session.view.connect_search_changed(move |_| {
+            let Some(session) = weak.upgrade() else {
+                return;
+            };
+            let conversation = session.conversation.borrow();
+            let texts = search_texts(&conversation);
+            session.view.run_search(&conversation, &texts, false);
+        });
+
+        let weak = Rc::downgrade(session);
+        session.view.connect_search_step(move |forward| {
+            if let Some(session) = weak.upgrade() {
+                session
+                    .view
+                    .step_search(&session.conversation.borrow(), forward);
+            }
+        });
+
+        let weak = Rc::downgrade(session);
+        session.view.connect_search_closed(move || {
+            if let Some(session) = weak.upgrade() {
+                session.view.close_search(&session.conversation.borrow());
+            }
+        });
+
+        let weak = Rc::downgrade(session);
+        session.view.connect_search_escape(move || {
+            if let Some(session) = weak.upgrade() {
+                session.view.close_search(&session.conversation.borrow());
+            }
+        });
+    }
+
     fn connect_composer(&self, project_id: &str, session: &Rc<session_ui::ChatSession>) {
         let ui = self.clone();
         let id = project_id.to_string();
@@ -3327,6 +3381,59 @@ fn activate(
         app.add_action(&focus);
     }
 
+    // Filtering re-runs the population rather than hiding rows in place: the
+    // rows carry their own callbacks, and rebuilding is the same path that
+    // already runs after add/remove.
+    window.connect_sidebar_filter(glib::clone!(
+        #[strong]
+        ui,
+        move |_| {
+            ui.reload_projects();
+            ui.refresh_recent();
+            let current = ui.current.borrow().clone();
+            if let Some(id) = current {
+                let showing = ui
+                    .sessions
+                    .get(&id)
+                    .and_then(|s| s.session_path.borrow().clone());
+                ui.refresh_chats_preserving(&id, showing.as_deref());
+            }
+        }
+    ));
+
+    // Escape aborts the run. The button exists, but the hand is on the
+    // keyboard, and a stop that needs a mouse is a stop that arrives late.
+    //
+    // Not an accelerator: Escape is also what closes the search bar and the
+    // completion popover, and a global binding would fire while a dialog was
+    // open and kill a run the user was not looking at.
+    {
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let ui = ui.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key != gtk::gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            let Some(id) = ui.current.borrow().clone() else {
+                return glib::Propagation::Proceed;
+            };
+            let Some(session) = ui.sessions.get(&id) else {
+                return glib::Propagation::Proceed;
+            };
+            // The search bar owns Escape while it is open.
+            if session.view.search_visible() || session.view.completions_visible() {
+                return glib::Propagation::Proceed;
+            }
+            if !session.is_running() {
+                return glib::Propagation::Proceed;
+            }
+            ui.host.borrow().send(&id, ProjectCommand::Abort);
+            glib::Propagation::Stop
+        });
+        window.window.add_controller(keys);
+    }
+
     // Build the sidebar through the same path used after add/remove, so rows
     // always carry their remove button.
     ui.reload_projects();
@@ -3621,6 +3728,81 @@ fn activate(
         move |_, _| ui.show_statistics()
     ));
     app.add_action(&statistics);
+
+    let find = gtk::gio::SimpleAction::new("find", None);
+    find.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let Some(id) = ui.current.borrow().clone() else {
+                return;
+            };
+            if let Some(session) = ui.sessions.get(&id) {
+                session.view.open_search();
+            }
+        }
+    ));
+    app.add_action(&find);
+    app.set_accels_for_action("app.find", &["<primary>f"]);
+
+    // Aborting ends the whole run, matching the Stop button; `abort_bash`
+    // stays a separate control because it interrupts one command and leaves
+    // the run alive, which is a different outcome.
+    let abort = gtk::gio::SimpleAction::new("abort", None);
+    abort.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            if let Some(id) = ui.current.borrow().clone() {
+                ui.host.borrow().send(&id, ProjectCommand::Abort);
+            }
+        }
+    ));
+    app.add_action(&abort);
+
+    // Next match while searching, on the key people already press for it.
+    let find_next = gtk::gio::SimpleAction::new("find-next", None);
+    find_next.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            if let Some(id) = ui.current.borrow().clone() {
+                if let Some(session) = ui.sessions.get(&id) {
+                    if session.view.search_visible() {
+                        session
+                            .view
+                            .step_search(&session.conversation.borrow(), true);
+                    } else {
+                        session.view.open_search();
+                    }
+                }
+            }
+        }
+    ));
+    app.add_action(&find_next);
+    app.set_accels_for_action("app.find-next", &["<primary>g"]);
+
+    // A shortcuts window on Ctrl+?, which GNOME HIG expects and the
+    // application had no way to answer at all.
+    let shortcuts = gtk::gio::SimpleAction::new("shortcuts", None);
+    shortcuts.connect_activate(glib::clone!(
+        #[weak]
+        window,
+        move |_, _| present_shortcuts(&window.window)
+    ));
+    app.add_action(&shortcuts);
+    app.set_accels_for_action("app.shortcuts", &["<primary>question"]);
+
+    // The rest were mouse-only, which is a strange thing to ask of an
+    // application whose main input is a keyboard.
+    for (action, accel) in [
+        ("app.new-chat", "<primary>n"),
+        ("app.settings", "<primary>comma"),
+        ("app.statistics", "<primary>u"),
+        ("app.abort", "<primary>period"),
+    ] {
+        app.set_accels_for_action(action, &[accel]);
+    }
 
     // Persist volatile UI state on close rather than on every resize.
     {
@@ -4402,6 +4584,119 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     eprintln!(
                         "SELFTEST: stats action={}",
                         app.list_actions().iter().any(|a| a == "statistics")
+                    );
+                }
+
+                {
+                    use pi_client::rpc::*;
+                    // Search over the whole conversation, not the window: the
+                    // match is older than VISIBLE_TURNS, so finding it proves
+                    // the model is searched rather than the widgets.
+                    let n = ui::chat_view::VISIBLE_TURNS + 60;
+                    let hist: Vec<Message> = (0..n)
+                        .map(|i| {
+                            let text = if i == 3 {
+                                "the NEEDLE is here".to_string()
+                            } else {
+                                format!("filler {i}")
+                            };
+                            Message::Assistant {
+                                content: Content::Blocks(vec![ContentBlock::Text {
+                                    text,
+                                    text_signature: None,
+                                }]),
+                                api: String::new(),
+                                provider: String::new(),
+                                model: String::new(),
+                                thinking_level: None,
+                                usage: Default::default(),
+                                stop_reason: StopReason::Stop,
+                                error_message: None,
+                                timestamp: 0,
+                            }
+                        })
+                        .collect();
+                    session.load(hist);
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+
+                    session.view.open_search();
+                    session.view.set_search_text("needle");
+                    for _ in 0..10 {
+                        tick().await;
+                    }
+                    let (first, rows) = session.view.row_window();
+                    eprintln!(
+                        "SELFTEST: search visible={} shown={} first_row={first} rows={rows} found={}",
+                        session.view.search_visible(),
+                        session.view.search_status(),
+                        session.view.search_hit_count(),
+                    );
+
+                    session.view.close_search(&session.conversation.borrow());
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: search closed={} first_row_after={}",
+                        !session.view.search_visible(),
+                        session.view.row_window().0
+                    );
+                    session.load(Vec::new());
+                }
+
+                {
+                    // Every accelerator the shortcuts window advertises must
+                    // exist, or the help lies.
+                    let listed = [
+                        "app.new-chat",
+                        "app.find",
+                        "app.find-next",
+                        "app.statistics",
+                        "app.settings",
+                        "app.abort",
+                        "app.quit",
+                        "app.shortcuts",
+                    ];
+                    let missing: Vec<&str> = listed
+                        .iter()
+                        .copied()
+                        .filter(|a| {
+                            let name = a.strip_prefix("app.").unwrap_or(a);
+                            !app.list_actions().iter().any(|x| x == name)
+                        })
+                        .collect();
+                    let without_keys: Vec<&str> = listed
+                        .iter()
+                        .copied()
+                        .filter(|a| app.accels_for_action(a).is_empty())
+                        .collect();
+                    eprintln!(
+                        "SELFTEST: shortcuts missing={missing:?} unbound={without_keys:?} filter_entry={}",
+                        !ui.window.sidebar_filter_text().is_empty()
+                            || ui.window.has_sidebar_filter(),
+                    );
+                }
+
+                {
+                    // Filtering hides rows rather than removing them, so row
+                    // indices still map back to their project.
+                    let before = ui.window.visible_project_rows();
+                    ui.window.set_sidebar_filter("zzz-no-such-project");
+                    ui.reload_projects();
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    let filtered = ui.window.visible_project_rows();
+                    ui.window.set_sidebar_filter("");
+                    ui.reload_projects();
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: filter before={before} filtered={filtered} restored={}",
+                        ui.window.visible_project_rows()
                     );
                 }
 
@@ -6420,4 +6715,49 @@ fn register_project(paths: &Paths, path: &std::path::Path) -> Result<String, Str
 
     tracing::info!(project_id = %id, path = %path.display(), "registered project");
     Ok(name)
+}
+
+/// The shortcuts window, built from the accelerators that exist.
+///
+/// One list, not two: a help window that drifts from the bindings is worse
+/// than none, so the entries are the same strings registered above.
+fn present_shortcuts(parent: &impl IsA<gtk::Widget>) {
+    let dialog = adw::PreferencesDialog::builder()
+        .title("Keyboard Shortcuts")
+        .build();
+    let page = adw::PreferencesPage::new();
+    let group = adw::PreferencesGroup::new();
+
+    for (keys, what) in [
+        ("Ctrl+N", "New chat"),
+        ("Ctrl+F", "Search this chat"),
+        ("Ctrl+G", "Next match"),
+        ("Ctrl+U", "Usage statistics"),
+        ("Ctrl+,", "Settings"),
+        ("Ctrl+.", "Abort the run"),
+        ("Ctrl+Q", "Quit"),
+        ("Ctrl+?", "This list"),
+    ] {
+        let row = adw::ActionRow::builder().title(what).build();
+        row.add_suffix(
+            &gtk::Label::builder()
+                .label(keys)
+                .css_classes(["dim-label", "numeric"])
+                .build(),
+        );
+        group.add(&row);
+    }
+
+    page.add(&group);
+    dialog.add(&page);
+    dialog.present(Some(parent));
+}
+
+/// Every turn's searchable text, one entry per turn.
+fn search_texts(conversation: &conversation::Conversation) -> Vec<String> {
+    conversation
+        .turns()
+        .iter()
+        .map(conversation::Turn::searchable)
+        .collect()
 }

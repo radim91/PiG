@@ -90,6 +90,11 @@ pub struct Turn {
     pub usage: Option<Usage>,
     /// Set when the turn ended in an error or was aborted.
     pub error: Option<String>,
+    /// Why the model stopped, when it stopped for a reason worth acting on.
+    ///
+    /// Only `Length` is kept: a reply cut off at the output limit is the one
+    /// case where offering to continue is the obvious next step.
+    pub truncated: bool,
 }
 
 impl Turn {
@@ -100,10 +105,59 @@ impl Turn {
             streaming: false,
             usage: None,
             error: None,
+            truncated: false,
         }
     }
 
     /// Concatenated visible text, for titles and accessibility labels.
+    /// Plain text of this turn, for the clipboard.
+    ///
+    /// Text and reasoning only: a tool call's arguments and output are
+    /// machine detail, and pasting them into a document is never the intent
+    /// of "copy this reply".
+    pub fn text_for_copy(&self) -> String {
+        self.blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Text(t) | Block::Thinking(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Everything in this turn that a reader could search for.
+    ///
+    /// Wider than `text()`: reasoning, tool arguments and tool output are all
+    /// on screen, so a search that skipped them would miss what the reader
+    /// can see and failed to find.
+    pub fn searchable(&self) -> String {
+        let mut out = String::new();
+        for block in &self.blocks {
+            match block {
+                Block::Text(t) | Block::Thinking(t) => out.push_str(t),
+                Block::ToolCall(call) => {
+                    out.push_str(&call.name);
+                    out.push(' ');
+                    out.push_str(&call.arguments);
+                    if let Some(output) = &call.output {
+                        out.push(' ');
+                        out.push_str(output);
+                    }
+                }
+                Block::FileChanges(files) => {
+                    for file in files {
+                        out.push_str(&file.path);
+                        out.push(' ');
+                    }
+                }
+                Block::Image { .. } => {}
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     pub fn text(&self) -> String {
         self.blocks
             .iter()
@@ -600,6 +654,7 @@ impl Conversation {
                 content,
                 usage,
                 error_message,
+                stop_reason,
                 ..
             } => {
                 let Some(idx) = self.active else {
@@ -642,6 +697,7 @@ impl Conversation {
                 turn.blocks = blocks;
                 turn.streaming = false;
                 turn.usage = Some(usage.clone());
+                turn.truncated = matches!(stop_reason, StopReason::Length);
                 if let Some(err) = error_message {
                     turn.error = Some(err.clone());
                 }

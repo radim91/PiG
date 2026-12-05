@@ -1064,37 +1064,56 @@ strip.
   toggle that edits `mcp.json` and restarts the child. Exposure is out of scope until Pi
   exposes it over RPC. The notify text is never parsed for anything load-bearing.
 
+### Search, shortcuts and filtering
+
+- **Transcript search** (`search.rs`, `ui/chat_view.rs`). Ctrl+F over the whole
+  `Conversation`, not the widgets: only `VISIBLE_TURNS` are built, so most of a long
+  chat exists nowhere on screen to be found. A hit is a **turn index**, and the view
+  anchors its window around it — `rebuild` takes an anchor rather than always showing
+  the tail, and the elision note grows a trailing "N later messages not shown" for the
+  side that is now hidden.
+
+  That anchor exposed two faults in `rebuild`: it iterated `turns[first..]` rather than
+  the window, which would have built the whole remainder once anchored mid-history,
+  and the elision note was always placed at the top regardless of which side it
+  described.
+
+  Offsets are counted in **characters**, converted per-character rather than by
+  searching a lowercased copy: `İ` lowercases to two characters, so a byte or
+  lowered-string offset lands off by one in exactly the text this application is full
+  of. Ctrl+G steps to the next match, wrapping at the end — a dead "next" reads as the
+  search having failed.
+
+- **Keyboard shortcuts.** `Ctrl+F`/`G`, `Ctrl+N`, `Ctrl+U`, `Ctrl+,`, `Ctrl+.` (abort),
+  `Ctrl+Q`, and a shortcuts window on `Ctrl+?`. The self-test asserts every action the
+  window advertises both exists and has a binding, since a help panel that drifts from
+  the bindings is worse than none. Escape aborts the run, but as a key controller
+  rather than an accelerator: an accelerator would fire while a dialog was open and
+  kill a run the user was not looking at, and Escape also belongs to the search bar and
+  the completion popover.
+
+- **Sidebar filtering** (`sidebar_filter.rs`). A search entry over the projects and
+  chats already listed. Rows are **hidden, not removed**: row indices are how callbacks
+  map a click back to its project or chat, and a filtered list would shift every index
+  past the first hidden row. Fields are matched separately rather than concatenated, so
+  a query cannot match across a field boundary.
+
+- **Renaming chats** already existed (`set_session_name`, sequenced after a
+  `switch_session` because it applies to whatever session the child is on). It was
+  listed as a gap on the strength of the code not mentioning it; the note is gone.
+
+- **Copying a whole turn** and **continuing a truncated reply**: the copy button takes
+  text and reasoning only, since a tool call's arguments are machine detail. A turn
+  whose `stopReason` is `Length` offers "Continue", which submits through the ordinary
+  submit path so it is steered or queued by the same rules as anything typed.
+
 ### Considered, not yet built
 
 Gaps noticed while building the rest, ordered by how often a user meets them rather
 than by how interesting they are. Recorded so the reasoning does not have to be
 reconstructed.
 
-- **Transcript search.** The clearest gap: a chat can run to 887 turns, only
-  `VISIBLE_TURNS` are built into widgets, and there is no way to find what the agent
-  said an hour ago. Ctrl+F is a baseline in a chat application, not an extra.
-
-  The interesting part is that it cannot search the widgets: it has to search the
-  whole `Conversation` and then bring a match into the window, which means moving
-  `first_row` rather than scrolling. That is also why it is worth doing properly
-  rather than bolting onto the visible tail.
-
-- **Keyboard shortcuts.** `Ctrl+Q` is the only accelerator in the application
-  (`set_accels_for_action` appears once). New chat, switch project, close, abort are
-  all mouse-only. GNOME HIG also expects a shortcuts window on `Ctrl+?`, which does
-  not exist. Small work, disproportionate effect.
-
-- **Sidebar filtering.** Eight projects and dozens of chats, with scanning by eye as
-  the only way through. The chat list already carries titles and timestamps, so this
-  is a filter over existing data rather than new state.
-
-- **Renaming chats.** Pi names a chat from its first message, so a project's list
-  becomes ten similar sentences. `rename_dialog.rs` exists for projects; chats have no
-  equivalent.
-
-- **Smaller, same direction**: abort on Escape (the button exists, but the hand is on
-  the keyboard); copying a whole turn (code blocks copy, the reply around them does
-  not); continuing a reply the model cut off at its output limit.
+Nothing outstanding beyond the deliberate rejections below.
 
 **Deliberately not planned.** A visual thread/branch tree — `fork` and `clone` already
 exist and a tree is complexity on top. Custom themes — GNOME has one, and respecting

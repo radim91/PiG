@@ -181,6 +181,26 @@ pub struct ChatView {
     elision_note: std::cell::RefCell<Option<gtk::Widget>>,
     /// The "Start a chat" placeholder, shown while the transcript is empty.
     empty_state: std::cell::RefCell<Option<gtk::Widget>>,
+    /// Called when the user asks to continue a truncated reply.
+    on_continue: std::cell::RefCell<Option<OnContinue>>,
+    search_bar: gtk::Box,
+    search_entry: gtk::SearchEntry,
+    search_count: gtk::Label,
+    search_prev: gtk::Button,
+    search_next: gtk::Button,
+    search_close: gtk::Button,
+    /// Matches for the current query, and which one is on screen.
+    search_hits: std::cell::RefCell<Vec<crate::search::Match>>,
+    search_current: std::cell::Cell<usize>,
+    /// The "N later messages not shown" label, when the window is anchored
+    /// above the newest turn.
+    trailing_note: std::cell::RefCell<Option<gtk::Widget>>,
+    /// Turn the window is deliberately anchored at, set by a search hit.
+    ///
+    /// Without this a rebuild always shows the tail, so picking a match four
+    /// hundred turns back would move the window and then immediately be
+    /// undone by the next event.
+    anchor: std::cell::Cell<Option<usize>>,
 }
 
 impl ChatView {
@@ -490,6 +510,46 @@ impl ChatView {
         let transcript = gtk::Overlay::builder().child(&scroller).build();
         transcript.add_overlay(&scroll_down_button);
 
+        // Search bar, hidden until asked for.
+        let search_entry = gtk::SearchEntry::builder()
+            .placeholder_text("Search this chat")
+            .hexpand(true)
+            .build();
+        let search_count = gtk::Label::builder()
+            .css_classes(["dim-label", "caption", "numeric"])
+            .build();
+        let search_prev = gtk::Button::builder()
+            .icon_name("go-up-symbolic")
+            .tooltip_text("Previous match")
+            .css_classes(["flat"])
+            .build();
+        let search_next = gtk::Button::builder()
+            .icon_name("go-down-symbolic")
+            .tooltip_text("Next match")
+            .css_classes(["flat"])
+            .build();
+        let search_close = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Close search")
+            .css_classes(["flat"])
+            .build();
+
+        let search_bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(12)
+            .margin_end(12)
+            .visible(false)
+            .css_classes(["toolbar"])
+            .build();
+        search_bar.append(&search_entry);
+        search_bar.append(&search_count);
+        search_bar.append(&search_prev);
+        search_bar.append(&search_next);
+        search_bar.append(&search_close);
+
         // Following starts on, and is given up only by scrolling up.
         let following = std::rc::Rc::new(std::cell::Cell::new(true));
         let last_scroll = std::rc::Rc::new(std::cell::Cell::new(f64::NAN));
@@ -557,6 +617,7 @@ impl ChatView {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.set_hexpand(true);
         root.set_vexpand(true);
+        root.append(&search_bar);
         root.append(&transcript);
         root.append(&attachments_box);
         root.append(&composer);
@@ -587,6 +648,17 @@ impl ChatView {
             first_row: std::cell::Cell::new(0),
             elision_note: std::cell::RefCell::new(None),
             empty_state: std::cell::RefCell::new(None),
+            anchor: std::cell::Cell::new(None),
+            trailing_note: std::cell::RefCell::new(None),
+            on_continue: std::cell::RefCell::new(None),
+            search_bar,
+            search_entry,
+            search_count,
+            search_prev,
+            search_next,
+            search_close,
+            search_hits: std::cell::RefCell::new(Vec::new()),
+            search_current: std::cell::Cell::new(0),
             attachments: Rc::new(RefCell::new(Vec::new())),
         };
         view.show_empty_state();
@@ -965,6 +1037,20 @@ impl ChatView {
     }
 
     /// Run `f` when the user submits (Send, or Enter without Shift).
+    /// Put `text` in the composer and send it, as pressing Enter would.
+    ///
+    /// Used by the "Continue" affordance on a reply that stopped at the output
+    /// limit: the user does not have to work out what happened and type it.
+    pub fn submit_text(&self, text: &str) {
+        self.entry.buffer().set_text(text);
+        self.send_button.emit_clicked();
+    }
+
+    /// Connect the "Continue" action offered on a truncated reply.
+    pub fn connect_continue<F: Fn() + 'static>(&self, f: F) {
+        self.on_continue.replace(Some(std::rc::Rc::new(f)));
+    }
+
     pub fn connect_submit<F: Fn() + Clone + 'static>(&self, f: F) {
         self.send_button.connect_clicked({
             let f = f.clone();
@@ -1244,7 +1330,7 @@ impl ChatView {
                     self.list.remove(&placeholder);
                 }
                 if let Some(turn) = conversation.turns().get(*idx) {
-                    let widget = turn_widget(turn);
+                    let widget = turn_widget(turn, self.on_continue.borrow().as_ref());
                     self.list.append(&widget);
                     self.rows.borrow_mut().push(widget);
                 }
@@ -1317,6 +1403,183 @@ impl ChatView {
         is_at_bottom(adj.value(), adj.upper(), adj.page_size())
     }
 
+    /// Run `f` when the query changes.
+    pub fn connect_search_changed<F: Fn(String) + 'static>(&self, f: F) {
+        self.search_entry
+            .connect_search_changed(move |entry| f(entry.text().to_string()));
+    }
+
+    /// Run `f(forward)` for the next/previous buttons.
+    pub fn connect_search_step<F: Fn(bool) + 'static>(&self, f: F) {
+        let forward = std::rc::Rc::new(f);
+        self.search_next.connect_clicked({
+            let forward = forward.clone();
+            move |_| forward(true)
+        });
+        self.search_prev.connect_clicked(move |_| forward(false));
+    }
+
+    /// Run `f` when the close button is pressed.
+    pub fn connect_search_closed<F: Fn() + 'static>(&self, f: F) {
+        self.search_close.connect_clicked(move |_| f());
+    }
+
+    /// Run `f` when Escape is pressed in the search entry.
+    pub fn connect_search_escape<F: Fn() + 'static>(&self, f: F) {
+        let controller = gtk::EventControllerKey::new();
+        let open = self.search_bar.clone();
+        controller.connect_key_pressed(move |_, key, _, _| {
+            if key == gtk::gdk::Key::Escape && open.is_visible() {
+                f();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        self.search_entry.add_controller(controller);
+    }
+
+    /// Open the search bar and focus it.
+    pub fn open_search(&self) {
+        self.search_bar.set_visible(true);
+        self.search_entry.grab_focus();
+    }
+
+    /// Close the search bar and put the window back at the tail.
+    pub fn close_search(&self, conversation: &Conversation) {
+        self.search_bar.set_visible(false);
+        self.search_entry.set_text("");
+        self.search_hits.borrow_mut().clear();
+        self.search_current.set(0);
+        self.search_count.set_label("");
+        // Back to the tail: leaving the window parked mid-history after a
+        // search would strand the reader away from the newest output.
+        self.anchor.set(None);
+        self.following.set(true);
+        self.rebuild(conversation);
+        self.scroll_to_bottom();
+    }
+
+    pub fn search_visible(&self) -> bool {
+        self.search_bar.is_visible()
+    }
+
+    /// Set the query without a keystroke, for the self-test.
+    pub fn set_search_text(&self, text: &str) {
+        self.search_entry.set_text(text);
+    }
+
+    /// The count label, for the self-test.
+    pub fn search_status(&self) -> String {
+        self.search_count.text().to_string()
+    }
+
+    pub fn search_hit_count(&self) -> usize {
+        self.search_hits.borrow().len()
+    }
+
+    pub fn search_text(&self) -> String {
+        self.search_entry.text().to_string()
+    }
+
+    /// Run `query` over `texts` and show the first hit.
+    ///
+    /// `texts` is one entry per turn of the *whole* conversation, not the
+    /// rendered window: only `VISIBLE_TURNS` exist as widgets, and searching
+    /// those would miss everything older.
+    pub fn run_search(&self, conversation: &Conversation, texts: &[String], case_sensitive: bool) {
+        let query = crate::search::Query::new(self.search_text(), case_sensitive);
+        let hits = crate::search::find(texts, &query);
+        let total = hits.len();
+        self.search_hits.replace(hits);
+        self.search_current.set(0);
+        self.update_search_label();
+
+        if total == 0 {
+            self.search_count
+                .set_label(if query.is_empty() { "" } else { "No matches" });
+            return;
+        }
+        self.show_hit(conversation, 0);
+    }
+
+    /// Move to the next (`forward`) or previous match, wrapping.
+    pub fn step_search(&self, conversation: &Conversation, forward: bool) {
+        let total = self.search_hits.borrow().len();
+        if total == 0 {
+            return;
+        }
+        let current = self.search_current.get();
+        // Wrapping rather than stopping: at the last match, "next" going
+        // dead would read as the search having failed.
+        let next = if forward {
+            (current + 1) % total
+        } else {
+            (current + total - 1) % total
+        };
+        self.show_hit(conversation, next);
+    }
+
+    fn update_search_label(&self) {
+        let total = self.search_hits.borrow().len();
+        if total == 0 {
+            return;
+        }
+        self.search_count
+            .set_label(&format!("{} / {total}", self.search_current.get() + 1));
+    }
+
+    fn show_hit(&self, conversation: &Conversation, index: usize) {
+        let Some(hit) = self.search_hits.borrow().get(index).cloned() else {
+            return;
+        };
+        self.search_current.set(index);
+        self.update_search_label();
+
+        // Anchored, then rebuilt: the matched turn may not be rendered at all,
+        // so this is a window move rather than a scroll.
+        self.anchor.set(Some(hit.turn));
+        self.following.set(false);
+        self.rebuild(conversation);
+        // Into view within the rebuilt list.
+        if let Some(row) = hit.turn.checked_sub(self.first_row.get()) {
+            if let Some(widget) = self.rows.borrow().get(row).cloned() {
+                self.scroll_to_widget(&widget);
+            }
+        }
+    }
+
+    /// Scroll just enough that `widget` is visible.
+    ///
+    /// Deliberately not centred: a match is read with the lines around it,
+    /// and centring pushes the start of a turn off the top.
+    fn scroll_to_widget(&self, widget: &gtk::Widget) {
+        let adj = self.scroller.vadjustment();
+        let Some(bounds) = widget.compute_bounds(&self.list) else {
+            return;
+        };
+        let top = bounds.y() as f64;
+        let bottom = top + bounds.height() as f64;
+        let visible_top = adj.value();
+        let visible_bottom = visible_top + adj.page_size();
+        if top < visible_top {
+            adj.set_value(top);
+        } else if bottom > visible_bottom {
+            adj.set_value((bottom - adj.page_size()).max(0.0));
+        }
+    }
+
+    /// A dim caption row used for the elision notices.
+    fn note_row(&self, text: &str) -> gtk::Widget {
+        let note = gtk::Label::builder()
+            .label(text)
+            .css_classes(["dim-label", "caption"])
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        self.list.append(&note);
+        note.upcast()
+    }
+
     fn rebuild(&self, conversation: &Conversation) {
         let started = std::time::Instant::now();
         let mut rows = self.rows.borrow_mut();
@@ -1329,20 +1592,26 @@ impl ChatView {
         // measured at 544ms for 887 turns, which is the lag when switching
         // chats. Everything above the window is off-screen anyway.
         let turns = conversation.turns();
-        let first = turns.len().saturating_sub(VISIBLE_TURNS);
+        let first = match self.anchor.take() {
+            // Anchored by a search hit: show around it rather than the tail.
+            Some(turn) => crate::search::window_anchor(turn, VISIBLE_TURNS, turns.len()),
+            None => turns.len().saturating_sub(VISIBLE_TURNS),
+        };
         self.first_row.set(first);
 
+        // The window does not always end at the newest turn any more: a
+        // search hit moves it, and then the note has to say what is below as
+        // well, or the transcript silently appears to stop mid-conversation.
+        //
+        // Each note sits on its own side, since "N earlier" at the bottom
+        // reads as a caption on the wrong thing.
+        let end = (first + VISIBLE_TURNS).min(turns.len());
+        let hidden_after = turns.len().saturating_sub(end);
+
         if first > 0 {
-            // Say what is hidden rather than silently showing a truncated
-            // conversation, which would read as history that was lost.
-            let note = gtk::Label::builder()
-                .label(format!("{first} earlier messages not shown"))
-                .css_classes(["dim-label", "caption"])
-                .margin_top(6)
-                .margin_bottom(6)
-                .build();
-            self.list.append(&note);
-            self.elision_note.replace(Some(note.upcast()));
+            self.elision_note.replace(Some(
+                self.note_row(&format!("{first} earlier messages not shown")),
+            ));
         } else if let Some(note) = self.elision_note.take() {
             self.list.remove(&note);
         }
@@ -1356,11 +1625,24 @@ impl ChatView {
             self.show_empty_state();
         }
 
-        for turn in &turns[first..] {
-            let widget = turn_widget(turn);
+        // Only the window, not everything from `first` onward: anchoring on a
+        // search hit four hundred turns back would otherwise build the whole
+        // remaining transcript.
+        for turn in &turns[first..end] {
+            let widget = turn_widget(turn, self.on_continue.borrow().as_ref());
             self.list.append(&widget);
             rows.push(widget);
         }
+
+        if let Some(note) = self.trailing_note.take() {
+            self.list.remove(&note);
+        }
+        if hidden_after > 0 {
+            let note = self.note_row(&format!("{hidden_after} later messages not shown"));
+            self.list.append(&note);
+            self.trailing_note.replace(Some(note));
+        }
+
         tracing::debug!(
             built = rows.len(),
             total = turns.len(),
@@ -1398,7 +1680,7 @@ impl ChatView {
             self.rebuild(conversation);
             return;
         };
-        let new = turn_widget(turn);
+        let new = turn_widget(turn, self.on_continue.borrow().as_ref());
         self.list.insert_child_after(&new, Some(&old));
         self.list.remove(&old);
 
@@ -1661,7 +1943,13 @@ fn refresh_strip(attachments: &Attachments, strip: &gtk::Box) {
 }
 
 /// Render one turn.
-fn turn_widget(turn: &Turn) -> gtk::Widget {
+/// Extra actions a turn can offer, passed in rather than reached for.
+///
+/// `turn_widget` is a free function so it can be called from three places;
+/// giving it the callback keeps it that way.
+pub type OnContinue = std::rc::Rc<dyn Fn()>;
+
+fn turn_widget(turn: &Turn, on_continue: Option<&OnContinue>) -> gtk::Widget {
     // Roomier than the 6px used elsewhere: consecutive code blocks, tool rows
     // and paragraphs are all boxed, and at 6px they read as one block.
     let container = gtk::Box::builder()
@@ -1690,6 +1978,41 @@ fn turn_widget(turn: &Turn) -> gtk::Widget {
         // answer — hiding it behind an expander would be hiding the thing
         // being read — whereas a pasted file is input the model needs and
         // the reader does not.
+        // A reply cut off at the output limit is the one case where the obvious
+        // next step is to carry on, and asking the reader to type "continue"
+        // themselves is asking them to work out what happened.
+        if turn.truncated && turn.role == Role::Assistant {
+            if let Some(handler) = on_continue {
+                let banner = gtk::Box::builder()
+                    .orientation(gtk::Orientation::Horizontal)
+                    .spacing(8)
+                    .build();
+                banner.append(
+                    &gtk::Label::builder()
+                        .label("Reply stopped at the output limit.")
+                        .xalign(0.0)
+                        .wrap(true)
+                        .css_classes(["dim-label", "caption"])
+                        .hexpand(true)
+                        .build(),
+                );
+                let button = gtk::Button::builder()
+                    .label("Continue")
+                    .css_classes(["flat"])
+                    .build();
+                let handler = handler.clone();
+                button.connect_clicked(move |_| handler());
+                banner.append(&button);
+                container.append(&banner);
+            }
+        }
+
+        // Copying a whole turn: code blocks have their own button, but the reply
+        // around them had no way out at all.
+        if turn.role == Role::Assistant && !turn.blocks.is_empty() {
+            container.append(&copy_row(&turn.text_for_copy()));
+        }
+
         if turn.role == Role::User {
             if let Block::Text(text) = block {
                 if let Some(folded) = crate::long_text::fold(text) {
@@ -1716,6 +2039,41 @@ fn turn_widget(turn: &Turn) -> gtk::Widget {
             .css_classes(["error", "caption"])
             .build();
         container.append(&banner);
+    }
+
+    // A reply cut off at the output limit is the one case where the obvious
+    // next step is to carry on, and asking the reader to type "continue"
+    // themselves is asking them to work out what happened.
+    if turn.truncated && turn.role == Role::Assistant {
+        if let Some(handler) = on_continue {
+            let banner = gtk::Box::builder()
+                .orientation(gtk::Orientation::Horizontal)
+                .spacing(8)
+                .build();
+            banner.append(
+                &gtk::Label::builder()
+                    .label("Reply stopped at the output limit.")
+                    .xalign(0.0)
+                    .wrap(true)
+                    .css_classes(["dim-label", "caption"])
+                    .hexpand(true)
+                    .build(),
+            );
+            let button = gtk::Button::builder()
+                .label("Continue")
+                .css_classes(["flat"])
+                .build();
+            let handler = handler.clone();
+            button.connect_clicked(move |_| handler());
+            banner.append(&button);
+            container.append(&banner);
+        }
+    }
+
+    // Copying a whole turn: code blocks have their own button, but the reply
+    // around them had no way out at all.
+    if turn.role == Role::Assistant && !turn.blocks.is_empty() {
+        container.append(&copy_row(&turn.text_for_copy()));
     }
 
     if turn.role == Role::User {
@@ -1793,6 +2151,31 @@ fn folded_widget(folded: &crate::long_text::Folded) -> gtk::Widget {
     container.append(&boxed_list(&row));
 
     container.upcast()
+}
+
+/// A small "Copy" affordance under an assistant turn.
+fn copy_row(text: &str) -> gtk::Widget {
+    let button = gtk::Button::builder()
+        .icon_name("edit-copy-symbolic")
+        .tooltip_text("Copy this reply")
+        .halign(gtk::Align::Start)
+        .css_classes(["flat", "dim-label"])
+        .build();
+    let text = text.to_string();
+    let copied = std::rc::Rc::new(std::cell::Cell::new(false));
+    button.connect_clicked(move |button| {
+        button.clipboard().set_text(&text);
+        // Say it worked: a clipboard write is otherwise invisible, and the
+        // next paste is a long way from here.
+        if !copied.replace(true) {
+            button.set_icon_name("object-select-symbolic");
+            let button = button.clone();
+            glib::timeout_add_seconds_local_once(2, move || {
+                button.set_icon_name("edit-copy-symbolic");
+            });
+        }
+    });
+    button.upcast()
 }
 
 fn block_widget(block: &Block) -> gtk::Widget {

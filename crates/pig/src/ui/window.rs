@@ -22,6 +22,7 @@ pub struct MainWindow {
     recent_list: gtk::ListBox,
     recent_box: gtk::Box,
     chats_page: adw::NavigationPage,
+    sidebar_filter: gtk::SearchEntry,
     chats_title: adw::WindowTitle,
     details_revealer: gtk::Revealer,
     /// Colour swatch beside the chat page's project name.
@@ -87,6 +88,17 @@ impl MainWindow {
 
         let sidebar_toolbar = adw::ToolbarView::builder().content(&sidebar_scroll).build();
         sidebar_toolbar.add_top_bar(&sidebar_header);
+
+        // Filter over the list already on screen: eight projects and dozens
+        // of chats, with scanning by eye as the only way through them.
+        let sidebar_filter = gtk::SearchEntry::builder()
+            .placeholder_text("Filter projects and chats")
+            .margin_top(6)
+            .margin_bottom(6)
+            .margin_start(12)
+            .margin_end(12)
+            .build();
+        sidebar_toolbar.add_top_bar(&sidebar_filter);
 
         let projects_page = adw::NavigationPage::builder()
             .title("Projects")
@@ -342,6 +354,7 @@ impl MainWindow {
             recent_list,
             recent_box,
             chats_page,
+            sidebar_filter,
             chats_title,
             chats_accent,
             details_revealer,
@@ -663,6 +676,58 @@ impl MainWindow {
         self.chats_accent.add_css_class("pig-accent-swatch");
     }
 
+    /// Whether `fields` survive the current filter.
+    ///
+    /// Rows are hidden rather than removed: row indices are how the callbacks
+    /// map a click back to its project or chat, and a filtered list would
+    /// shift every index past the first hidden row.
+    fn passes_filter(&self, fields: &[&str]) -> bool {
+        struct Fields(Vec<String>);
+        impl crate::sidebar_filter::Searchable for Fields {
+            fn fields(&self) -> Vec<&str> {
+                self.0.iter().map(String::as_str).collect()
+            }
+        }
+        crate::sidebar_filter::matches(
+            &self.sidebar_filter.text(),
+            &Fields(fields.iter().map(|f| f.to_string()).collect()),
+        )
+    }
+
+    /// Whether the sidebar carries a filter entry at all.
+    pub fn has_sidebar_filter(&self) -> bool {
+        self.sidebar_filter.is_visible()
+    }
+
+    /// Type into the sidebar filter, for the self-test.
+    pub fn set_sidebar_filter(&self, text: &str) {
+        self.sidebar_filter.set_text(text);
+    }
+
+    /// How many sidebar rows are currently visible.
+    pub fn visible_project_rows(&self) -> usize {
+        let mut n = 0;
+        let mut child = self.sidebar_list.first_child();
+        while let Some(row) = child {
+            if row.is_visible() {
+                n += 1;
+            }
+            child = row.next_sibling();
+        }
+        n
+    }
+
+    /// The current sidebar filter text.
+    pub fn sidebar_filter_text(&self) -> String {
+        self.sidebar_filter.text().to_string()
+    }
+
+    /// Run `f` when the sidebar filter changes.
+    pub fn connect_sidebar_filter<F: Fn(String) + 'static>(&self, f: F) {
+        self.sidebar_filter
+            .connect_search_changed(move |entry| f(entry.text().to_string()));
+    }
+
     /// Accent classes on the chat header's swatch, for the self-test.
     pub fn chats_accent_report(&self) -> String {
         let classes: Vec<String> = self
@@ -716,6 +781,7 @@ impl MainWindow {
         }
         for (index, project) in projects.iter().enumerate() {
             let row = project_row(&project.name, &project.path, project.accent);
+            row.set_visible(self.passes_filter(&[&project.name, &project.path]));
 
             let accent_button = gtk::MenuButton::builder()
                 .icon_name("preferences-color-symbolic")
@@ -760,6 +826,7 @@ impl MainWindow {
                 .subtitle(glib::markup_escape_text(&chat.project_name))
                 .activatable(true)
                 .build();
+            row.set_visible(self.passes_filter(&[&chat.title, &chat.project_name]));
 
             if chat.running {
                 let spinner = adw::Spinner::new();
@@ -804,6 +871,7 @@ impl MainWindow {
         }
         for (index, entry) in entries.iter().enumerate() {
             let row = chat_row(&entry.title, &entry.subtitle);
+            row.set_visible(self.passes_filter(&[&entry.title, &entry.subtitle]));
 
             // A chat still working after the user moved on. Without this the
             // only sign of a background run is the chat list quietly changing
