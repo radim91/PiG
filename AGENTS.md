@@ -1094,6 +1094,13 @@ strip.
   and tool output get the same treatment through a separate plain-label path, since
   their `text()` is not markup and the offsets differ.
 
+  Pango attribute indices are **bytes**, not characters — measured, the needle in
+  "příliš žluťoučký" starts at character 7 and byte 10, so a character offset shifts the
+  mark three characters along. The self-test asserts the highlighted range *slices to
+  the needle* in the rendered label, which is the only way to catch that from a test; a
+  count of labels carrying attributes reported success throughout, because the
+  attributes were set and merely pointed at the wrong characters.
+
   Offsets are counted in **characters**, converted per-character rather than by
   searching a lowercased copy: `İ` lowercases to two characters, so a byte or
   lowered-string offset lands off by one in exactly the text this application is full
