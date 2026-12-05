@@ -4736,8 +4736,31 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     for _ in 0..10 {
                         tick().await;
                     }
+                    // A reasoning-only turn carries no copy affordance either.
+                    let reasoning = Message::Assistant {
+                        content: Content::Blocks(vec![ContentBlock::Thinking {
+                            thinking: "weighing it up".into(),
+                            thinking_signature: None,
+                            redacted: false,
+                        }]),
+                        api: String::new(),
+                        provider: String::new(),
+                        model: String::new(),
+                        thinking_level: None,
+                        usage: Default::default(),
+                        stop_reason: StopReason::Stop,
+                        error_message: None,
+                        timestamp: 0,
+                    };
+                    session.apply(&Event::MessageStart {
+                        message: reasoning.clone(),
+                    });
+                    session.apply(&Event::MessageEnd { message: reasoning });
+                    for _ in 0..10 {
+                        tick().await;
+                    }
                     eprintln!(
-                        "SELFTEST: copy buttons per row = {:?}",
+                        "SELFTEST: copy buttons per row = {:?} (answer, reasoning)",
                         session.view.copy_button_counts()
                     );
                     session.load(Vec::new());

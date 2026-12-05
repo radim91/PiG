@@ -1111,8 +1111,11 @@ strip.
   `switch_session` because it applies to whatever session the child is on). It was
   listed as a gap on the strength of the code not mentioning it; the note is gone.
 
-- **Copying a whole turn** and **continuing a truncated reply**: the copy button takes
-  text and reasoning only, since a tool call's arguments are machine detail. A turn
+- **Copying the answer** and **continuing a truncated reply**: the copy affordance
+  appears only on a turn that actually carries text (`Turn::has_answer`), so a turn of
+  pure reasoning or tool calls offers none — those are machinery, and offering to copy
+  them invites pasting scaffolding into a document. What it copies is the text blocks
+  only, not the reasoning around them. A turn
   whose `stopReason` is `Length` offers "Continue", which submits through the ordinary
   submit path so it is steered or queued by the same rules as anything typed.
 

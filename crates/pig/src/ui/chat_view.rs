@@ -2146,9 +2146,13 @@ fn turn_widget(turn: &Turn, on_continue: Option<&OnContinue>) -> gtk::Widget {
         }
     }
 
-    // Copying a whole turn: code blocks have their own button, but the reply
+    // Copying the answer: code blocks have their own button, but the reply
     // around them had no way out at all.
-    if turn.role == Role::Assistant && !turn.blocks.is_empty() {
+    //
+    // Only turns that actually carry an answer. A turn of pure reasoning or
+    // tool calls is machinery, and offering to copy it invites the reader to
+    // paste scaffolding into a document.
+    if turn.role == Role::Assistant && turn.has_answer() {
         container.append(&copy_row(&turn.text_for_copy()));
     }
 

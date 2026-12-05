@@ -110,16 +110,26 @@ impl Turn {
     }
 
     /// Concatenated visible text, for titles and accessibility labels.
-    /// Plain text of this turn, for the clipboard.
+    /// Whether this turn carries an answer worth copying.
     ///
-    /// Text and reasoning only: a tool call's arguments and output are
-    /// machine detail, and pasting them into a document is never the intent
-    /// of "copy this reply".
+    /// A turn made only of reasoning or tool calls is not one: those are
+    /// machinery, and copying them is never what "copy this reply" means.
+    pub fn has_answer(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(b, Block::Text(t) if !t.trim().is_empty()))
+    }
+
+    /// The answer text, for the clipboard.
+    ///
+    /// Text blocks only. Reasoning is scaffolding around the answer and tool
+    /// arguments are machine detail; pasting either into a document is not
+    /// what the reader asked for.
     pub fn text_for_copy(&self) -> String {
         self.blocks
             .iter()
             .filter_map(|b| match b {
-                Block::Text(t) | Block::Thinking(t) => Some(t.as_str()),
+                Block::Text(t) => Some(t.as_str()),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -1149,6 +1159,57 @@ mod tests {
         c.load(Vec::new());
         assert!(!c.is_awaiting_agent());
         assert!(!c.is_running());
+    }
+
+    #[test]
+    fn only_a_turn_with_an_answer_offers_copy() {
+        // Reasoning and tool calls are machinery; offering to copy them
+        // invites pasting scaffolding into a document.
+        let mut reasoning = Turn::new(Role::Assistant);
+        reasoning
+            .blocks
+            .push(Block::Thinking("weighing it up".into()));
+        assert!(!reasoning.has_answer());
+
+        let mut tool = Turn::new(Role::Assistant);
+        tool.blocks.push(Block::ToolCall(ToolCall {
+            id: "t".into(),
+            name: "bash".into(),
+            arguments: "ls".into(),
+            status: ToolStatus::Ok,
+            output: Some("a".into()),
+            duration_ms: None,
+        }));
+        assert!(!tool.has_answer());
+
+        let mut answer = Turn::new(Role::Assistant);
+        answer.blocks.push(Block::Text("the reply".into()));
+        assert!(answer.has_answer());
+
+        // Whitespace is not an answer.
+        let mut blank = Turn::new(Role::Assistant);
+        blank.blocks.push(Block::Text("   ".into()));
+        assert!(!blank.has_answer());
+    }
+
+    #[test]
+    fn copying_takes_the_answer_and_not_the_reasoning() {
+        let mut turn = Turn::new(Role::Assistant);
+        turn.blocks.push(Block::Thinking("private working".into()));
+        turn.blocks.push(Block::Text("the answer".into()));
+        turn.blocks.push(Block::ToolCall(ToolCall {
+            id: "t".into(),
+            name: "bash".into(),
+            arguments: "ls -la".into(),
+            status: ToolStatus::Ok,
+            output: Some("output".into()),
+            duration_ms: None,
+        }));
+
+        let copied = turn.text_for_copy();
+        assert!(copied.contains("the answer"), "{copied}");
+        assert!(!copied.contains("private working"), "{copied}");
+        assert!(!copied.contains("ls -la"), "{copied}");
     }
 
     #[test]
