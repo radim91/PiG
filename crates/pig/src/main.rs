@@ -15,6 +15,7 @@ mod concurrency;
 mod conversation;
 mod edit_summary;
 mod export;
+mod export_markdown;
 mod file_complete;
 mod highlight;
 mod logging;
@@ -861,6 +862,82 @@ impl Ui {
                     }
                 }
                 Err(e) => tracing::debug!(error = %e, "export dialog dismissed"),
+            },
+        );
+    }
+
+    /// Export the open chat to Markdown, asking where to put it.
+    ///
+    /// Unlike HTML export, this is built locally from the conversation model
+    /// and does not require a running Pi child.
+    fn export_chat_markdown(&self, project_id: &str) {
+        let Some(session) = self.sessions.get(project_id) else {
+            self.window.present(&Presentation::Toast {
+                message: "No chat open".into(),
+            });
+            return;
+        };
+
+        let title = session
+            .session_path
+            .borrow()
+            .as_ref()
+            .and_then(|path| {
+                self.chats
+                    .borrow()
+                    .entries
+                    .iter()
+                    .find(|e| e.path == *path)
+                    .map(|e| e.title.clone())
+            })
+            .unwrap_or_else(|| "chat".to_string());
+
+        let conversation = session.conversation.borrow();
+        if conversation.is_empty() {
+            self.window.present(&Presentation::Toast {
+                message: "Nothing to export yet — send a message first".into(),
+            });
+            return;
+        }
+
+        let markdown = export_markdown::render(&conversation, &title);
+        drop(conversation);
+
+        let ui = self.clone();
+
+        let dialog = gtk::FileDialog::builder()
+            .title("Export Chat as Markdown")
+            .initial_name(export_markdown::suggested_filename(&title))
+            .modal(true)
+            .build();
+
+        dialog.save(
+            Some(&self.window.window),
+            gtk::gio::Cancellable::NONE,
+            move |result| match result {
+                Ok(file) => {
+                    let Some(path) = file.path() else { return };
+                    match std::fs::write(&path, &markdown) {
+                        Ok(()) => {
+                            tracing::info!(path = %path.display(), "exported chat as markdown");
+                            ui.window.present(&Presentation::Toast {
+                                message: format!(
+                                    "Exported to {}",
+                                    path.file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+                                ),
+                            });
+                        }
+                        Err(e) => {
+                            tracing::error!(error = %e, "markdown export failed");
+                            ui.window.present(&Presentation::Toast {
+                                message: format!("Export failed: {e}"),
+                            });
+                        }
+                    }
+                }
+                Err(e) => tracing::debug!(error = %e, "markdown export dialog dismissed"),
             },
         );
     }
@@ -3676,6 +3753,19 @@ fn activate(
         }
     ));
     app.add_action(&export);
+
+    let export_md = gtk::gio::SimpleAction::new("export-chat-markdown", None);
+    export_md.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let Some(project_id) = ui.current.borrow().clone() else {
+                return;
+            };
+            ui.export_chat_markdown(&project_id);
+        }
+    ));
+    app.add_action(&export_md);
 
     let compact = gtk::gio::SimpleAction::new("compact", None);
     compact.connect_activate(glib::clone!(

@@ -98,7 +98,8 @@ pub struct Turn {
 }
 
 impl Turn {
-    fn new(role: Role) -> Self {
+    /// Create a new turn with the given role.
+    pub fn new(role: Role) -> Self {
         Self {
             role,
             blocks: Vec::new(),
