@@ -1485,6 +1485,27 @@ impl ChatView {
         top < adj.value() + adj.page_size() && bottom > adj.value()
     }
 
+    /// How many "copy this reply" buttons are inside each rendered row.
+    ///
+    /// One per assistant turn: rendered twice, it appears at the top and the
+    /// bottom of the same reply.
+    pub fn copy_button_counts(&self) -> Vec<usize> {
+        fn count(w: &gtk::Widget) -> usize {
+            let mut n = usize::from(
+                w.downcast_ref::<gtk::Button>()
+                    .and_then(|b| b.tooltip_text())
+                    .is_some_and(|t| t == "Copy this reply"),
+            );
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                n += count(&child);
+                c = child.next_sibling();
+            }
+            n
+        }
+        self.rows.borrow().iter().map(count).collect()
+    }
+
     /// Diagnostic for the self-test: allocation and scroll state.
     pub fn scroll_report(&self) -> String {
         let adj = self.scroller.vadjustment();
@@ -2066,12 +2087,6 @@ fn turn_widget(turn: &Turn, on_continue: Option<&OnContinue>) -> gtk::Widget {
                 banner.append(&button);
                 container.append(&banner);
             }
-        }
-
-        // Copying a whole turn: code blocks have their own button, but the reply
-        // around them had no way out at all.
-        if turn.role == Role::Assistant && !turn.blocks.is_empty() {
-            container.append(&copy_row(&turn.text_for_copy()));
         }
 
         if turn.role == Role::User {

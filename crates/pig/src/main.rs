@@ -4708,6 +4708,41 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     );
                 }
 
+                {
+                    use pi_client::rpc::*;
+                    // A reply carries exactly one copy affordance, at its end.
+                    session.load(Vec::new());
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    let reply = Message::Assistant {
+                        content: Content::Blocks(vec![ContentBlock::Text {
+                            text: "an answer".into(),
+                            text_signature: None,
+                        }]),
+                        api: String::new(),
+                        provider: String::new(),
+                        model: String::new(),
+                        thinking_level: None,
+                        usage: Default::default(),
+                        stop_reason: StopReason::Stop,
+                        error_message: None,
+                        timestamp: 0,
+                    };
+                    session.apply(&Event::MessageStart {
+                        message: reply.clone(),
+                    });
+                    session.apply(&Event::MessageEnd { message: reply });
+                    for _ in 0..10 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: copy buttons per row = {:?}",
+                        session.view.copy_button_counts()
+                    );
+                    session.load(Vec::new());
+                }
+
                 // The switch marker's lifecycle, against the real session:
                 // it cannot be unit tested because ChatSession builds widgets.
                 let before = session.is_switching();
