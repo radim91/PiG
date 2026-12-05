@@ -1448,6 +1448,7 @@ impl ChatView {
     pub fn close_search(&self, conversation: &Conversation) {
         self.search_bar.set_visible(false);
         self.search_entry.set_text("");
+        set_highlight(None);
         self.search_hits.borrow_mut().clear();
         self.search_current.set(0);
         self.search_count.set_label("");
@@ -1483,6 +1484,24 @@ impl ChatView {
         let top = bounds.y() as f64;
         let bottom = top + bounds.height() as f64;
         top < adj.value() + adj.page_size() && bottom > adj.value()
+    }
+
+    /// Labels carrying a search highlight, for the self-test.
+    pub fn highlighted_labels(&self) -> usize {
+        fn walk(w: &gtk::Widget) -> usize {
+            let mut n = usize::from(
+                w.downcast_ref::<gtk::Label>()
+                    .and_then(|l| l.attributes())
+                    .is_some(),
+            );
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                n += walk(&child);
+                c = child.next_sibling();
+            }
+            n
+        }
+        self.rows.borrow().iter().map(walk).sum()
     }
 
     /// How many "copy this reply" buttons are inside each rendered row.
@@ -1591,6 +1610,10 @@ impl ChatView {
         };
         self.search_current.set(index);
         self.update_search_label();
+
+        // Highlighted as part of the rebuild, so every occurrence in the
+        // rendered window is marked, not just the one being stepped to.
+        set_highlight(Some(&self.search_text()));
 
         // Anchored, then rebuilt: the matched turn may not be rendered at all,
         // so this is a window move rather than a scroll.
@@ -2303,6 +2326,7 @@ fn block_widget(block: &Block) -> gtk::Widget {
                 .selectable(true)
                 .css_classes(["dim-label", "caption"])
                 .build();
+            highlight_plain(&body);
             boxed_list(&expander("Reasoning", &body, false)).upcast()
         }
 
@@ -2499,19 +2523,106 @@ fn markdown_widget(text: &str) -> gtk::Widget {
     container.upcast()
 }
 
+thread_local! {
+    /// The query currently being highlighted in the transcript.
+    ///
+    /// Thread-local rather than threaded through `turn_widget` and every
+    /// block renderer: it is per-render state that every text label has to
+    /// see, and the whole transcript is built on the main context. Held as a
+    /// plain string so the renderers stay free functions.
+    static HIGHLIGHT: std::cell::RefCell<Option<String>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Set or clear the query that rendered labels highlight.
+fn set_highlight(query: Option<&str>) {
+    let query = query
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_string);
+    HIGHLIGHT.with(|h| *h.borrow_mut() = query);
+}
+
+fn highlight_query() -> Option<String> {
+    HIGHLIGHT.with(|h| h.borrow().clone())
+}
+
+/// Mark every occurrence of the current query in a plain-text label.
+///
+/// Used where the label holds text rather than markup — reasoning and tool
+/// output. Markup labels go through `highlight_attributes` instead, since
+/// their `text()` still holds the markup and positions would be wrong.
+fn highlight_plain(label: &gtk::Label) {
+    let Some(query) = highlight_query() else {
+        return;
+    };
+    let text = label.text().to_string();
+    let ranges = crate::search::ranges_in(&text, &query, false);
+    if ranges.is_empty() {
+        return;
+    }
+    let attributes = gtk::pango::AttrList::new();
+    for (start, end) in ranges {
+        let mut attribute = gtk::pango::AttrColor::new_background(0xFFFF, 0xD5, 0x4C);
+        attribute.set_start_index(start as u32);
+        attribute.set_end_index(end as u32);
+        attributes.insert(attribute);
+    }
+    label.set_attributes(Some(&attributes));
+}
+
 /// A label displaying Pango markup.
 ///
 /// Pango refuses malformed markup and renders the label empty, so everything
 /// reaching here is already escaped by the markdown layer.
 fn markup_label(markup: &str) -> gtk::Label {
-    gtk::Label::builder()
+    let label = gtk::Label::builder()
         .label(markup)
         .use_markup(true)
         .xalign(0.0)
         .wrap(true)
         .wrap_mode(gtk::pango::WrapMode::WordChar)
         .selectable(true)
-        .build()
+        .build();
+
+    // Highlighting is applied to the *parsed* markup, not to the markup
+    // string: searching the raw PNG would match inside a tag name and
+    // corrupt the rendering, and positions have to be in the label's plain
+    // text for Pango attributes to land on the right characters.
+    if let Some(query) = highlight_query() {
+        if let Some(attributes) = highlight_attributes(markup, &query) {
+            label.set_use_markup(false);
+            label.set_text(&attributes.0);
+            label.set_attributes(Some(&attributes.1));
+        }
+    }
+
+    label
+}
+
+/// Plain text and attributes for `markup`, with every occurrence of `query`
+/// given a background.
+///
+/// `None` when the markup does not parse or nothing matches, so the label
+/// keeps its ordinary rendering.
+fn highlight_attributes(markup: &str, query: &str) -> Option<(String, gtk::pango::AttrList)> {
+    let (attributes, text, _) = gtk::pango::parse_markup(markup, '\0').ok()?;
+
+    let ranges = crate::search::ranges_in(&text, query, false);
+    if ranges.is_empty() {
+        return None;
+    }
+
+    for (start, end) in ranges {
+        // A translucent background, so it reads as a marker over whatever the
+        // theme already puts there rather than replacing the text colour.
+        let mut attribute = gtk::pango::AttrColor::new_background(0xFFFF, 0xD5, 0x4C);
+        attribute.set_start_index(start as u32);
+        attribute.set_end_index(end as u32);
+        attributes.insert(attribute);
+    }
+    Some((text.to_string(), attributes))
 }
 
 /// A fenced code block: language label, copy button, highlighted source.

@@ -4641,6 +4641,10 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         session.view.row_in_viewport(hit_row),
                     );
                     eprintln!("SELFTEST: search scroll {}", session.view.scroll_report());
+                    eprintln!(
+                        "SELFTEST: search highlighted_labels={}",
+                        session.view.highlighted_labels()
+                    );
 
                     session.view.close_search(&session.conversation.borrow());
                     for _ in 0..5 {

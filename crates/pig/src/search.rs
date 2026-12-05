@@ -77,6 +77,18 @@ pub fn find(texts: &[String], query: &Query) -> Vec<Match> {
     out
 }
 
+/// Character ranges `(start, end)` of every occurrence, for highlighting.
+///
+/// Separate from `Match` because a rendered label has no turn index, and
+/// because highlighting wants the span rather than the text it matched.
+pub fn ranges_in(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    let len = needle.chars().count();
+    occurrences(text, needle, case_sensitive)
+        .into_iter()
+        .map(|start| (start, start + len))
+        .collect()
+}
+
 /// Character offsets where `needle` occurs in `text`.
 ///
 /// Built by lowering each character individually and recording where it came
@@ -228,6 +240,19 @@ mod tests {
         // An unbounded list is only ever walked in one direction.
         let texts = vec!["a".repeat(2000)];
         assert_eq!(find(&texts, &Query::new("a", false)).len(), 500);
+    }
+
+    #[test]
+    fn ranges_are_spans_in_characters() {
+        // What the highlight is drawn from: a start and an end per
+        // occurrence, positioned in the label's own text.
+        assert_eq!(
+            ranges_in("a cat and a cat", "cat", false),
+            vec![(2, 5), (12, 15)]
+        );
+        assert!(ranges_in("nothing here", "cat", false).is_empty());
+        // Multibyte text must not shift the span.
+        assert_eq!(ranges_in("příliš žluťoučký", "žluť", false), vec![(7, 11)]);
     }
 
     #[test]

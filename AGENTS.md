@@ -1087,6 +1087,13 @@ strip.
   across repeated runs; the self-test asserts the matched row is inside the *viewport*,
   not merely inside the window, and fails deterministically with the retry removed.
 
+  Matches are **highlighted** in the rendered window, not only counted. Applied
+  through Pango attributes on the parsed markup rather than by searching the markup
+  string: a query like `span` would otherwise match inside a tag name and corrupt the
+  rendering, and attribute positions have to refer to the label's plain text. Reasoning
+  and tool output get the same treatment through a separate plain-label path, since
+  their `text()` is not markup and the offsets differ.
+
   Offsets are counted in **characters**, converted per-character rather than by
   searching a lowercased copy: `İ` lowercases to two characters, so a byte or
   lowered-string offset lands off by one in exactly the text this application is full
