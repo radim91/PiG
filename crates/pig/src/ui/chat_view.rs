@@ -1504,6 +1504,44 @@ impl ChatView {
         self.rows.borrow().iter().map(walk).sum()
     }
 
+    /// Whether every highlight range in the rendered rows selects exactly
+    /// `query`.
+    ///
+    /// The visual bug this guards against: attribute indices are bytes, so a
+    /// character offset shifts the mark along in any non-ASCII text. Checking
+    /// the sliced text is the only way to see that from a test.
+    pub fn highlights_select(&self, query: &str) -> bool {
+        fn walk(w: &gtk::Widget, query: &str, out: &mut bool, seen: &mut usize) {
+            if let Some(label) = w.downcast_ref::<gtk::Label>() {
+                if let Some(attributes) = label.attributes() {
+                    let text = label.text().to_string();
+                    for attribute in attributes.attributes() {
+                        let (start, end) = (
+                            attribute.start_index() as usize,
+                            attribute.end_index() as usize,
+                        );
+                        *seen += 1;
+                        let sliced = text.get(start..end).unwrap_or("<out of bounds>");
+                        if sliced != query {
+                            *out = false;
+                        }
+                    }
+                }
+            }
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                walk(&child, query, out, seen);
+                c = child.next_sibling();
+            }
+        }
+        let mut ok = true;
+        let mut seen = 0;
+        for row in self.rows.borrow().iter() {
+            walk(row, query, &mut ok, &mut seen);
+        }
+        ok && seen > 0
+    }
+
     /// How many "copy this reply" buttons are inside each rendered row.
     ///
     /// One per assistant turn: rendered twice, it appears at the top and the
@@ -2558,7 +2596,7 @@ fn highlight_plain(label: &gtk::Label) {
         return;
     };
     let text = label.text().to_string();
-    let ranges = crate::search::ranges_in(&text, &query, false);
+    let ranges = crate::search::byte_ranges_in(&text, &query, false);
     if ranges.is_empty() {
         return;
     }
@@ -2609,7 +2647,7 @@ fn markup_label(markup: &str) -> gtk::Label {
 fn highlight_attributes(markup: &str, query: &str) -> Option<(String, gtk::pango::AttrList)> {
     let (attributes, text, _) = gtk::pango::parse_markup(markup, '\0').ok()?;
 
-    let ranges = crate::search::ranges_in(&text, query, false);
+    let ranges = crate::search::byte_ranges_in(&text, query, false);
     if ranges.is_empty() {
         return None;
     }

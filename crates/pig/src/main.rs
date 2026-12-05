@@ -4595,8 +4595,11 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     let n = ui::chat_view::VISIBLE_TURNS + 60;
                     let hist: Vec<Message> = (0..n)
                         .map(|i| {
+                            // Czech, not ASCII: the highlight bug was the
+                            // difference between character and byte offsets,
+                            // which only shows up in multibyte text.
                             let text = if i == 3 {
-                                "the NEEDLE is here".to_string()
+                                "příliš žluťoučký kůň úpěl ďábelské ódy".to_string()
                             } else {
                                 format!("filler {i}")
                             };
@@ -4622,7 +4625,7 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     }
 
                     session.view.open_search();
-                    session.view.set_search_text("needle");
+                    session.view.set_search_text("žluť");
                     // The scroll into view is deferred until the rebuilt rows
                     // have an allocation, so sampling too early reports a
                     // false negative.
@@ -4642,8 +4645,9 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     );
                     eprintln!("SELFTEST: search scroll {}", session.view.scroll_report());
                     eprintln!(
-                        "SELFTEST: search highlighted_labels={}",
-                        session.view.highlighted_labels()
+                        "SELFTEST: search highlighted_labels={} selects_needle={}",
+                        session.view.highlighted_labels(),
+                        session.view.highlights_select("žluť"),
                     );
 
                     session.view.close_search(&session.conversation.borrow());

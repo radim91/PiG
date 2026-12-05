@@ -89,6 +89,30 @@ pub fn ranges_in(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, 
         .collect()
 }
 
+/// Byte ranges of every occurrence, for Pango attributes.
+///
+/// Pango's attribute indices are **byte** offsets into UTF-8, not character
+/// offsets. Measured on "příliš žluťoučký": the needle starts at character 7
+/// and byte 10, so a character offset shifts the highlight three characters
+/// along — exactly the "it is a few characters early" that was reported.
+pub fn byte_ranges_in(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
+    let char_len = needle.chars().count();
+    occurrences(text, needle, case_sensitive)
+        .into_iter()
+        .filter_map(|start| {
+            let bytes = |n: usize| {
+                text.char_indices()
+                    .nth(n)
+                    .map(|(b, _)| b)
+                    .unwrap_or(text.len())
+            };
+            let begin = bytes(start);
+            let end = bytes(start + char_len);
+            (begin < end).then_some((begin, end))
+        })
+        .collect()
+}
+
 /// Character offsets where `needle` occurs in `text`.
 ///
 /// Built by lowering each character individually and recording where it came
@@ -253,6 +277,19 @@ mod tests {
         assert!(ranges_in("nothing here", "cat", false).is_empty());
         // Multibyte text must not shift the span.
         assert_eq!(ranges_in("příliš žluťoučký", "žluť", false), vec![(7, 11)]);
+
+        // Pango wants bytes: the same match is 10..16 there, and using the
+        // character range shifted the highlight three characters along.
+        assert_eq!(
+            byte_ranges_in("příliš žluťoučký", "žluť", false),
+            vec![(10, 16)]
+        );
+        // The range must select the needle itself, whatever the text.
+        for text in ["a cat", "příliš žluťoučký", "😀 cat 😀"] {
+            for (begin, end) in byte_ranges_in(text, "cat", false) {
+                assert_eq!(&text[begin..end], "cat", "{text}");
+            }
+        }
     }
 
     #[test]
