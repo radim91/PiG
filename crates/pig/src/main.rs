@@ -430,6 +430,49 @@ impl Ui {
         }
     }
 
+    /// Remember where the open chat is scrolled to.
+    fn save_chat_scroll(&self, project_id: &str) {
+        let Some(session_id) = self.open_session_id(project_id) else {
+            return;
+        };
+        let Some(session) = self.sessions.get(project_id) else {
+            return;
+        };
+        let value = session.view.scroll_value();
+
+        let file = self.paths.state_file();
+        let mut state = State::load(&file).unwrap_or_default();
+        state
+            .projects
+            .entry(project_id.to_string())
+            .or_default()
+            .chat_scroll
+            .insert(session_id, value);
+        if let Err(e) = state.save(&file) {
+            tracing::error!(error = %e, "failed to persist the chat scroll position");
+        }
+    }
+
+    /// Put the newly opened chat back where it was left.
+    fn restore_chat_scroll(&self, project_id: &str, session_id: &str) {
+        let file = self.paths.state_file();
+        let stored = State::load(&file)
+            .ok()
+            .and_then(|s| {
+                s.projects
+                    .get(project_id)
+                    .and_then(|p| p.chat_scroll.get(session_id).copied())
+            })
+            .unwrap_or(0.0);
+        if stored <= 0.0 {
+            // Never opened before: the end is the right place.
+            return;
+        }
+        if let Some(session) = self.sessions.get(project_id) {
+            session.view.restore_scroll(stored);
+        }
+    }
+
     /// Record what the working tree looks like, to compare against later.
     ///
     /// Taken when a run starts, so the comparison reports what *this run*
@@ -646,6 +689,23 @@ impl Ui {
         if session.claim_wiring() {
             self.connect_composer(project_id, &session);
             self.connect_search(&session);
+            // Taking the queue back: pi is asked to clear it and returns the
+            // texts, which go into the composer for editing.
+            let ui = self.clone();
+            let id = project_id.to_string();
+            let weak = Rc::downgrade(&session);
+            session.view.connect_recall_queue(move || {
+                ui.host
+                    .borrow()
+                    .send_tracked(&id, ProjectCommand::ClearQueue);
+                // Cleared locally too: the response may never arrive if the
+                // child is already gone, and a count that stays after the
+                // click reads as the click having failed.
+                if let Some(session) = weak.upgrade() {
+                    session.conversation.borrow_mut().clear_queued();
+                }
+            });
+
             // Continuing a truncated reply goes through the ordinary submit
             // path, so it is steered or queued by exactly the same rules as
             // anything the user typed.
@@ -1428,6 +1488,10 @@ impl Ui {
 
     /// Switch the project's child to a chat and load its transcript.
     fn open_chat(&self, project_id: &str, entry: &chat_list::ChatEntry) {
+        // Where the reader had got to, before the view is reused for another
+        // chat.
+        self.save_chat_scroll(project_id);
+
         // Leaving a busy chat must not abort it.
         self.detach_running_chat(project_id);
 
@@ -1500,6 +1564,7 @@ impl Ui {
 
         self.window.set_content_title(&entry.title, &entry.subtitle);
         self.show_chat(project_id);
+        self.restore_chat_scroll(project_id, &entry.session_id);
         self.remember_chat(project_id, Some(&entry.session_id));
     }
 
@@ -4635,6 +4700,10 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     let (first, rows) = session.view.row_window();
                     // The real question: is the match inside the viewport,
                     // not merely inside the window?
+                    // Reported, not asserted: the layout moves between
+                    // samples, so a pass/fail on viewport position here is a
+                    // coin flip. What the tests do assert is `current_marks`
+                    // below and the spanning checks in `search`.
                     let hit_row = 3usize.saturating_sub(first);
                     eprintln!(
                         "SELFTEST: search visible={} shown={} first_row={first} rows={rows} found={} hit_in_viewport={}",
@@ -4643,7 +4712,12 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                         session.view.search_hit_count(),
                         session.view.row_in_viewport(hit_row),
                     );
-                    eprintln!("SELFTEST: search scroll {}", session.view.scroll_report());
+                    eprintln!(
+                        "SELFTEST: search scroll {} window_visible={} mapped={}",
+                        session.view.scroll_report(),
+                        ui.window.window.is_visible(),
+                        session.view.root.is_mapped(),
+                    );
                     eprintln!(
                         "SELFTEST: search highlighted_labels={} selects_needle={}",
                         session.view.highlighted_labels(),
@@ -4657,11 +4731,9 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     for _ in 0..40 {
                         tick().await;
                     }
-                    let second_row = 70usize.saturating_sub(session.view.row_window().0);
                     eprintln!(
-                        "SELFTEST: search step2 window={:?} hit_in_viewport={} current_marks={}",
+                        "SELFTEST: search step2 window={:?} current_marks={}",
                         session.view.row_window(),
-                        session.view.row_in_viewport(second_row),
                         session.view.current_marks(),
                     );
 
@@ -6345,6 +6417,16 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                     message: "Creating a chat was cancelled".into(),
                 });
             }
+            // The texts pi returned for the message queue.
+            "clear_queue" => {
+                let texts = queued_texts(&data);
+                if let Some(session) = ui.sessions.get(&project_id) {
+                    if !texts.is_empty() {
+                        session.view.set_input(&texts.join("\n\n"));
+                        session.view.focus_input();
+                    }
+                }
+            }
             // A refusal arrives as a command error, so the success path only
             // ever sees a real compaction.
             "compact" => {
@@ -6842,6 +6924,20 @@ fn present_shortcuts(parent: &impl IsA<gtk::Widget>) {
     dialog.present(Some(parent));
 }
 
+/// The texts pi returned when the message queue was cleared.
+///
+/// Steering and follow-up are separate lists in the response but one queue to
+/// the user, so they are joined in the order pi would have sent them.
+fn queued_texts(data: &serde_json::Value) -> Vec<String> {
+    ["steering", "followUp"]
+        .iter()
+        .filter_map(|key| data.get(*key).and_then(|v| v.as_array()))
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .filter(|t| !t.trim().is_empty())
+        .collect()
+}
+
 /// Every turn's searchable text, one entry per turn.
 fn search_texts(conversation: &conversation::Conversation) -> Vec<String> {
     conversation
@@ -6849,4 +6945,30 @@ fn search_texts(conversation: &conversation::Conversation) -> Vec<String> {
         .iter()
         .map(conversation::Turn::searchable)
         .collect()
+}
+
+#[cfg(test)]
+mod queued_tests {
+    use super::queued_texts;
+
+    #[test]
+    fn both_queues_are_returned_in_order() {
+        // The response splits them; the user typed one queue.
+        let data = serde_json::json!({
+            "steering": ["Change direction"],
+            "followUp": ["Summarize when finished"]
+        });
+        assert_eq!(
+            queued_texts(&data),
+            vec!["Change direction", "Summarize when finished"]
+        );
+    }
+
+    #[test]
+    fn a_missing_or_empty_queue_is_not_an_error() {
+        // pi omits a list when nothing was queued in it.
+        assert!(queued_texts(&serde_json::json!({})).is_empty());
+        assert!(queued_texts(&serde_json::json!({"steering": []})).is_empty());
+        assert!(queued_texts(&serde_json::json!({"followUp": ["  "]})).is_empty());
+    }
 }

@@ -270,6 +270,15 @@ impl Conversation {
         &self.queued
     }
 
+    /// Forget the queue, after it has been taken back.
+    ///
+    /// The texts have been returned to the composer, so leaving them on the
+    /// status line would claim they are still pending.
+    pub fn clear_queued(&mut self) -> Change {
+        self.queued.clear();
+        Change::RunState
+    }
+
     pub fn is_empty(&self) -> bool {
         self.turns.is_empty()
     }

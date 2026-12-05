@@ -637,6 +637,14 @@ async fn pump_events(
     generation: Arc<AtomicU64>,
     spawned_as: u64,
 ) {
+    // What the child last wrote to stderr, so an exit can say why.
+    //
+    // pi explains its own failures there, and without this the user sees
+    // only "pi exited before answering command", which is true and useless.
+    // Bounded: this is a banner, not a log.
+    let mut stderr_tail: Vec<String> = Vec::new();
+    const STDERR_KEPT: usize = 8;
+
     while let Some(event) = events.recv().await {
         // Re-read every time: a child detached mid-run must stop reporting
         // under the project it left.
@@ -656,10 +664,16 @@ async fn pump_events(
                 project_id: project_id.clone(),
                 event: Box::new(e),
             },
-            TransportEvent::Stderr(line) => UiMessage::Stderr {
-                project_id: project_id.clone(),
-                line,
-            },
+            TransportEvent::Stderr(line) => {
+                if stderr_tail.len() == STDERR_KEPT {
+                    stderr_tail.remove(0);
+                }
+                stderr_tail.push(line.clone());
+                UiMessage::Stderr {
+                    project_id: project_id.clone(),
+                    line,
+                }
+            }
             TransportEvent::MalformedRecord { raw, error } => UiMessage::Malformed {
                 project_id: project_id.clone(),
                 detail: format!("{error}: {raw}"),
@@ -683,7 +697,10 @@ async fn pump_events(
                 let _ = tx
                     .send(UiMessage::Connection {
                         project_id: project_id.clone(),
-                        state: ConnectionState::Dead(DeadReason::Exited { code }),
+                        state: ConnectionState::Dead(DeadReason::Exited {
+                            code,
+                            tail: stderr_tail.clone(),
+                        }),
                     })
                     .await;
                 break;
@@ -727,6 +744,8 @@ pub enum ProjectCommand {
     /// Queue a message for delivery once the agent stops.
     FollowUp(String),
     Abort,
+    /// Drop the queued steering and follow-up messages, returning their text.
+    ClearQueue,
     /// Stop a running shell command without ending the agent's turn.
     ///
     /// Distinct from [`ProjectCommand::Abort`], which aborts the whole run:
@@ -878,6 +897,7 @@ impl ProjectCommand {
                 images: Vec::new(),
             },
             ProjectCommand::Abort => Command::Abort,
+            ProjectCommand::ClearQueue => Command::ClearQueue,
             ProjectCommand::AbortBash => Command::AbortBash,
             ProjectCommand::SwitchSession(path) => Command::SwitchSession {
                 session_path: path.to_string_lossy().into_owned(),
@@ -949,7 +969,10 @@ mod tests {
         host.set_state("p1", ConnectionState::Ready);
         host.set_state(
             "p1",
-            ConnectionState::Dead(DeadReason::Exited { code: Some(1) }),
+            ConnectionState::Dead(DeadReason::Exited {
+                code: Some(1),
+                tail: Vec::new(),
+            }),
         );
         assert!(!host.is_connected("p1"));
         assert!(host.state("p1").is_dead());
@@ -1167,7 +1190,10 @@ mod tests {
         let (mut host, _rx) = host();
         host.set_state(
             "p1",
-            ConnectionState::Dead(DeadReason::Exited { code: Some(1) }),
+            ConnectionState::Dead(DeadReason::Exited {
+                code: Some(1),
+                tail: Vec::new(),
+            }),
         );
         assert!(host.state("p1").is_dead());
         assert!(!host.state("p1").needs_spawn());
@@ -1220,7 +1246,10 @@ mod tests {
 
         host.set_state(
             "p1",
-            ConnectionState::Dead(DeadReason::Exited { code: Some(1) }),
+            ConnectionState::Dead(DeadReason::Exited {
+                code: Some(1),
+                tail: Vec::new(),
+            }),
         );
         assert!(!host.is_connected("p1"));
         assert!(!host.send("p1", ProjectCommand::Abort));

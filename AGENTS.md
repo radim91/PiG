@@ -408,6 +408,31 @@ sidebar strip that the toggle appeared not to affect. The separator lives inside
 same box, for the same reason: left outside it stayed on screen as a sliver of that
 strip.
 
+### Why pi died is shown, not just that it did
+
+`DeadReason::Exited` carries the last few lines the child wrote to stderr, and
+`connection::explain` picks the line worth showing: an `Error` line wins over whatever
+came after it, and pi's extension-package warnings are skipped. Measured — pi answers a
+missing model with `Error: Model "…" not found`, while PiG showed only "pi exited
+before answering command" and put the reason at `debug` level, where nobody looking at
+a dead project would find it.
+
+### The message queue can be taken back
+
+Clicking the queued count sends `clear_queue` and puts the returned steering and
+follow-up texts into the composer. Without it the queue is state the user can see the
+size of and cannot act on — the one place the application holds something about their
+input that they cannot reach. The local count is cleared on the click rather than on the
+response, since the reply may never arrive if the child is already gone and a count that
+stays afterwards reads as the click having failed.
+
+### Chat scroll position
+
+`state.toml` keeps it per chat, restored when the chat is opened. Deferred like the
+search scroll, because rows have no height until the layout pass and a value set
+immediately is clamped to zero. Clamped on restore too: a chat that has shrunk since
+would otherwise leave the view somewhere the stored value no longer reaches.
+
 ## Error handling & logging
 
 - Logging: `tracing` + `tracing-subscriber`, with a file-writer layer (non-blocking,

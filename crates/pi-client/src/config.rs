@@ -245,6 +245,13 @@ pub struct ProjectState {
     pub last_chat_id: Option<String>,
     #[serde(default)]
     pub sidebar_scroll: f64,
+    /// Where the transcript was scrolled to, per chat.
+    ///
+    /// A long chat is read, not skimmed: reopening at the end loses the place
+    /// the reader had found, and search is a way to find it again only if
+    /// they remember the words.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub chat_scroll: std::collections::BTreeMap<String, f64>,
 }
 
 fn default_schema_version() -> u32 {
@@ -472,6 +479,7 @@ level = "info"
             ProjectState {
                 last_chat_id: Some("abc".into()),
                 sidebar_scroll: 12.5,
+                chat_scroll: Default::default(),
             },
         );
         state.save(&path).unwrap();

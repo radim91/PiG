@@ -181,6 +181,8 @@ pub struct ChatView {
     elision_note: std::cell::RefCell<Option<gtk::Widget>>,
     /// The "Start a chat" placeholder, shown while the transcript is empty.
     empty_state: std::cell::RefCell<Option<gtk::Widget>>,
+    /// Called when the user clicks the queued-message count.
+    on_recall_queue: SharedCallback,
     /// Called when the user asks to continue a truncated reply.
     on_continue: std::cell::RefCell<Option<OnContinue>>,
     search_bar: gtk::Box,
@@ -391,6 +393,13 @@ impl ChatView {
             .visible(false)
             .css_classes(["dim-label", "caption"])
             .build();
+
+        // Clicking the queue count takes the queued messages back into the
+        // composer. Without this the queue is state the user can see the size
+        // of and cannot touch — the one place the application holds something
+        // about their input that they cannot act on.
+        // The controller is attached to the status label; the callback is
+        // filled in by `connect_recall_queue` once the view exists.
 
         // Controls sit on their own row inside the card, so they read as part
         // of the input rather than floating beside it.
@@ -651,6 +660,7 @@ impl ChatView {
             anchor: std::cell::Cell::new(None),
             trailing_note: std::cell::RefCell::new(None),
             on_continue: std::cell::RefCell::new(None),
+            on_recall_queue: std::rc::Rc::new(std::cell::RefCell::new(None)),
             search_bar,
             search_entry,
             search_count,
@@ -1047,6 +1057,23 @@ impl ChatView {
     }
 
     /// Connect the "Continue" action offered on a truncated reply.
+    /// Run `f` when the queued-message count is clicked.
+    pub fn connect_recall_queue<F: Fn() + 'static>(&self, f: F) {
+        self.on_recall_queue
+            .borrow_mut()
+            .replace(std::rc::Rc::new(f));
+
+        let handler = self.on_recall_queue.clone();
+        let click = gtk::GestureClick::new();
+        click.connect_released(move |_, _, _, _| {
+            let callback = handler.borrow().clone();
+            if let Some(callback) = callback {
+                callback();
+            }
+        });
+        self.status.add_controller(click);
+    }
+
     pub fn connect_continue<F: Fn() + 'static>(&self, f: F) {
         self.on_continue.replace(Some(std::rc::Rc::new(f)));
     }
@@ -1504,6 +1531,39 @@ impl ChatView {
             n
         }
         self.rows.borrow().iter().map(walk).sum()
+    }
+
+    /// Where the transcript is scrolled to, for persisting.
+    pub fn scroll_value(&self) -> f64 {
+        self.scroller.vadjustment().value()
+    }
+
+    /// Put the transcript back where it was.
+    ///
+    /// Deferred like the search scroll: the rows have no height until the
+    /// layout pass, so setting the adjustment now would be clamped to zero.
+    pub fn restore_scroll(&self, value: f64) {
+        if value <= 0.0 {
+            return;
+        }
+        let adj = self.scroller.vadjustment();
+        let attempts = std::cell::Cell::new(0u8);
+        glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+            attempts.set(attempts.get() + 1);
+            let reachable = adj.upper() - adj.page_size();
+            if reachable <= 0.0 {
+                return if attempts.get() < 10 {
+                    glib::ControlFlow::Continue
+                } else {
+                    glib::ControlFlow::Break
+                };
+            }
+            // Clamped: the chat may have shrunk since, and a stored value
+            // past the end would otherwise leave the view at the bottom
+            // without saying so.
+            adj.set_value(value.min(reachable));
+            glib::ControlFlow::Break
+        });
     }
 
     /// How many spans the last render drew as the current match.
@@ -2107,6 +2167,12 @@ fn refresh_strip(attachments: &Attachments, strip: &gtk::Box) {
 /// `turn_widget` is a free function so it can be called from three places;
 /// giving it the callback keeps it that way.
 pub type OnContinue = std::rc::Rc<dyn Fn()>;
+
+/// A callback that can be set after the view is built.
+///
+/// The controller has to exist when the widget does, but the handler needs
+/// the `Ui`, which does not exist yet at that point.
+pub type SharedCallback = std::rc::Rc<std::cell::RefCell<Option<OnContinue>>>;
 
 fn turn_widget(turn: &Turn, on_continue: Option<&OnContinue>) -> gtk::Widget {
     // Roomier than the 6px used elsewhere: consecutive code blocks, tool rows

@@ -263,7 +263,13 @@ mod tests {
     #[test]
     fn dead_project_shows_banner_with_reconnect() {
         let mut state = AppState::new();
-        let view = state.set_connection("p1", dead(DeadReason::Exited { code: Some(1) }));
+        let view = state.set_connection(
+            "p1",
+            dead(DeadReason::Exited {
+                code: Some(1),
+                tail: Vec::new(),
+            }),
+        );
         match view {
             ProjectView::Error { message, reconnect } => {
                 assert!(message.contains("status 1"), "{message}");
@@ -286,7 +292,13 @@ mod tests {
     #[test]
     fn dead_project_does_not_auto_respawn_on_open() {
         let mut state = AppState::new();
-        state.set_connection("p1", dead(DeadReason::Exited { code: None }));
+        state.set_connection(
+            "p1",
+            dead(DeadReason::Exited {
+                code: None,
+                tail: Vec::new(),
+            }),
+        );
         assert!(
             !state.should_spawn_on_open("p1"),
             "recovery from a dead child must be an explicit user action"
@@ -306,7 +318,13 @@ mod tests {
         state.set_connection("p1", ConnectionState::Ready);
         state.set_running("p1", true);
         assert!(state.is_running("p1"));
-        state.set_connection("p1", dead(DeadReason::Exited { code: Some(9) }));
+        state.set_connection(
+            "p1",
+            dead(DeadReason::Exited {
+                code: Some(9),
+                tail: Vec::new(),
+            }),
+        );
         assert!(!state.is_running("p1"));
     }
 
@@ -326,7 +344,13 @@ mod tests {
     #[test]
     fn reconnect_returns_a_dead_project_to_idle() {
         let mut state = AppState::new();
-        state.set_connection("p1", dead(DeadReason::Exited { code: Some(1) }));
+        state.set_connection(
+            "p1",
+            dead(DeadReason::Exited {
+                code: Some(1),
+                tail: Vec::new(),
+            }),
+        );
         assert!(!state.should_spawn_on_open("p1"));
 
         assert!(state.reset_for_reconnect("p1"));
@@ -376,7 +400,13 @@ mod tests {
 
     #[test]
     fn connection_error_becomes_a_banner() {
-        let e = ErrorEvent::connection(Some("p1".into()), &DeadReason::Exited { code: Some(2) });
+        let e = ErrorEvent::connection(
+            Some("p1".into()),
+            &DeadReason::Exited {
+                code: Some(2),
+                tail: Vec::new(),
+            },
+        );
         match Presentation::for_error(&e, true) {
             Presentation::Banner {
                 project_id,

@@ -59,7 +59,14 @@ pub enum DeadReason {
     /// The binary could not be executed at all (not on PATH, bad `pi_binary`).
     SpawnFailed { command: String, error: String },
     /// The child exited on its own.
-    Exited { code: Option<i32> },
+    ///
+    /// `tail` is what it wrote to stderr before going. pi explains itself
+    /// there — `Error: Model "..." not found` — and without it the user sees
+    /// only "pi exited before answering command", which is true and useless.
+    Exited {
+        code: Option<i32>,
+        tail: Vec<String>,
+    },
     /// The stdio pipes broke while the child was supposedly alive.
     TransportLost { detail: String },
     /// Shut down deliberately (app quit, user disconnect).
@@ -72,11 +79,15 @@ impl fmt::Display for DeadReason {
             DeadReason::SpawnFailed { command, error } => {
                 write!(f, "Could not start `{command}`: {error}")
             }
-            DeadReason::Exited { code: Some(code) } => {
-                write!(f, "Pi exited with status {code}")
-            }
-            DeadReason::Exited { code: None } => {
-                write!(f, "Pi exited unexpectedly")
+            DeadReason::Exited { code, tail } => {
+                match code {
+                    Some(code) => write!(f, "Pi exited with status {code}")?,
+                    None => write!(f, "Pi exited unexpectedly")?,
+                }
+                if let Some(why) = explain(tail) {
+                    write!(f, ": {why}")?;
+                }
+                Ok(())
             }
             DeadReason::TransportLost { detail } => {
                 write!(f, "Lost connection to Pi: {detail}")
@@ -84,6 +95,37 @@ impl fmt::Display for DeadReason {
             DeadReason::ShutDown => write!(f, "Disconnected"),
         }
     }
+}
+
+/// The line from stderr worth showing a user.
+///
+/// pi prints warnings about extension packages before the real problem, and
+/// the last line is not always the informative one — so an `Error` line wins
+/// over whatever came after it, and generic noise is skipped entirely.
+pub fn explain(tail: &[String]) -> Option<String> {
+    let usable = |line: &&String| {
+        let line = line.trim();
+        !line.is_empty()
+            && !line.starts_with("Warning: Extension package")
+            && !line.starts_with("Stack backtrace")
+    };
+
+    // The last error specifically, else the last line that is not noise.
+    let chosen = tail
+        .iter()
+        .rev()
+        .find(|line| usable(line) && line.trim_start().starts_with("Error"))
+        .or_else(|| tail.iter().rev().find(usable))?;
+
+    let line = chosen.trim();
+    // Bounded, since this goes into a banner: a stack trace formatted onto
+    // one line is not something a banner can show.
+    const MAX: usize = 200;
+    Some(if line.chars().count() > MAX {
+        format!("{}[..]", line.chars().take(MAX).collect::<String>())
+    } else {
+        line.to_string()
+    })
 }
 
 impl DeadReason {
@@ -169,7 +211,11 @@ mod tests {
         assert!(ConnectionState::Idle.needs_spawn());
         assert!(!ConnectionState::Connecting.needs_spawn());
         assert!(!ConnectionState::Ready.needs_spawn());
-        assert!(!ConnectionState::Dead(DeadReason::Exited { code: Some(1) }).needs_spawn());
+        assert!(!ConnectionState::Dead(DeadReason::Exited {
+            code: Some(1),
+            tail: Vec::new(),
+        })
+        .needs_spawn());
     }
 
     #[test]
@@ -190,11 +236,19 @@ mod tests {
     #[test]
     fn exit_reason_mentions_status_code() {
         assert_eq!(
-            DeadReason::Exited { code: Some(127) }.to_string(),
+            DeadReason::Exited {
+                code: Some(127),
+                tail: Vec::new(),
+            }
+            .to_string(),
             "Pi exited with status 127"
         );
         assert_eq!(
-            DeadReason::Exited { code: None }.to_string(),
+            DeadReason::Exited {
+                code: None,
+                tail: Vec::new(),
+            }
+            .to_string(),
             "Pi exited unexpectedly"
         );
     }
@@ -202,7 +256,11 @@ mod tests {
     #[test]
     fn deliberate_shutdown_offers_no_reconnect() {
         assert!(!DeadReason::ShutDown.is_reconnectable());
-        assert!(DeadReason::Exited { code: Some(1) }.is_reconnectable());
+        assert!(DeadReason::Exited {
+            code: Some(1),
+            tail: Vec::new(),
+        }
+        .is_reconnectable());
         assert!(DeadReason::SpawnFailed {
             command: "pi".into(),
             error: "not found".into()
@@ -212,7 +270,13 @@ mod tests {
 
     #[test]
     fn connection_errors_map_to_banner_severity() {
-        let e = ErrorEvent::connection(Some("p1".into()), &DeadReason::Exited { code: Some(1) });
+        let e = ErrorEvent::connection(
+            Some("p1".into()),
+            &DeadReason::Exited {
+                code: Some(1),
+                tail: Vec::new(),
+            },
+        );
         assert_eq!(e.severity, Severity::Connection);
         assert_eq!(e.project_id.as_deref(), Some("p1"));
     }
