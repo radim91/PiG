@@ -2662,6 +2662,7 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
         let label = gtk::Label::builder()
             .label(cell)
             .xalign(0.0)
+            .wrap(true)
             .css_classes(["heading"])
             .build();
         grid.attach(&label, col as i32, 0, 1, 1);
@@ -2673,6 +2674,7 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
             let label = gtk::Label::builder()
                 .label(cell)
                 .xalign(0.0)
+                .wrap(true)
                 .build();
             grid.attach(&label, col as i32, (row_idx + 1) as i32, 1, 1);
         }
@@ -2686,7 +2688,17 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
         grid.attach(&sep, 0, header.len() as i32, header.len() as i32, 1);
     }
 
-    grid.upcast()
+    // Wrap in a scrolled window to prevent the table from expanding the chat width
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Automatic)
+        .vscrollbar_policy(gtk::PolicyType::Never)
+        .hexpand(false)
+        .vexpand(false)
+        .max_content_width(600) // Prevent very wide tables
+        .child(&grid)
+        .build();
+
+    scroller.upcast()
 }
 
 thread_local! {
