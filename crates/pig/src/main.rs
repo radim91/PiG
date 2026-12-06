@@ -341,6 +341,43 @@ impl Ui {
                     "settings saved"
                 );
 
+                // Update the spawn template so new children get the new settings.
+                // Existing children are not affected — they keep their original config.
+                let mut spawn_template =
+                    pi_client::rpc::transport::SpawnConfig::new(".")
+                        .with_binary(
+                            config
+                                .defaults
+                                .pi_binary
+                                .clone()
+                                .unwrap_or_else(|| "pi".to_string()),
+                        )
+                        .with_argv_prefix(pi_client::rpc::transport::host_argv_prefix());
+
+                if let Some(model) = &config.defaults.model {
+                    spawn_template = spawn_template
+                        .with_arg("--model")
+                        .with_arg(model.clone());
+                }
+
+                if let Some(rules) = config
+                    .defaults
+                    .agent_rules
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                {
+                    spawn_template = spawn_template
+                        .with_arg("--append-system-prompt")
+                        .with_arg(rules.to_string());
+                }
+
+                if let Some(path) = permissions::extension_path_for(&ui.paths) {
+                    spawn_template = spawn_template.with_extension(path);
+                }
+
+                ui.host.borrow_mut().update_template(spawn_template);
+
                 // The approval default is enforced by the bundled extension,
                 // which re-reads its policy file on every call — so re-sync
                 // now and a project that inherits this takes effect without a

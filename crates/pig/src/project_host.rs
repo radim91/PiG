@@ -180,6 +180,13 @@ pub struct ProjectHost {
 }
 
 impl ProjectHost {
+    /// Update the spawn template (e.g. after settings change).
+    ///
+    /// Takes effect on the next spawn; existing children are not affected.
+    pub fn update_template(&mut self, template: SpawnConfig) {
+        self.template = template;
+    }
+
     pub fn new(runtime: RuntimeHandle, template: SpawnConfig) -> (Self, UiReceiver<UiMessage>) {
         let (tx, rx) = ui_channel();
         (
