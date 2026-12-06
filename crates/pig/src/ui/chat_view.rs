@@ -2648,11 +2648,11 @@ fn markdown_widget(text: &str) -> gtk::Widget {
     container.upcast()
 }
 
-/// Render a markdown table with proper column widths.
+/// Render a markdown table using Grid with proper column layout.
 fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
-    let table_box = gtk::Box::builder()
-        .orientation(gtk::Orientation::Vertical)
-        .spacing(0)
+    let grid = gtk::Grid::builder()
+        .row_spacing(0)
+        .column_spacing(0)
         .css_classes(["view", "card"])
         .margin_top(8)
         .margin_bottom(8)
@@ -2660,21 +2660,14 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
 
     let col_count = header.len().max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
     if col_count == 0 {
-        return table_box.upcast();
+        return grid.upcast();
     }
 
-    // Calculate column widths: first column narrow, rest expand equally
-    // First column gets fixed width, others share remaining space
-    let first_col_width = 150; // pixels
-    
+    let mut current_row = 0;
+
     // Header row
     if !header.is_empty() {
-        let header_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(0)
-            .build();
-        
-        for (idx, cell) in header.iter().enumerate() {
+        for (col, cell) in header.iter().enumerate() {
             let label = gtk::Label::builder()
                 .label(cell)
                 .xalign(0.0)
@@ -2685,32 +2678,19 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
                 .margin_bottom(6)
                 .css_classes(["heading"])
                 .build();
-            
-            if idx == 0 {
-                label.set_size_request(first_col_width, -1);
-                label.set_hexpand(false);
-            } else {
-                label.set_hexpand(true);
-            }
-            
-            header_box.append(&label);
+            grid.attach(&label, col as i32, current_row, 1, 1);
         }
+        current_row += 1;
         
-        table_box.append(&header_box);
-        
-        // Separator
+        // Separator row
         let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
-        table_box.append(&sep);
+        grid.attach(&sep, 0, current_row, col_count as i32, 1);
+        current_row += 1;
     }
 
     // Data rows
     for row in rows {
-        let row_box = gtk::Box::builder()
-            .orientation(gtk::Orientation::Horizontal)
-            .spacing(0)
-            .build();
-        
-        for (idx, cell) in row.iter().enumerate() {
+        for (col, cell) in row.iter().enumerate() {
             let label = gtk::Label::builder()
                 .label(cell)
                 .xalign(0.0)
@@ -2720,21 +2700,12 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
                 .margin_top(6)
                 .margin_bottom(6)
                 .build();
-            
-            if idx == 0 {
-                label.set_size_request(first_col_width, -1);
-                label.set_hexpand(false);
-            } else {
-                label.set_hexpand(true);
-            }
-            
-            row_box.append(&label);
+            grid.attach(&label, col as i32, current_row, 1, 1);
         }
-        
-        table_box.append(&row_box);
+        current_row += 1;
     }
 
-    table_box.upcast()
+    grid.upcast()
 }
 
 thread_local! {
