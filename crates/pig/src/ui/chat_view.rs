@@ -2648,63 +2648,69 @@ fn markdown_widget(text: &str) -> gtk::Widget {
     container.upcast()
 }
 
-/// Render a markdown table as a GTK Grid with borders.
+/// Render a markdown table as a simple Box-based layout.
 fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
-    // Use a Box with CSS for borders instead of ScrolledWindow
     let table_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(0)
+        .spacing(2)
         .css_classes(["view", "card"])
         .margin_top(8)
         .margin_bottom(8)
         .build();
 
-    let grid = gtk::Grid::builder()
-        .row_spacing(1)
-        .column_spacing(1)
-        .build();
-
-    // Header row with background
-    for (col, cell) in header.iter().enumerate() {
-        let label = gtk::Label::builder()
-            .label(cell)
-            .xalign(0.0)
-            .wrap(true)
+    // Header row
+    if !header.is_empty() {
+        let header_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
             .margin_start(8)
             .margin_end(8)
             .margin_top(4)
             .margin_bottom(4)
-            .css_classes(["heading"])
             .build();
-        grid.attach(&label, col as i32, 0, 1, 1);
-    }
-
-    // Separator after header
-    if !header.is_empty() {
-        let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
-        sep.set_margin_top(0);
-        sep.set_margin_bottom(0);
-        grid.attach(&sep, 0, 1, header.len() as i32, 1);
-    }
-
-    // Data rows
-    for (row_idx, row) in rows.iter().enumerate() {
-        let row_num = row_idx + (if header.is_empty() { 0 } else { 2 });
-        for (col, cell) in row.iter().enumerate() {
+        
+        for cell in header {
             let label = gtk::Label::builder()
                 .label(cell)
                 .xalign(0.0)
                 .wrap(true)
-                .margin_start(8)
-                .margin_end(8)
-                .margin_top(4)
-                .margin_bottom(4)
+                .hexpand(true)
+                .css_classes(["heading"])
                 .build();
-            grid.attach(&label, col as i32, row_num as i32, 1, 1);
+            header_box.append(&label);
         }
+        
+        table_box.append(&header_box);
+        
+        // Separator
+        let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+        table_box.append(&sep);
     }
 
-    table_box.append(&grid);
+    // Data rows
+    for row in rows {
+        let row_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(4)
+            .margin_bottom(4)
+            .build();
+        
+        for cell in row {
+            let label = gtk::Label::builder()
+                .label(cell)
+                .xalign(0.0)
+                .wrap(true)
+                .hexpand(true)
+                .build();
+            row_box.append(&label);
+        }
+        
+        table_box.append(&row_box);
+    }
+
     table_box.upcast()
 }
 
