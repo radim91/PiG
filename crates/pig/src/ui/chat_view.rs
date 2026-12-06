@@ -2648,35 +2648,51 @@ fn markdown_widget(text: &str) -> gtk::Widget {
     container.upcast()
 }
 
-/// Render a markdown table as a simple Box-based layout.
+/// Render a markdown table with proper column widths.
 fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
     let table_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
-        .spacing(2)
+        .spacing(0)
         .css_classes(["view", "card"])
         .margin_top(8)
         .margin_bottom(8)
         .build();
 
+    let col_count = header.len().max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+    if col_count == 0 {
+        return table_box.upcast();
+    }
+
+    // Calculate column widths: first column narrow, rest expand equally
+    // First column gets fixed width, others share remaining space
+    let first_col_width = 150; // pixels
+    
     // Header row
     if !header.is_empty() {
         let header_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
-            .margin_start(8)
-            .margin_end(8)
-            .margin_top(4)
-            .margin_bottom(4)
+            .spacing(0)
             .build();
         
-        for cell in header {
+        for (idx, cell) in header.iter().enumerate() {
             let label = gtk::Label::builder()
                 .label(cell)
                 .xalign(0.0)
                 .wrap(true)
-                .hexpand(true)
+                .margin_start(8)
+                .margin_end(8)
+                .margin_top(6)
+                .margin_bottom(6)
                 .css_classes(["heading"])
                 .build();
+            
+            if idx == 0 {
+                label.set_size_request(first_col_width, -1);
+                label.set_hexpand(false);
+            } else {
+                label.set_hexpand(true);
+            }
+            
             header_box.append(&label);
         }
         
@@ -2691,20 +2707,27 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
     for row in rows {
         let row_box = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
-            .spacing(8)
-            .margin_start(8)
-            .margin_end(8)
-            .margin_top(4)
-            .margin_bottom(4)
+            .spacing(0)
             .build();
         
-        for cell in row {
+        for (idx, cell) in row.iter().enumerate() {
             let label = gtk::Label::builder()
                 .label(cell)
                 .xalign(0.0)
                 .wrap(true)
-                .hexpand(true)
+                .margin_start(8)
+                .margin_end(8)
+                .margin_top(6)
+                .margin_bottom(6)
                 .build();
+            
+            if idx == 0 {
+                label.set_size_request(first_col_width, -1);
+                label.set_hexpand(false);
+            } else {
+                label.set_hexpand(true);
+            }
+            
             row_box.append(&label);
         }
         
