@@ -175,32 +175,52 @@ pub fn parse(text: &str) -> Vec<MdBlock> {
                 }
             }
 
-            Event::Start(Tag::Emphasis) => inline.push_str("<i>"),
-            Event::End(TagEnd::Emphasis) => inline.push_str("</i>"),
-            Event::Start(Tag::Strong) => inline.push_str("<b>"),
-            Event::End(TagEnd::Strong) => inline.push_str("</b>"),
-            Event::Start(Tag::Strikethrough) => inline.push_str("<s>"),
-            Event::End(TagEnd::Strikethrough) => inline.push_str("</s>"),
+            Event::Start(Tag::Emphasis) => {
+                push_inline(&mut inline, &mut current_cell, in_table, "<i>")
+            }
+            Event::End(TagEnd::Emphasis) => {
+                push_inline(&mut inline, &mut current_cell, in_table, "</i>")
+            }
+            Event::Start(Tag::Strong) => {
+                push_inline(&mut inline, &mut current_cell, in_table, "<b>")
+            }
+            Event::End(TagEnd::Strong) => {
+                push_inline(&mut inline, &mut current_cell, in_table, "</b>")
+            }
+            Event::Start(Tag::Strikethrough) => {
+                push_inline(&mut inline, &mut current_cell, in_table, "<s>")
+            }
+            Event::End(TagEnd::Strikethrough) => {
+                push_inline(&mut inline, &mut current_cell, in_table, "</s>")
+            }
 
             Event::Start(Tag::Link { dest_url, .. }) => {
-                inline.push_str(&format!("<a href=\"{}\">", escape(&dest_url)));
+                let open = format!("<a href=\"{}\">", escape(&dest_url));
+                push_inline(&mut inline, &mut current_cell, in_table, &open);
             }
-            Event::End(TagEnd::Link) => inline.push_str("</a>"),
+            Event::End(TagEnd::Link) => {
+                push_inline(&mut inline, &mut current_cell, in_table, "</a>")
+            }
 
             Event::Code(text) => {
-                inline.push_str(&format!("<tt>{}</tt>", escape(&text)));
+                // An inline code span belongs to whatever block is open — a
+                // table cell as much as a paragraph. Routing it only to
+                // `inline` is what pushed a table's first column out as a
+                // paragraph *below* the table: those cells are usually code
+                // spans, while the plain-text column stayed in place.
+                let span = format!("<tt>{}</tt>", escape(&text));
+                push_inline(&mut inline, &mut current_cell, in_table, &span);
             }
             Event::Text(text) => {
                 if in_code {
                     code.push_str(&text);
-                } else if in_table {
-                    current_cell.push_str(&escape(&text));
                 } else {
-                    inline.push_str(&escape(&text));
+                    let escaped = escape(&text);
+                    push_inline(&mut inline, &mut current_cell, in_table, &escaped);
                 }
             }
-            Event::SoftBreak => inline.push(' '),
-            Event::HardBreak => inline.push('\n'),
+            Event::SoftBreak => push_inline(&mut inline, &mut current_cell, in_table, " "),
+            Event::HardBreak => push_inline(&mut inline, &mut current_cell, in_table, "\n"),
             Event::Rule => {
                 flush_inline(&mut inline, &mut blocks, in_quote);
                 blocks.push(MdBlock::Rule);
@@ -249,7 +269,10 @@ pub fn parse(text: &str) -> Vec<MdBlock> {
 
             // Raw HTML is shown as text: the agent's output is not trusted
             // markup, and Pango would reject most of it anyway.
-            Event::Html(html) | Event::InlineHtml(html) => inline.push_str(&escape(&html)),
+            Event::Html(html) | Event::InlineHtml(html) => {
+                let escaped = escape(&html);
+                push_inline(&mut inline, &mut current_cell, in_table, &escaped);
+            }
             _ => {}
         }
     }
@@ -265,6 +288,20 @@ pub fn parse(text: &str) -> Vec<MdBlock> {
     }
 
     blocks
+}
+
+/// Route inline markup to the buffer that the currently open block owns.
+///
+/// A table cell and a paragraph both collect inline markup, so every inline
+/// event has to pick one. Routing only `Text` was not enough: a table cell
+/// commonly holds a code span, an emphasis or a link, and anything that went
+/// to the paragraph buffer instead ended up rendered after the table.
+fn push_inline(inline: &mut String, cell: &mut String, in_table: bool, text: &str) {
+    if in_table {
+        cell.push_str(text);
+    } else {
+        inline.push_str(text);
+    }
 }
 
 /// Emit the buffered text as a list item, advancing the ordinal.
@@ -566,16 +603,70 @@ mod tests {
 | ---- | --- |
 | Alice | 30 |
 | Bob | 25 |"#;
-        
+
         let blocks = parse(markdown);
         assert_eq!(blocks.len(), 1);
-        
+
         match &blocks[0] {
             MdBlock::Table { header, rows } => {
                 assert_eq!(header, &vec!["Name".to_string(), "Age".to_string()]);
                 assert_eq!(rows.len(), 2);
                 assert_eq!(rows[0], vec!["Alice".to_string(), "30".to_string()]);
                 assert_eq!(rows[1], vec!["Bob".to_string(), "25".to_string()]);
+            }
+            _ => panic!("expected Table block"),
+        }
+    }
+
+    /// Regression: the reported table had a first column of inline code spans
+    /// and a second of plain prose, and the code column rendered *below* the
+    /// table as a paragraph. `Event::Code` wrote to the paragraph buffer
+    /// unconditionally, so every cell holding a code span left its column
+    /// empty and its text stranded after the table.
+    #[test]
+    fn a_code_span_stays_inside_its_table_cell() {
+        let markdown = r#"| File | What differs |
+| ---- | --- |
+| `~/.pi/agent/mcp.json` | Only JSON key order |
+| `~/.pi/agent/models.json` | A display name |"#;
+
+        let blocks = parse(markdown);
+
+        // The whole document is one table; nothing may leak out after it.
+        assert_eq!(blocks.len(), 1, "no block may follow the table: {blocks:#?}");
+
+        match &blocks[0] {
+            MdBlock::Table { header, rows } => {
+                assert_eq!(header.len(), 2);
+                assert_eq!(
+                    rows[0][0], "<tt>~/.pi/agent/mcp.json</tt>",
+                    "first column must carry the code span, got {:?}",
+                    rows[0][0]
+                );
+                assert_eq!(rows[0][1], "Only JSON key order");
+                assert_eq!(rows[1][0], "<tt>~/.pi/agent/models.json</tt>");
+            }
+            _ => panic!("expected Table block, got {blocks:#?}"),
+        }
+    }
+
+    /// Emphasis, links and strikethrough live inside cells too.
+    #[test]
+    fn other_inline_styles_stay_inside_the_cell() {
+        let markdown = r#"| A | B |
+| --- | --- |
+| **bold** | [link](http://x) |
+| ~~gone~~ | *it* |"#;
+
+        let blocks = parse(markdown);
+        assert_eq!(blocks.len(), 1, "nothing may leak out: {blocks:#?}");
+
+        match &blocks[0] {
+            MdBlock::Table { rows, .. } => {
+                assert_eq!(rows[0][0], "<b>bold</b>");
+                assert_eq!(rows[0][1], "<a href=\"http://x\">link</a>");
+                assert_eq!(rows[1][0], "<s>gone</s>");
+                assert_eq!(rows[1][1], "<i>it</i>");
             }
             _ => panic!("expected Table block"),
         }

@@ -2649,10 +2649,15 @@ fn markdown_widget(text: &str) -> gtk::Widget {
 }
 
 /// Render a markdown table using Grid with proper column layout.
+///
+/// Cell text is Pango markup, not plain text: the parser keeps inline styling
+/// (`` `code` ``, **bold**, links) inside a cell, so the label has to be told
+/// to interpret it. Rendering it as a plain label showed the tags themselves.
 fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
     let grid = gtk::Grid::builder()
         .row_spacing(0)
         .column_spacing(0)
+        .hexpand(false)
         .css_classes(["view", "card"])
         .margin_top(8)
         .margin_bottom(8)
@@ -2663,25 +2668,45 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
         return grid.upcast();
     }
 
+    // A narrow first column of short labels beside one wide column of prose is
+    // the common shape (a file list, a settings table). Letting the Grid size
+    // it from the widest first-column entry made that column as wide as the
+    // longest path and squeezed the prose column to nothing.
+    const FIRST_COLUMN_MIN_WIDTH: i32 = 140;
+
+    let cell_label = |markup: &str, first_column: bool, heading: bool| {
+        let label = gtk::Label::builder()
+            .use_markup(true)
+            .label(markup)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(6)
+            .margin_bottom(6)
+            .build();
+        if heading {
+            label.add_css_class("heading");
+        }
+        if first_column {
+            label.set_size_request(FIRST_COLUMN_MIN_WIDTH, -1);
+            label.set_hexpand(false);
+        } else {
+            label.set_hexpand(true);
+        }
+        label
+    };
     let mut current_row = 0;
 
     // Header row
     if !header.is_empty() {
         for (col, cell) in header.iter().enumerate() {
-            let label = gtk::Label::builder()
-                .label(cell)
-                .xalign(0.0)
-                .wrap(true)
-                .margin_start(8)
-                .margin_end(8)
-                .margin_top(6)
-                .margin_bottom(6)
-                .css_classes(["heading"])
-                .build();
+            let label = cell_label(cell, col == 0, true);
             grid.attach(&label, col as i32, current_row, 1, 1);
         }
         current_row += 1;
-        
+
         // Separator row
         let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
         grid.attach(&sep, 0, current_row, col_count as i32, 1);
@@ -2691,15 +2716,7 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
     // Data rows
     for row in rows {
         for (col, cell) in row.iter().enumerate() {
-            let label = gtk::Label::builder()
-                .label(cell)
-                .xalign(0.0)
-                .wrap(true)
-                .margin_start(8)
-                .margin_end(8)
-                .margin_top(6)
-                .margin_bottom(6)
-                .build();
+            let label = cell_label(cell, col == 0, false);
             grid.attach(&label, col as i32, current_row, 1, 1);
         }
         current_row += 1;
