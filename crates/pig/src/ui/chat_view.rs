@@ -2637,10 +2637,56 @@ fn markdown_widget(text: &str) -> gtk::Widget {
                 rule.set_margin_bottom(4);
                 container.append(&rule);
             }
+
+            MdBlock::Table { header, rows } => {
+                let table = render_table(header, rows);
+                container.append(&table);
+            }
         }
     }
 
     container.upcast()
+}
+
+/// Render a markdown table as a GTK Grid.
+fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
+    let grid = gtk::Grid::builder()
+        .row_spacing(2)
+        .column_spacing(8)
+        .margin_top(8)
+        .margin_bottom(8)
+        .build();
+
+    // Header row
+    for (col, cell) in header.iter().enumerate() {
+        let label = gtk::Label::builder()
+            .label(cell)
+            .xalign(0.0)
+            .css_classes(["heading"])
+            .build();
+        grid.attach(&label, col as i32, 0, 1, 1);
+    }
+
+    // Data rows
+    for (row_idx, row) in rows.iter().enumerate() {
+        for (col, cell) in row.iter().enumerate() {
+            let label = gtk::Label::builder()
+                .label(cell)
+                .xalign(0.0)
+                .build();
+            grid.attach(&label, col as i32, (row_idx + 1) as i32, 1, 1);
+        }
+    }
+
+    // Add a separator after header
+    let sep = gtk::Separator::new(gtk::Orientation::Horizontal);
+    sep.set_margin_top(4);
+    sep.set_margin_bottom(4);
+    if !header.is_empty() {
+        grid.attach(&sep, 0, header.len() as i32, header.len() as i32, 1);
+    }
+
+    grid.upcast()
 }
 
 thread_local! {

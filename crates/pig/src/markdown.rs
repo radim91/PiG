@@ -36,6 +36,11 @@ pub enum MdBlock {
     /// Block quote content as Pango markup.
     Quote(String),
     Rule,
+    /// A table: rows of cells. First row is the header.
+    Table {
+        header: Vec<String>,
+        rows: Vec<Vec<String>>,
+    },
 }
 
 /// Parse markdown into renderable blocks.
@@ -60,6 +65,14 @@ pub fn parse(text: &str) -> Vec<MdBlock> {
     let mut in_code = false;
     let mut in_quote = false;
     let mut in_item = false;
+    
+    // Table state
+    let mut in_table = false;
+    let mut in_table_head = false;
+    let mut current_row: Vec<String> = Vec::new();
+    let mut current_cell = String::new();
+    let mut table_header: Vec<String> = Vec::new();
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
 
     let flush_inline = |inline: &mut String, blocks: &mut Vec<MdBlock>, quote: bool| {
         let trimmed = inline.trim();
@@ -180,6 +193,8 @@ pub fn parse(text: &str) -> Vec<MdBlock> {
             Event::Text(text) => {
                 if in_code {
                     code.push_str(&text);
+                } else if in_table {
+                    current_cell.push_str(&escape(&text));
                 } else {
                     inline.push_str(&escape(&text));
                 }
@@ -189,6 +204,47 @@ pub fn parse(text: &str) -> Vec<MdBlock> {
             Event::Rule => {
                 flush_inline(&mut inline, &mut blocks, in_quote);
                 blocks.push(MdBlock::Rule);
+            }
+
+            // Table events
+            Event::Start(Tag::Table(_)) => {
+                flush_inline(&mut inline, &mut blocks, in_quote);
+                in_table = true;
+                table_header.clear();
+                table_rows.clear();
+            }
+            Event::End(TagEnd::Table) => {
+                if !table_header.is_empty() || !table_rows.is_empty() {
+                    blocks.push(MdBlock::Table {
+                        header: table_header.clone(),
+                        rows: table_rows.clone(),
+                    });
+                }
+                in_table = false;
+                table_header.clear();
+                table_rows.clear();
+            }
+            Event::Start(Tag::TableHead) => {
+                in_table_head = true;
+                current_row.clear();
+            }
+            Event::End(TagEnd::TableHead) => {
+                table_header = current_row.clone();
+                in_table_head = false;
+            }
+            Event::Start(Tag::TableRow) => {
+                current_row.clear();
+            }
+            Event::End(TagEnd::TableRow) => {
+                if !in_table_head {
+                    table_rows.push(current_row.clone());
+                }
+            }
+            Event::Start(Tag::TableCell) => {
+                current_cell.clear();
+            }
+            Event::End(TagEnd::TableCell) => {
+                current_row.push(current_cell.trim().to_string());
             }
 
             // Raw HTML is shown as text: the agent's output is not trusted
@@ -501,6 +557,27 @@ mod tests {
                 let closes = markup.matches('>').count();
                 assert_eq!(opens, closes, "unbalanced angle brackets in {markup:?}");
             }
+        }
+    }
+
+    #[test]
+    fn tables_parse_into_blocks() {
+        let markdown = r#"| Name | Age |
+| ---- | --- |
+| Alice | 30 |
+| Bob | 25 |"#;
+        
+        let blocks = parse(markdown);
+        assert_eq!(blocks.len(), 1);
+        
+        match &blocks[0] {
+            MdBlock::Table { header, rows } => {
+                assert_eq!(header, &vec!["Name".to_string(), "Age".to_string()]);
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0], vec!["Alice".to_string(), "30".to_string()]);
+                assert_eq!(rows[1], vec!["Bob".to_string(), "25".to_string()]);
+            }
+            _ => panic!("expected Table block"),
         }
     }
 }
