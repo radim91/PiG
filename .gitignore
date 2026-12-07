@@ -11,3 +11,6 @@
 # makepkg scratch dirs (crate sources live under crates/, so these are safe)
 /pkg/
 /src/
+
+# Personal, uncommitted notes (e.g. WORKFLOW.local.md)
+*.local.md
