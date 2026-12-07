@@ -101,6 +101,21 @@ XDG_CONFIG_HOME=/tmp/pig/config XDG_DATA_HOME=/tmp/pig/data \
   XDG_STATE_HOME=/tmp/pig/state PIG_SELFTEST=1 cargo run -p pig
 ```
 
+### Running the Flatpak build
+
+```bash
+scripts/flatpak-install.sh            # rebuild and install into --user
+scripts/flatpak-install.sh --clean    # throw the build cache away first
+pig                                   # wrapper in ~/.local/bin
+```
+
+Worth doing after every change rather than only before a release: the sandbox
+is a different environment — XDG directories under `~/.var/app`, a
+`flatpak-spawn` hop on every `pi` child, no access to `/tmp` — and that
+difference is where packaging bugs live. The first install seeds the sandbox's
+configuration from the native build's; afterwards the two are separate. Chats
+are shared either way, since sessions belong to Pi under `~/.pi`.
+
 ### Screenshots
 
 `scripts/screenshots.sh` renders the AppStream screenshots from the real widget

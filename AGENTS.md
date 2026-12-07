@@ -1264,6 +1264,15 @@ during a run still ending it (`agent_settled { aborted: true }`, 0.05s later).
 
 ### Flatpak
 
+- `scripts/flatpak-install.sh` rebuilds and installs it; run it after a change,
+  not only before a release. The sandbox is a different environment (XDG
+  directories under `~/.var/app`, a `flatpak-spawn` hop per child, no `/tmp`),
+  and the `--filesystem=xdg-state/pig` bug — which flatpak rejects outright —
+  survived an entire release preparation because nothing ever built the
+  manifest. The first install seeds the sandbox's `config.toml`,
+  `projects.toml` and `state.toml` from the native build's and never overwrites
+  them again: the two copies diverge as soon as both are used. Sessions are not
+  copied, because they live in `~/.pi` and are shared.
 - Runtime: `org.gnome.Platform` (current stable).
 - `pi` runs on the **host**, spawned via `flatpak-spawn --host -- pi --mode rpc ...`
   (declared permission: `--talk-name=org.freedesktop.Flatpak`). PiG does not bundle Node
