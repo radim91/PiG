@@ -3989,7 +3989,7 @@ fn activate(
     };
 
     if registry.is_empty() {
-        window.show_placeholder();
+        window.show_welcome();
     }
 
     // Which `pi` is actually installed. Every non-obvious behaviour PiG
@@ -4015,7 +4015,11 @@ fn activate(
             tracing::info!(?support, tested = %pi_client::project::version::TESTED, "pi version");
             if let Some(message) = support.message() {
                 tracing::warn!(message, "pi version differs from the tested one");
-                ui.window.present(&Presentation::Toast { message });
+                // Not while rendering the published screenshots: a toast
+                // about the author's machine is not part of the product.
+                if std::env::var_os("PIG_SELFTEST_SCREENSHOTS").is_none() {
+                    ui.window.present(&Presentation::Toast { message });
+                }
             }
         });
     }
@@ -4504,6 +4508,40 @@ fn activate(
     ui
 }
 
+/// Render the window to a PNG.
+///
+/// Taken from the widget tree through the window's own renderer rather than
+/// with a screenshot tool: it needs no compositor permission, works the same
+/// under Xwayland and Wayland, and cannot drift from the layout the way a
+/// screenshot captured by hand does.
+fn capture(ui: &Ui, path: &std::path::Path) {
+    use gtk::prelude::*;
+
+    let widget = ui.window.window.upcast_ref::<gtk::Widget>();
+    let (width, height) = (widget.width(), widget.height());
+    if width == 0 || height == 0 {
+        eprintln!("SELFTEST: screenshot skipped, window not allocated yet");
+        return;
+    }
+
+    let paintable = gtk::WidgetPaintable::new(Some(widget));
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
+    let Some(node) = snapshot.to_node() else {
+        eprintln!("SELFTEST: screenshot produced no render node");
+        return;
+    };
+    let Some(renderer) = widget.native().and_then(|n| n.renderer()) else {
+        eprintln!("SELFTEST: no renderer for the window");
+        return;
+    };
+    let texture = renderer.render_texture(&node, None);
+    match texture.save_to_png(path) {
+        Ok(()) => eprintln!("SELFTEST: screenshot {} ({width}x{height})", path.display()),
+        Err(e) => eprintln!("SELFTEST: screenshot {} failed: {e}", path.display()),
+    }
+}
+
 /// Drive the UI as a user would, then quit. Enabled by `PIG_SELFTEST=1`.
 ///
 /// Exercises the click-path end to end against a real `pi` child: open the
@@ -4539,6 +4577,17 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
 
         let Some(project) = ui.projects.borrow().first().cloned() else {
             eprintln!("SELFTEST: no projects registered");
+            // The first screen a new user is guaranteed to meet, which is
+            // otherwise never looked at: with no project registered there is
+            // nothing else for the self-test to drive.
+            if let Ok(dir) = std::env::var("PIG_SELFTEST_SCREENSHOTS") {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                for _ in 0..20 {
+                    tick().await;
+                }
+                capture(&ui, &dir.join("00-welcome.png"));
+            }
             app.quit();
             return;
         };
@@ -4598,6 +4647,106 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 list.entries.len(),
                 open_id.is_none_or(|id| !picked.contains(&id))
             );
+        }
+
+        // Screenshots for the AppStream metadata, rendered from the real
+        // widget tree rather than captured with an external tool: Flathub
+        // requires them, and a screenshot taken by hand is out of date the
+        // moment the layout changes. Run against a throwaway HOME
+        // (`scripts/screenshots.sh`), so no real conversation is in them.
+        if let Ok(dir) = std::env::var("PIG_SELFTEST_SCREENSHOTS") {
+            let dir = std::path::PathBuf::from(dir);
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                eprintln!("SELFTEST: screenshots dir: {e}");
+            }
+
+            // Open the newest chat so the transcript has something in it.
+            let first = ui.chats.borrow().entries.first().cloned();
+            if let Some(entry) = first {
+                ui.open_chat(&project.id, &entry);
+            }
+            for _ in 0..40 {
+                tick().await;
+            }
+            capture(&ui, &dir.join("01-chat.png"));
+
+            // The details panel, which is where usage and the phone bridge
+            // live.
+            ui.window.details_button.set_active(true);
+            for _ in 0..25 {
+                tick().await;
+            }
+            capture(&ui, &dir.join("02-details.png"));
+            ui.window.details_button.set_active(false);
+
+            // Transcript search.
+            if let Some(session) = ui.sessions.get(&project.id) {
+                session.view.open_search();
+                session.view.set_search_text("PiG");
+                for _ in 0..30 {
+                    tick().await;
+                }
+                capture(&ui, &dir.join("03-search.png"));
+                session.view.close_search(&session.conversation.borrow());
+            }
+
+            // The chat list, which is the other half of the navigation.
+            ui.window.sidebar_nav.pop();
+            for _ in 0..25 {
+                tick().await;
+            }
+            capture(&ui, &dir.join("04-chats.png"));
+
+            app.quit();
+            return;
+        }
+
+        // The worst case for a chat switch: the biggest session file in the
+        // project. Parsing is off the headline cost (18ms for 4MB in a
+        // release build) but the widget rebuild is not, and that is the stall
+        // felt on every switch. Behind its own variable because it leaves the
+        // view on a chat the rest of the run did not choose.
+        if std::env::var_os("PIG_SELFTEST_BIGCHAT").is_some() {
+            let biggest = ui
+                .chats
+                .borrow()
+                .entries
+                .iter()
+                .max_by_key(|e| std::fs::metadata(&e.path).map(|m| m.len()).unwrap_or(0))
+                .cloned();
+            if let Some(entry) = biggest {
+                let bytes = std::fs::metadata(&entry.path).map(|m| m.len()).unwrap_or(0);
+                let started = std::time::Instant::now();
+                ui.open_chat(&project.id, &entry);
+                let built = started.elapsed();
+                for _ in 0..40 {
+                    tick().await;
+                }
+                let session = ui.sessions.get_or_create(&project.id);
+                eprintln!(
+                    "SELFTEST: bigchat bytes={bytes} open={built:?} turns={} rows={}",
+                    session.conversation.borrow().turns().len(),
+                    session.view.rendered_rows(),
+                );
+
+                // Switching away and back again, which is the repeated cost.
+                let other = ui
+                    .chats
+                    .borrow()
+                    .entries
+                    .iter()
+                    .find(|e| e.path != entry.path)
+                    .cloned();
+                if let Some(other) = other {
+                    ui.open_chat(&project.id, &other);
+                    for _ in 0..20 {
+                        tick().await;
+                    }
+                    let again = std::time::Instant::now();
+                    ui.open_chat(&project.id, &entry);
+                    eprintln!("SELFTEST: bigchat reopen={:?}", again.elapsed());
+                }
+            }
         }
 
         // Model controls are populated asynchronously after connecting.

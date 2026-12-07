@@ -26,6 +26,25 @@
     </p>
   </description>
 
+  <screenshots>
+    <screenshot type="default">
+      <caption>A chat with streaming output, syntax-highlighted code and tool calls</caption>
+      <image>https://raw.githubusercontent.com/radim91/PiG/v1.0.0/data/screenshots/01-chat.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Token usage, MCP servers and the read-only phone bridge</caption>
+      <image>https://raw.githubusercontent.com/radim91/PiG/v1.0.0/data/screenshots/02-details.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Searching a transcript, with every match highlighted</caption>
+      <image>https://raw.githubusercontent.com/radim91/PiG/v1.0.0/data/screenshots/03-search.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Projects and their chats, with recently used chats on top</caption>
+      <image>https://raw.githubusercontent.com/radim91/PiG/v1.0.0/data/screenshots/04-chats.png</image>
+    </screenshot>
+  </screenshots>
+
   <launchable type="desktop-id">dev.radim91.PiG.desktop</launchable>
   <url type="homepage">https://github.com/radim91/PiG</url>
   <url type="bugtracker">https://github.com/radim91/PiG/issues</url>
@@ -45,6 +64,20 @@
   </recommends>
 
   <releases>
+    <release version="1.0.0" date="2026-12-07">
+      <description>
+        <p>First stable release.</p>
+        <ul>
+          <li>Projects and chats backed by real Pi sessions, resumable from the Pi terminal UI and back</li>
+          <li>Streaming output, reasoning, tool calls, queueing, abort and per-tool interrupt</li>
+          <li>Tool-permission policy enforced by a bundled Pi extension, with native dialogs</li>
+          <li>Per-chat model and thinking-level switching, and OpenAI-compatible provider management</li>
+          <li>Transcript search, file references, slash commands and attachments</li>
+          <li>Token usage per chat, per project and across every session on disk</li>
+          <li>A read-only phone bridge, desktop notifications, and automatic archiving of stale chats</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-01">
       <description>
         <p>Initial development release.</p>

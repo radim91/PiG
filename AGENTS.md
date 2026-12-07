@@ -584,6 +584,10 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   Note when profiling this: a debug build inflates session parsing roughly 5x (99ms vs
   18ms for a 4MB file), so figures taken from `cargo run` overstate the problem.
 
+  Measured at the extreme: the largest real session here is 8.9MB / 2473 turns,
+  which opens in 70ms and reopens in 88ms — the windowing is what keeps that
+  flat, since only `VISIBLE_TURNS` are ever built.
+
   **Session summaries are cached, keyed by mtime and size** (`SummaryCache` in
   `chat_list.rs`). The Recent section rescans *every* registered project, on the UI
   thread, on every run start and every settle — measured at 139ms across eight real
@@ -1223,6 +1227,22 @@ straight back toward it.
 - **Plugin ecosystem**: no public plugin API in v1. Keep the boundary clean — UI panes, tool
   renderers and session sources behind Rust traits — so a plugin host can be added later without
   restructuring.
+
+## Releasing
+
+`docs/releasing.md` is the checklist: the version lives in four places, the
+Flatpak sources are generated from `Cargo.lock` and go stale silently, and the
+AppStream screenshots are rendered from the widget tree by
+`scripts/screenshots.sh` against a throwaway HOME, so no real conversation is
+published. Tagging and publishing are deliberately not scripted.
+
+**Which `pi` was measured** is `version::TESTED` in `pi-client`. Checked once at
+startup through the same argv prefix a child gets (so inside Flatpak it asks the
+host's `pi`) and reported when it differs — not enforced, since a newer `pi`
+usually works and refusing to start would be worse than the risk. Unreadable
+output is `Unknown`, never treated as fine: that would make everything look
+verified when nothing was checked. Bump `TESTED` only together with re-vendored
+`docs/pi-rpc/` and re-captured fixtures.
 
 ## Packaging
 

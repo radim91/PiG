@@ -1,0 +1,85 @@
+# Changelog
+
+Notable changes, newest first. Dates are release dates; the reasoning behind
+each decision lives in `AGENTS.md` and in the commit that made it.
+
+## 1.0.0
+
+First stable release. PiG drives real `pi --mode rpc` children and renders real
+Pi sessions; nothing about the agent is reimplemented.
+
+### Projects and chats
+
+- Project registry, one child per project, chats switched on that child.
+- Sessions created in the Pi terminal UI appear here and stay resumable in both
+  directions; PiG never writes to the session store.
+- A chat left while it is working keeps running on a child of its own, and
+  returning to it restores both its output and its run state. Not done when the
+  provider is a single-slot local server, where a second concurrent request
+  evicts the first.
+- Chats untouched for ten days are archived automatically — hidden from the
+  sidebar, file untouched, still listed in the archive dialog and in the Pi TUI.
+  `archive_after_days = 0` turns it off.
+- Fork, clone, rename, archive, export, and a recent-chats list across projects.
+
+### Chat
+
+- Streaming text, reasoning blocks, collapsible tool calls with their output,
+  queueing while a run is active (and taking the queue back), abort, and
+  `abort_bash` as a separate control.
+- Syntax-highlighted code blocks, 75 bundled languages plus GDScript and TOML.
+- Pasted walls of text are folded behind a summary; only the user's own text,
+  never a reply.
+- A file-changing tool call shows `+added −removed` on its collapsed row,
+  computed from the call's arguments rather than from disk.
+- When a run settles, a row names the files it touched, by comparing working
+  tree snapshots taken at the start and the end of the run.
+
+### Models and providers
+
+- Per-chat model and thinking-level switching, including turning reasoning off.
+  Levels are validated against the current model before being sent, because pi
+  accepts any level and silently falls back to `off`.
+- A model that no longer resolves falls back to the default rather than letting
+  the child exit at startup with nothing on screen to explain it.
+- OpenAI-compatible providers can be added, edited and removed from the UI, with
+  a connection test that distinguishes a wrong URL from a wrong key. Removal is
+  refused while any project, PiG's own default or pi's settings still reference
+  the provider.
+
+### Permissions and trust
+
+- A bundled Pi extension is the enforcement point: pi itself does not ask before
+  running a tool. Ask / Auto / Deny from the composer, per-tool and per-pattern
+  rules, decisions scoped to one call, the session, or the project.
+- Project trust is resolved before spawning and written back to pi's own
+  `trust.json`, so a decision made in either application is honoured by both.
+
+### Finding things
+
+- Transcript search over the whole conversation, not just the rendered window,
+  with every match highlighted and the current one drawn differently.
+- Sidebar filtering, `@` file references, and slash commands classified against
+  the project's own registry — pi forwards an unknown `/command` to the model as
+  literal text, which is the one failure that is silently wrong.
+
+### Reporting
+
+- Token usage per chat and per project, and an aggregate across every session on
+  disk, with cache reads counted apart from fresh input.
+- Desktop notification when a run finishes while it is not being watched.
+- A read-only phone bridge, reached by QR code, binding loopback until a second
+  explicit consent exposes it to the network.
+
+### Infrastructure
+
+- `pi --version` is checked at startup and reported when it differs from the
+  release PiG was measured against.
+- `scripts/check.sh` runs formatting, clippy with no lint excused, the test
+  suites, the live-`pi` integration tests and the UI self-test as one gate.
+- Flatpak and Arch packaging, with AppStream metadata and screenshots rendered
+  from the real widget tree.
+
+## 0.1.0 — 2026-12-01
+
+Initial development release.

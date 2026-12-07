@@ -1,6 +1,6 @@
 # Maintainer: Radim <radim91>
 pkgname=pig
-pkgver=0.1.0
+pkgver=1.0.0
 pkgrel=1
 pkgdesc="Native GNOME/GTK front end for the Pi coding agent"
 arch=('x86_64' 'aarch64')

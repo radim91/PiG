@@ -914,6 +914,11 @@ impl MainWindow {
         self.content.set_child(Some(&placeholder()));
     }
 
+    /// Show the empty state for a registry with nothing in it.
+    pub fn show_welcome(&self) {
+        self.content.set_child(Some(&placeholder_for(false)));
+    }
+
     /// Show a spinner while a project's child spawns and handshakes.
     pub fn show_connecting(&self, project_name: &str) {
         let spinner = adw::Spinner::new();
@@ -938,6 +943,25 @@ impl MainWindow {
 }
 
 fn placeholder() -> adw::StatusPage {
+    placeholder_for(true)
+}
+
+/// The empty state, worded for the situation it is actually in.
+///
+/// With no project registered there is nothing to choose in the sidebar, and
+/// telling a first-time user to pick one from an empty list is the kind of
+/// instruction that reads as a bug. This is the first screen anyone meets.
+fn placeholder_for(has_projects: bool) -> adw::StatusPage {
+    if !has_projects {
+        return adw::StatusPage::builder()
+            .icon_name(crate::APP_ID)
+            .title("No Projects Yet")
+            .description(
+                "Add a project with + in the sidebar. A project is any directory \
+                 you want the agent to work in.",
+            )
+            .build();
+    }
     adw::StatusPage::builder()
         // The app's own icon, not `application-x-executable-symbolic`: that
         // is the generic cog GTK shows for a binary it knows nothing about,
