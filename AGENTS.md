@@ -1286,6 +1286,15 @@ during a run still ending it (`agent_settled { aborted: true }`, 0.05s later).
   separate `host-spawn` project — `flatpak-spawn` ships in every Flatpak runtime image,
   needs no extra dependency, and forwards stdio transparently across the extra process
   hop.
+- **The environment does not cross `flatpak-spawn`.** Measured: a variable
+  exported in the sandbox and read back with
+  `flatpak-spawn --host -- sh -c 'echo $VAR'` comes out empty, while
+  `flatpak-spawn --host --env=VAR=… --` works. `Command::env` therefore set
+  variables on `flatpak-spawn` itself and nowhere else, which silently dropped
+  `PIG_POLICY_FILE`: the bundled extension found no policy document, fell back
+  to asking, and the composer's approval mode appeared to do nothing in the
+  Flatpak build while working in the native one. `SpawnConfig::argv` now emits
+  the environment as `--env=` arguments ahead of the `--`.
 - Sandbox detection: check for `/.flatpak-info` (the standard detection file Flatpak
   creates inside the sandbox) once at startup, cached; prefix spawn calls with
   `flatpak-spawn --host --` only when it's present, so the same `pi-client` code runs

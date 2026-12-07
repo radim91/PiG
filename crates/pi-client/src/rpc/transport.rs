@@ -129,8 +129,24 @@ impl SpawnConfig {
     }
 
     /// Full argv, prefix included. First element is the program to exec.
+    ///
+    /// Inside a Flatpak the environment has to travel as `--env=` arguments to
+    /// `flatpak-spawn`, not as the child's environment. **Measured:** a
+    /// variable exported in the sandbox and read back with
+    /// `flatpak-spawn --host -- sh -c 'echo $VAR'` comes out empty — the
+    /// portal starts the host process with its own environment, and
+    /// `Command::env` only ever reached `flatpak-spawn` itself. That silently
+    /// dropped `PIG_POLICY_FILE`, so the permission extension found no policy
+    /// and fell back to asking: the approval mode in the composer appeared to
+    /// do nothing in the Flatpak build.
     pub fn argv(&self) -> Vec<String> {
         let mut argv = self.argv_prefix.clone();
+        if let Some(separator) = argv.iter().position(|a| a == "--") {
+            // Before the `--`, which is where flatpak-spawn's own options end.
+            for (i, (k, v)) in self.env.iter().enumerate() {
+                argv.insert(separator + i, format!("--env={k}={v}"));
+            }
+        }
         argv.push(self.binary.clone());
         argv.push("--mode".into());
         argv.push("rpc".into());
@@ -523,6 +539,44 @@ pub fn host_argv_prefix() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_spawn_carries_the_environment_as_arguments() {
+        // Measured: `flatpak-spawn --host` does not forward the caller's
+        // environment, so `Command::env` sets variables on flatpak-spawn and
+        // nowhere else. The child needs them as its own options.
+        let cfg = SpawnConfig::new("/tmp/project")
+            .with_argv_prefix(vec!["flatpak-spawn".into(), "--host".into(), "--".into()])
+            .with_env("PIG_POLICY_FILE", "/state/pig/policies/p1.json")
+            .with_env("OTHER", "x");
+        let argv = cfg.argv();
+
+        let separator = argv.iter().position(|a| a == "--").expect("separator");
+        let env_args: Vec<&String> = argv[..separator]
+            .iter()
+            .filter(|a| a.starts_with("--env="))
+            .collect();
+        assert_eq!(
+            env_args,
+            vec![
+                "--env=PIG_POLICY_FILE=/state/pig/policies/p1.json",
+                "--env=OTHER=x"
+            ]
+        );
+        // Order is preserved and nothing lands after the separator, where it
+        // would be read as an argument to `pi`.
+        assert_eq!(argv[separator + 1], "pi");
+        assert!(!argv[separator..].iter().any(|a| a.starts_with("--env=")));
+    }
+
+    #[test]
+    fn outside_a_sandbox_the_environment_stays_in_the_environment() {
+        // No prefix, so there is no `--` to insert before: the variables are
+        // set on the child directly, as they always were.
+        let cfg = SpawnConfig::new("/tmp/project").with_env("PIG_POLICY_FILE", "/x.json");
+        assert!(!cfg.argv().iter().any(|a| a.starts_with("--env=")));
+        assert_eq!(cfg.argv().first().unwrap(), "pi");
+    }
 
     #[test]
     fn argv_includes_mode_rpc_and_extensions() {
