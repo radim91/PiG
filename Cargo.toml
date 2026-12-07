@@ -8,6 +8,7 @@ edition = "2021"
 rust-version = "1.82"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/radim91/PiG"
+authors = ["Radim (radim91) <https://github.com/radim91>"]
 
 [workspace.dependencies]
 anyhow = "1"

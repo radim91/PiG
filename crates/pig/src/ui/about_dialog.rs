@@ -12,7 +12,11 @@ use adw::prelude::*;
 use pi_client::project::version::{Support, TESTED};
 
 /// Author shown in the dialog and in the AppStream metadata.
-const DEVELOPER: &str = "Radim";
+///
+/// The handle, not just the given name: "Radim" names nobody findable, and
+/// the one thing a user who wants to report something or read the source
+/// needs is the account the repository lives under.
+const DEVELOPER: &str = "Radim (radim91)";
 
 /// Build and present the About dialog.
 ///
@@ -25,8 +29,8 @@ pub fn present(parent: &impl IsA<gtk::Widget>, support: Option<&Support>) {
         .application_icon(crate::APP_ID)
         .version(env!("CARGO_PKG_VERSION"))
         .developer_name(DEVELOPER)
-        .developers(vec![DEVELOPER.to_string()])
-        .copyright(format!("© 2026 {DEVELOPER}"))
+        .developers(vec![format!("{DEVELOPER} https://github.com/radim91")])
+        .copyright("© 2026 Radim (radim91)")
         .license_type(gtk::License::Gpl30)
         .website("https://github.com/radim91/PiG")
         .issue_url("https://github.com/radim91/PiG/issues")

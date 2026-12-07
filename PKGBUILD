@@ -1,4 +1,4 @@
-# Maintainer: Radim <radim91>
+# Maintainer: Radim (radim91) <https://github.com/radim91>
 pkgname=pig
 pkgver=1.0.0
 pkgrel=1

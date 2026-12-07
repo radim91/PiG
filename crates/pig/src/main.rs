@@ -4581,11 +4581,28 @@ fn capture(ui: &Ui, path: &std::path::Path) {
         return;
     }
 
-    let paintable = gtk::WidgetPaintable::new(Some(widget));
-    let snapshot = gtk::Snapshot::new();
-    paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
-    let Some(node) = snapshot.to_node() else {
-        eprintln!("SELFTEST: screenshot produced no render node");
+    // Retried: a snapshot taken between frames yields no render node at all,
+    // and the file is then silently left as whatever the previous run wrote —
+    // a stale screenshot is worse than a missing one, because nothing says so.
+    let mut node = None;
+    for _ in 0..20 {
+        let paintable = gtk::WidgetPaintable::new(Some(widget));
+        let snapshot = gtk::Snapshot::new();
+        paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
+        node = snapshot.to_node();
+        if node.is_some() {
+            break;
+        }
+        // A real frame has to be allowed through; iterating the context
+        // without yielding spins without ever producing one.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        while glib::MainContext::default().iteration(false) {}
+    }
+    let Some(node) = node else {
+        eprintln!(
+            "SELFTEST: screenshot {} produced no render node",
+            path.display()
+        );
         return;
     };
     let Some(renderer) = widget.native().and_then(|n| n.renderer()) else {
@@ -4750,7 +4767,16 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             // About, which is where the pi version is reported now that it
             // is not a toast.
             app.activate_action("about", None);
-            for _ in 0..25 {
+            // Waited for rather than counted out: a dialog that has not been
+            // mapped yet captures as the window behind it, which looks like
+            // the screenshot simply failed to open it.
+            for _ in 0..100 {
+                tick().await;
+                if ui.window.window.visible_dialog().is_some() {
+                    break;
+                }
+            }
+            for _ in 0..15 {
                 tick().await;
             }
             capture(&ui, &dir.join("05-about.png"));
