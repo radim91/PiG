@@ -59,4 +59,8 @@ package() {
             "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/dev.radim91.PiG.png"
     done
     install -Dm0644 "README.md" "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm0644 "CHANGELOG.md" "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
+    # Required by the declared licence, and by Arch packaging policy for any
+    # licence that is not one of the common ones already in /usr/share/licenses.
+    install -Dm0644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }
