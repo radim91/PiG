@@ -725,6 +725,14 @@ impl MainWindow {
     }
 
     /// Title shown above the chat area.
+    /// Title and subtitle currently shown, for the self-test.
+    pub fn content_title_pair(&self) -> (String, String) {
+        (
+            self.content_title.title().to_string(),
+            self.content_title.subtitle().to_string(),
+        )
+    }
+
     pub fn set_content_title(&self, title: &str, subtitle: &str) {
         self.content_title.set_title(title);
         self.content_title.set_subtitle(subtitle);

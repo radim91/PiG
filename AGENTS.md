@@ -409,6 +409,22 @@ last_chat_id = "..."
 sidebar_scroll = 0
 ```
 
+### The header names where you are
+
+`(title, subtitle)` is `(chat, project)` when a chat is open, `(project, "No
+chat open")` when one is selected but not read, and `("PiG", "")` with no
+project — one rule, in `header_title`, so every state has an answer.
+
+It is dynamic rather than a static "PiG" because that is the GNOME pattern for
+a two-pane browser: the header names the selected item, as Fractal names the
+room and Geary the conversation. A static title would waste the one piece of
+chrome that can say where you are.
+
+The rule exists because the title was written only where a chat was *opened*.
+Leaving one — selecting another project, starting a new chat, closing the last
+— left the previous chat's name in the header, naming something that was not on
+screen and was in another project.
+
 ### Details panel
 
 Ordered Usage, MCP, View, bridge, Git. Usage is what gets read in passing while

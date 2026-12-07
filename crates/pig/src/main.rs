@@ -179,6 +179,18 @@ struct ProjectEntry {
 }
 
 impl Ui {
+    /// Repaint the content header for the current project and chat.
+    fn refresh_title(&self, chat: Option<&str>) {
+        let project = self
+            .current
+            .borrow()
+            .clone()
+            .and_then(|id| self.project(&id))
+            .map(|p| p.name);
+        let (title, subtitle) = header_title(project.as_deref(), chat);
+        self.window.set_content_title(&title, &subtitle);
+    }
+
     fn project(&self, id: &str) -> Option<ProjectEntry> {
         self.projects.borrow().iter().find(|p| p.id == id).cloned()
     }
@@ -882,7 +894,7 @@ impl Ui {
                     *session.session_path.borrow_mut() = None;
                 }
                 self.remember_chat(project_id, None);
-                self.window.set_content_title("No Chat Selected", "");
+                self.refresh_title(None);
                 self.window.show_placeholder();
             }
         }
@@ -1212,10 +1224,10 @@ impl Ui {
                 };
                 session.load(kept);
                 session.view.set_input(&text);
-                self.window.set_content_title("Forked Chat", "");
+                self.refresh_title(Some("Forked chat"));
             }
             // Clone: the branch carries over unchanged.
-            None => self.window.set_content_title("Cloned Chat", ""),
+            None => self.refresh_title(Some("Cloned chat")),
         }
 
         // Clear the remembered path: this is a different session now, and Pi
@@ -1421,6 +1433,11 @@ impl Ui {
 
         self.window.clear_banner();
         *self.current.borrow_mut() = Some(project.id.clone());
+
+        // Opening a project deliberately opens no chat, so the header names
+        // the project. Without this it kept the last chat's name — a chat in
+        // another project, not on screen, possibly not even running.
+        self.refresh_title(None);
 
         // The picker holds one project's models; drop the previous
         // project's rather than briefly showing its model as this one's.
@@ -2111,7 +2128,7 @@ impl Ui {
             }
         }
 
-        self.window.set_content_title(&entry.title, &entry.subtitle);
+        self.refresh_title(Some(&entry.title));
         self.show_chat(project_id);
         self.restore_chat_scroll(project_id, &entry.session_id);
         self.remember_chat(project_id, Some(&entry.session_id));
@@ -3754,6 +3771,27 @@ const STALE_SWITCH: std::time::Duration = std::time::Duration::from_secs(10);
 
 const APP_ID: &str = "dev.radim91.PiG";
 
+/// What the content header shows.
+///
+/// `(title, subtitle)`: the chat being read, with the project underneath it
+/// for context — the GNOME pattern for a two-pane browser, where the header
+/// names the selected item rather than the application (Fractal names the
+/// room, Geary the conversation). A static "PiG" would waste the one piece of
+/// chrome that can say where you are.
+///
+/// Every state has an answer here, which is the point: the title used to be
+/// written only when a chat was *opened*, so leaving the chat — selecting
+/// another project, starting a new chat, closing the last one — left the
+/// previous chat's name in the header, naming something that was no longer on
+/// screen and in another project at that.
+fn header_title(project: Option<&str>, chat: Option<&str>) -> (String, String) {
+    match (project, chat) {
+        (Some(project), Some(chat)) => (chat.to_string(), project.to_string()),
+        (Some(project), None) => (project.to_string(), "No chat open".to_string()),
+        (None, _) => ("PiG".to_string(), String::new()),
+    }
+}
+
 /// The active branch of a session file, as messages.
 ///
 /// Only the path to the leaf: abandoned branches live in the file but are not
@@ -4268,7 +4306,7 @@ fn activate(
                 *session.session_path.borrow_mut() = None;
             }
             ui.remember_chat(&project_id, None);
-            ui.window.set_content_title("New Chat", "");
+            ui.refresh_title(Some("New chat"));
             ui.show_chat(&project_id);
         }
     ));
@@ -4780,6 +4818,15 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     eprintln!("SELFTEST: bigchat reopen={:?}", again.elapsed());
                 }
             }
+        }
+
+        {
+            // The header after a project is selected but no chat opened:
+            // this is where a previous chat's name used to survive.
+            eprintln!(
+                "SELFTEST: title after project = {:?}",
+                ui.window.content_title_pair()
+            );
         }
 
         {
@@ -7251,7 +7298,7 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             if let pi_client::rpc::Event::SessionInfoChanged { name } = &*event {
                 if ui.is_current(&project_id) {
                     if let Some(name) = name {
-                        ui.window.set_content_title(name, "");
+                        ui.refresh_title(Some(name));
                     }
                     if let Some(project) = ui.project(&project_id) {
                         ui.open_project(&project);
@@ -7906,5 +7953,40 @@ mod queued_tests {
         assert!(queued_texts(&serde_json::json!({})).is_empty());
         assert!(queued_texts(&serde_json::json!({"steering": []})).is_empty());
         assert!(queued_texts(&serde_json::json!({"followUp": ["  "]})).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_header_names_the_chat_with_the_project_under_it() {
+        assert_eq!(
+            header_title(Some("PiG"), Some("Render loop stutters")),
+            ("Render loop stutters".into(), "PiG".into())
+        );
+    }
+
+    #[test]
+    fn a_project_with_no_chat_open_names_itself() {
+        // The bug this exists for: the title was written only when a chat was
+        // opened, so selecting another project left the previous chat's name
+        // in the header — naming something that was neither on screen nor in
+        // this project.
+        assert_eq!(
+            header_title(Some("aurora"), None),
+            ("aurora".into(), "No chat open".into())
+        );
+    }
+
+    #[test]
+    fn with_no_project_the_header_falls_back_to_the_application() {
+        assert_eq!(header_title(None, None), ("PiG".into(), String::new()));
+        // A stale chat name cannot survive losing the project either.
+        assert_eq!(
+            header_title(None, Some("whatever")),
+            ("PiG".into(), String::new())
+        );
     }
 }
