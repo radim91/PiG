@@ -160,10 +160,7 @@ fn render_tool_call(out: &mut String, tc: &ToolCall) {
         ToolStatus::Error => "❌",
     };
 
-    out.push_str(&format!(
-        "### {} Tool: `{}`\n\n",
-        status_icon, tc.name
-    ));
+    out.push_str(&format!("### {} Tool: `{}`\n\n", status_icon, tc.name));
 
     // Arguments
     if !tc.arguments.is_empty() {
@@ -220,8 +217,10 @@ mod tests {
     #[test]
     fn renders_assistant_with_thinking() {
         let mut turn = Turn::new(Role::Assistant);
-        turn.blocks.push(Block::Thinking("Let me think...".to_string()));
-        turn.blocks.push(Block::Text("Here's the answer.".to_string()));
+        turn.blocks
+            .push(Block::Thinking("Let me think...".to_string()));
+        turn.blocks
+            .push(Block::Text("Here's the answer.".to_string()));
 
         let mut output = String::new();
         render_assistant_turn(&mut output, &turn);
@@ -250,7 +249,7 @@ mod tests {
         assert!(output.contains("### ✅ Tool: `bash`"));
         assert!(output.contains("```json"));
         assert!(output.contains("ls -la"));
-        assert!(output.contains("```") );
+        assert!(output.contains("```"));
         assert!(output.contains("total 0"));
         assert!(output.contains("*Duration: 150ms*"));
     }
@@ -281,7 +280,8 @@ mod tests {
     #[test]
     fn renders_errors() {
         let mut turn = Turn::new(Role::Assistant);
-        turn.blocks.push(Block::Text("Partial response".to_string()));
+        turn.blocks
+            .push(Block::Text("Partial response".to_string()));
         turn.error = Some("Connection timeout".to_string());
 
         let mut output = String::new();
@@ -329,7 +329,10 @@ mod tests {
         let mut output = String::new();
         render_user_turn(&mut output, &turn);
 
-        assert!(output.contains("*[Image: image/png"), "output was: {output}");
+        assert!(
+            output.contains("*[Image: image/png"),
+            "output was: {output}"
+        );
         assert!(output.contains("bytes base64)]*"), "output was: {output}");
     }
 
@@ -342,7 +345,9 @@ mod tests {
 
         // Add an assistant response
         let mut assistant_turn = Turn::new(Role::Assistant);
-        assistant_turn.blocks.push(Block::Text("2+2 equals 4.".to_string()));
+        assistant_turn
+            .blocks
+            .push(Block::Text("2+2 equals 4.".to_string()));
         // We can't directly push to conv.turns, so let's test render() with a constructed conversation
 
         // For integration testing, we'll use the load method
@@ -351,13 +356,15 @@ mod tests {
                 "role": "user",
                 "content": "What is 2+2?",
                 "timestamp": 1
-            })).unwrap(),
+            }))
+            .unwrap(),
             serde_json::from_value(serde_json::json!({
                 "role": "assistant",
                 "content": [{"type": "text", "text": "2+2 equals 4."}],
                 "stopReason": "stop",
                 "timestamp": 2
-            })).unwrap(),
+            }))
+            .unwrap(),
         ];
 
         let mut conv2 = Conversation::new();

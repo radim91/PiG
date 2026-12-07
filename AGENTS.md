@@ -477,6 +477,16 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   takes minutes. `PIG_SELFTEST_FAST=1` skips that round trip: the layout and widget
   checks need none of it, and the run drops from ~5 minutes to under 10 seconds. Use
   the full run only when the transcript itself is what is being verified.
+- `scripts/check.sh` is the gate: `cargo fmt --check`, `cargo clippy -D warnings -A
+  dead_code` (dead code is allowed because much of the codebase exists for the
+  self-test and unit tests, which clippy does not count as uses), `cargo test
+  --workspace`, the `live_pi` suite, and the self-test itself. The self-test is in
+  there rather than being an optional extra because every chat bug reported so far
+  was found by a human running it by hand; it is skipped with a message, never
+  silently, when there is no display and no `xvfb-run`. A panic inside a GLib future
+  does not unwind, so the script greps the output for one rather than trusting the
+  exit status. `.github/workflows/ci.yml` runs the same steps, with the self-test
+  informational since CI has no `pi` to connect to.
 - `pig` (GTK layer): no automated widget/rendering tests in v1 (GTK isn't built for that,
   and headless-display CI — `Xvfb`/`weston --headless` — is a real maintenance cost better
   deferred). Instead, keep `pig`'s own logic (e.g. "given this event-bus message, which
@@ -557,6 +567,19 @@ would otherwise leave the view somewhere the stored value no longer reaches.
 
   Note when profiling this: a debug build inflates session parsing roughly 5x (99ms vs
   18ms for a 4MB file), so figures taken from `cargo run` overstate the problem.
+
+  **Session summaries are cached, keyed by mtime and size** (`SummaryCache` in
+  `chat_list.rs`). The Recent section rescans *every* registered project, on the UI
+  thread, on every run start and every settle — measured at 139ms across eight real
+  projects in a release build, 93ms of it one project's 13 chats. Reusing the summary
+  of a file that has not changed takes that to 1.3ms; the self-test prints both
+  (`recent scan cold=… warm=…`). An appended file changes both mtime and size, so an
+  active chat is the one thing that is always re-read, which is correct.
+
+  Parsing the *open* chat's file stays on the UI thread deliberately: 18ms for 4MB
+  against the 133ms the widget rebuild costs at 120 turns, which cannot move off it
+  anyway. Moving the smaller half would buy a blank transcript between the click and
+  the content arriving.
 
   The sidebar carries a **Recent** section of the most recently touched chats across
   all projects, above the projects → chats drill-down so it is visible on both pages;

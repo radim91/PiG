@@ -9,6 +9,65 @@ use std::path::{Path, PathBuf};
 use pi_client::session::discovery::{SessionFile, SessionSummary};
 use pi_client::session::SessionIndex;
 
+/// Summaries of session files that have already been read.
+///
+/// Keyed by path, validated by mtime *and* size: a rewritten file of the same
+/// length that somehow kept its mtime is not something this has to survive,
+/// but a file appended to — which is what an active chat is — changes both.
+#[derive(Debug, Default)]
+pub struct SummaryCache {
+    entries: std::collections::HashMap<PathBuf, CachedEntry>,
+    /// How many summaries the last scan reused, for the self-test.
+    pub hits: usize,
+    /// How many it had to read.
+    pub misses: usize,
+}
+
+#[derive(Debug)]
+struct CachedEntry {
+    modified: Option<std::time::SystemTime>,
+    size_bytes: u64,
+    entry: ChatEntry,
+}
+
+impl SummaryCache {
+    fn get(&mut self, file: &SessionFile) -> Option<&ChatEntry> {
+        let cached = self.entries.get(&file.path)?;
+        if cached.modified != file.modified || cached.size_bytes != file.size_bytes {
+            self.misses += 1;
+            return None;
+        }
+        self.hits += 1;
+        Some(&cached.entry)
+    }
+
+    fn put(&mut self, file: &SessionFile, entry: &ChatEntry) {
+        self.misses += 1;
+        self.entries.insert(
+            file.path.clone(),
+            CachedEntry {
+                modified: file.modified,
+                size_bytes: file.size_bytes,
+                entry: entry.clone(),
+            },
+        );
+    }
+
+    /// Drop everything, e.g. when a file is known to have been rewritten in a
+    /// way the mtime cannot be trusted for.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// One row in a project's chat list.
 ///
 /// A session has two ids: the one in its file header and the one in its
@@ -107,6 +166,16 @@ impl ChatList {
         Self::scan_with_archive(sessions_root, project_path, &[])
     }
 
+    /// Scan through a cache shared across calls.
+    pub fn scan_with_cache(
+        cache: &mut SummaryCache,
+        sessions_root: &Path,
+        project_path: &Path,
+        archived: &[String],
+    ) -> std::io::Result<Self> {
+        Self::scan_cached(cache, sessions_root, project_path, archived)
+    }
+
     /// Scan, hiding the chats whose session id appears in `archived`.
     ///
     /// Matching accepts either id a chat is known by, because a file renamed
@@ -117,15 +186,47 @@ impl ChatList {
         project_path: &Path,
         archived: &[String],
     ) -> std::io::Result<Self> {
+        Self::scan_cached(
+            &mut SummaryCache::default(),
+            sessions_root,
+            project_path,
+            archived,
+        )
+    }
+
+    /// Scan, reusing summaries of files that have not changed.
+    fn scan_cached(
+        cache: &mut SummaryCache,
+        sessions_root: &Path,
+        project_path: &Path,
+        archived: &[String],
+    ) -> std::io::Result<Self> {
         let index = SessionIndex::scan(sessions_root, project_path)?;
 
         let mut entries = Vec::new();
         let mut archived_entries = Vec::new();
         let mut unreadable = Vec::new();
         for file in &index.files {
+            // Parsing a session file costs proportionally to its size: 93ms
+            // for this project's 13 chats, measured in a release build, and
+            // the Recent section rescans *every* project — 139ms on the UI
+            // thread, on every run start and every run that settles. A file
+            // whose mtime and size are unchanged cannot have a different
+            // summary, so it is read once.
+            if let Some(entry) = cache.get(file) {
+                let mut entry = entry.clone();
+                entry.archived = archived.iter().any(|id| entry.matches(id));
+                if entry.archived {
+                    archived_entries.push(entry);
+                } else {
+                    entries.push(entry);
+                }
+                continue;
+            }
             match file.read_summary() {
                 Ok(summary) => {
                     let mut entry = ChatEntry::from_summary(summary, file.session_id.clone());
+                    cache.put(file, &entry);
                     entry.archived = archived.iter().any(|id| entry.matches(id));
                     if entry.archived {
                         archived_entries.push(entry);
@@ -216,6 +317,70 @@ mod tests {
         let list = ChatList::scan(tmp.path(), Path::new("/no/such")).unwrap();
         assert!(list.is_empty());
         assert!(list.unreadable.is_empty());
+    }
+
+    #[test]
+    fn a_cached_summary_is_reused_until_the_file_changes() {
+        // Parsing dominates the scan (93ms for this project's 13 chats,
+        // release build), and the Recent section rescans every project on
+        // every run start and settle. A file that has not changed must not be
+        // read again — and one that has must not be served from the cache.
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Path::new(PROJECT);
+        write(
+            tmp.path(),
+            p,
+            "2026-01-01T00-00-00-000Z_sess.jsonl",
+            &session_body(Some("first"), "hello"),
+        );
+
+        let mut cache = SummaryCache::default();
+        let first = ChatList::scan_with_cache(&mut cache, tmp.path(), p, &[]).unwrap();
+        assert_eq!(cache.misses, 1, "the first scan must read the file");
+        assert_eq!(cache.hits, 0);
+        assert_eq!(first.entries[0].title, "first");
+
+        let again = ChatList::scan_with_cache(&mut cache, tmp.path(), p, &[]).unwrap();
+        assert_eq!(cache.hits, 1, "an unchanged file must be reused");
+        assert_eq!(again.entries, first.entries);
+
+        // Rewritten: size and mtime both move, so the summary is read again
+        // and the new name shows.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        write(
+            tmp.path(),
+            p,
+            "2026-01-01T00-00-00-000Z_sess.jsonl",
+            &session_body(Some("renamed later"), "hello"),
+        );
+        let fresh = ChatList::scan_with_cache(&mut cache, tmp.path(), p, &[]).unwrap();
+        assert_eq!(fresh.entries[0].title, "renamed later");
+        assert_eq!(cache.hits, 1, "a changed file must not be served stale");
+    }
+
+    #[test]
+    fn an_archived_chat_is_still_hidden_when_its_summary_is_cached() {
+        // The archive flag is not part of the summary: it comes from
+        // `projects.toml` and can change between two scans of the same file.
+        let tmp = tempfile::tempdir().unwrap();
+        let p = Path::new(PROJECT);
+        write(
+            tmp.path(),
+            p,
+            "2026-01-01T00-00-00-000Z_sess.jsonl",
+            &session_body(None, "hello"),
+        );
+
+        let mut cache = SummaryCache::default();
+        let listed = ChatList::scan_with_cache(&mut cache, tmp.path(), p, &[]).unwrap();
+        assert_eq!(listed.entries.len(), 1);
+        assert!(listed.archived.is_empty());
+
+        let hidden =
+            ChatList::scan_with_cache(&mut cache, tmp.path(), p, &["sess".to_string()]).unwrap();
+        assert!(cache.hits > 0, "the summary must have come from the cache");
+        assert!(hidden.entries.is_empty());
+        assert_eq!(hidden.archived.len(), 1);
     }
 
     #[test]

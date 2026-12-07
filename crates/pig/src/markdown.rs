@@ -65,7 +65,7 @@ pub fn parse(text: &str) -> Vec<MdBlock> {
     let mut in_code = false;
     let mut in_quote = false;
     let mut in_item = false;
-    
+
     // Table state
     let mut in_table = false;
     let mut in_table_head = false;
@@ -633,7 +633,11 @@ mod tests {
         let blocks = parse(markdown);
 
         // The whole document is one table; nothing may leak out after it.
-        assert_eq!(blocks.len(), 1, "no block may follow the table: {blocks:#?}");
+        assert_eq!(
+            blocks.len(),
+            1,
+            "no block may follow the table: {blocks:#?}"
+        );
 
         match &blocks[0] {
             MdBlock::Table { header, rows } => {

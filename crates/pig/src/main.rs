@@ -75,6 +75,14 @@ struct Ui {
     current: Rc<RefCell<Option<String>>>,
     /// Chats of the project currently drilled into.
     chats: Rc<RefCell<chat_list::ChatList>>,
+    /// Session-file summaries already read, reused across scans.
+    ///
+    /// Measured in a release build: scanning this project's 13 chats costs
+    /// 93ms, and the Recent section rescans every registered project — 139ms
+    /// on the UI thread, repeated on every run start, every settle, every
+    /// detach and every project switch. Only files whose mtime or size
+    /// changed are re-read.
+    chat_cache: Rc<RefCell<chat_list::SummaryCache>>,
     /// Where Pi keeps its sessions. PiG only ever reads this.
     sessions_root: Rc<std::path::PathBuf>,
     paths: Rc<Paths>,
@@ -1296,10 +1304,14 @@ impl Ui {
             .iter()
             .map(|p| {
                 let archived = self.archived_ids(&p.id);
-                let entries =
-                    chat_list::ChatList::scan_with_archive(&self.sessions_root, &p.path, &archived)
-                        .map(|l| l.entries)
-                        .unwrap_or_default();
+                let entries = chat_list::ChatList::scan_with_cache(
+                    &mut self.chat_cache.borrow_mut(),
+                    &self.sessions_root,
+                    &p.path,
+                    &archived,
+                )
+                .map(|l| l.entries)
+                .unwrap_or_default();
                 (p.id.clone(), p.name.clone(), entries)
             })
             .collect();
@@ -1457,8 +1469,16 @@ impl Ui {
 
     fn open_project(&self, project: &ProjectEntry) {
         let archived = self.archived_ids(&project.id);
-        match chat_list::ChatList::scan_with_archive(&self.sessions_root, &project.path, &archived)
-        {
+        // Scanned into a local first: the body below calls `refresh_recent`,
+        // which takes the same cache, and a borrow held across the match
+        // would panic.
+        let scanned = chat_list::ChatList::scan_with_cache(
+            &mut self.chat_cache.borrow_mut(),
+            &self.sessions_root,
+            &project.path,
+            &archived,
+        );
+        match scanned {
             Ok(list) => {
                 for (path, error) in &list.unreadable {
                     // A chat we cannot read is a real failure, not an empty list.
@@ -3839,6 +3859,7 @@ fn activate(
         projects: Rc::new(RefCell::new(projects)),
         current: Rc::new(RefCell::new(None)),
         chats: Rc::new(RefCell::new(chat_list::ChatList::default())),
+        chat_cache: Rc::new(RefCell::new(Default::default())),
         sessions_root: Rc::new(sessions_root),
         paths: Rc::new(paths.clone()),
         permission_default: config.defaults.permission_policy.as_str().into(),
@@ -4540,6 +4561,26 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 gtk::glib::MainContext::default().iteration(false);
             }
             eprintln!("SELFTEST: controls {}", session.view.control_positions());
+            {
+                // The Recent section rescans every registered project, on
+                // the UI thread, every time a run starts or settles. Measured
+                // at 139ms uncached across eight real projects, which is a
+                // stall the user meets repeatedly during a single reply.
+                let cold = std::time::Instant::now();
+                ui.chat_cache.borrow_mut().clear();
+                ui.refresh_recent();
+                let cold = cold.elapsed();
+                let warm = std::time::Instant::now();
+                ui.refresh_recent();
+                let warm = warm.elapsed();
+                let (hits, misses) = {
+                    let cache = ui.chat_cache.borrow();
+                    (cache.hits, cache.misses)
+                };
+                eprintln!(
+                    "SELFTEST: recent scan cold={cold:?} warm={warm:?} hits={hits} misses={misses}"
+                );
+            }
             {
                 use pi_client::bridge::addr::Exposure;
                 // The bridge end to end, through the real UI path.

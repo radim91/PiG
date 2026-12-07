@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # GTK4 and libadwaita are linked against the system libraries, as the
+      # Arch package does; there is no vendored copy to fall back on.
+      - name: Install GTK4 and libadwaita
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev xvfb
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings -A dead_code
+
+      - name: Tests
+        run: cargo test --workspace
+
+      # `pi` is not installed here, so `live_pi` skips itself rather than
+      # failing. Running it anyway keeps the skip honest: a test that stopped
+      # compiling would otherwise go unnoticed until someone ran it locally.
+      - name: Integration tests against a real pi (skipped without it)
+        run: cargo test -p pi-client --test live_pi -- --test-threads=1
+
+      # The self-test drives the real widgets. It needs a display and a `pi`
+      # to connect to; without one it reports the failure rather than
+      # pretending to pass, so it is informational here and authoritative when
+      # run locally through `scripts/check.sh`.
+      - name: Self-test (informational)
+        continue-on-error: true
+        run: xvfb-run -a env PIG_SELFTEST=1 PIG_SELFTEST_FAST=1 cargo run --release -p pig
