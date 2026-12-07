@@ -173,12 +173,19 @@ impl Ui {
     fn set_bridge_running(&self, on: bool, runtime: &RuntimeHandle) {
         if !on {
             let mut bridge = self.bridge.borrow_mut();
-            if let Some(running) = bridge.running.take() {
-                runtime.handle().block_on(running.stop());
-            }
+            let running = bridge.running.take();
             bridge.mirror = None;
             bridge.ui = ui::bridge_panel::BridgeUi::Off;
             drop(bridge);
+            // Shut down on the runtime, not here: `stop` awaits the accept
+            // loop releasing the listener, and awaiting that on the GTK
+            // thread blocks the main context — measured as an `EnterError`
+            // abort in one self-test run out of three, and as a frozen window
+            // for as long as it takes otherwise. Nothing is waiting for the
+            // port now, so the result is not needed back here.
+            if let Some(running) = running {
+                runtime.handle().spawn(running.stop());
+            }
             self.refresh_bridge_panel();
             return;
         }
@@ -190,48 +197,63 @@ impl Ui {
     fn start_bridge(&self, exposure: pi_client::bridge::addr::Exposure, runtime: &RuntimeHandle) {
         use pi_client::bridge::{addr, server, state::Mirror};
 
-        // Replacing a running bridge: the old socket has to go before the
-        // new one can take the port.
-        // Awaited, not just signalled: the replacement binds the same port
-        // and would otherwise race the old listener's release.
+        // Replacing a running bridge: the old socket has to go before the new
+        // one can take the port. Awaited, not just signalled — the
+        // replacement binds the same port and would otherwise race the old
+        // listener's release.
+        //
+        // Both steps run on the runtime and report back over a channel. Doing
+        // them with `block_on` here stalls the GLib main context: binding is
+        // fast, but `stop` waits on another task, and a main-context future
+        // that blocks on one aborts with `EnterError`.
         let previous = self.bridge.borrow_mut().running.take();
-        if let Some(previous) = previous {
-            runtime.handle().block_on(previous.stop());
-        }
-
         let mirror = std::sync::Arc::new(Mirror::new());
-        let started =
-            runtime
-                .handle()
-                .block_on(server::start(exposure, addr::DEFAULT_PORT, mirror.clone()));
 
-        let mut bridge = self.bridge.borrow_mut();
-        match started {
-            Ok(running) => {
-                let url = addr::local_address()
-                    .filter(|_| exposure == addr::Exposure::Lan)
-                    .map(|host| addr::phone_url(host, running.addr.port(), running.token()));
-                bridge.ui = ui::bridge_panel::BridgeUi::On {
-                    exposure,
-                    url,
-                    port: running.addr.port(),
-                };
-                bridge.running = Some(running);
-                bridge.mirror = Some(mirror);
+        let (tx, rx) = async_channel::bounded(1);
+        let serving = mirror.clone();
+        runtime.handle().spawn(async move {
+            if let Some(previous) = previous {
+                previous.stop().await;
             }
-            Err(e) => {
-                // A taken port is the common case and the message says which,
-                // rather than leaving the switch off with no explanation.
-                tracing::error!(error = %e, "bridge failed to start");
-                bridge.ui = ui::bridge_panel::BridgeUi::Failed(format!(
-                    "Could not listen on port {}: {e}",
-                    addr::DEFAULT_PORT
-                ));
-                bridge.mirror = None;
+            let started = server::start(exposure, addr::DEFAULT_PORT, serving).await;
+            let _ = tx.send(started).await;
+        });
+
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let Ok(started) = rx.recv().await else {
+                // The task was dropped with the runtime: shutting down.
+                return;
+            };
+            let mut bridge = ui.bridge.borrow_mut();
+            match started {
+                Ok(running) => {
+                    let url = addr::local_address()
+                        .filter(|_| exposure == addr::Exposure::Lan)
+                        .map(|host| addr::phone_url(host, running.addr.port(), running.token()));
+                    bridge.ui = ui::bridge_panel::BridgeUi::On {
+                        exposure,
+                        url,
+                        port: running.addr.port(),
+                    };
+                    bridge.running = Some(running);
+                    bridge.mirror = Some(mirror);
+                }
+                Err(e) => {
+                    // A taken port is the common case and the message says
+                    // which, rather than leaving the switch off with no
+                    // explanation.
+                    tracing::error!(error = %e, "bridge failed to start");
+                    bridge.ui = ui::bridge_panel::BridgeUi::Failed(format!(
+                        "Could not listen on port {}: {e}",
+                        addr::DEFAULT_PORT
+                    ));
+                    bridge.mirror = None;
+                }
             }
-        }
-        drop(bridge);
-        self.refresh_bridge_panel();
+            drop(bridge);
+            ui.refresh_bridge_panel();
+        });
     }
 
     /// Aggregate usage across every session on disk and show it.
@@ -4523,8 +4545,13 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 // The bridge end to end, through the real UI path.
                 let runtime = ui.runtime.clone();
                 ui.set_bridge_running(true, &runtime);
-                for _ in 0..5 {
+                // Binding happens on the runtime now, so the panel settles a
+                // few iterations later rather than before the call returns.
+                for _ in 0..200 {
                     tick().await;
+                    if !matches!(ui.bridge.borrow().ui, ui::bridge_panel::BridgeUi::Off) {
+                        break;
+                    }
                 }
                 let (loop_ok, port) = match &ui.bridge.borrow().ui {
                     ui::bridge_panel::BridgeUi::On {
@@ -5295,8 +5322,15 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 // Exposing it must produce a QR URL with the token in the
                 // fragment, and a panel line that does not show the token.
                 ui.start_bridge(Exposure::Lan, &runtime);
-                for _ in 0..5 {
+                for _ in 0..200 {
                     tick().await;
+                    let exposed = matches!(
+                        &ui.bridge.borrow().ui,
+                        ui::bridge_panel::BridgeUi::On { exposure, .. } if *exposure == Exposure::Lan
+                    );
+                    if exposed {
+                        break;
+                    }
                 }
                 if let ui::bridge_panel::BridgeUi::On { url: Some(url), .. } =
                     &ui.bridge.borrow().ui
