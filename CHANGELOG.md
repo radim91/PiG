@@ -73,8 +73,9 @@ Pi sessions; nothing about the agent is reimplemented.
 
 ### Infrastructure
 
-- `pi --version` is checked at startup and reported when it differs from the
-  release PiG was measured against.
+- `pi --version` is checked at startup and reported in the About dialog, which
+  also carries the version, author, licence and a copyable debug block.
+  Measured against pi 1.8.0.
 - `scripts/check.sh` runs formatting, clippy with no lint excused, the test
   suites, the live-`pi` integration tests and the UI self-test as one gate.
 - Flatpak and Arch packaging, with AppStream metadata and screenshots rendered

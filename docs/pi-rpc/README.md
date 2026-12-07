@@ -3,7 +3,7 @@
 Snapshot of upstream Pi documentation, copied verbatim from the globally installed
 `@earendil-works/pi-coding-agent` npm package.
 
-- Vendored from version: **1.6.1**
+- Vendored from version: **1.8.0**
 - Source path: `docs/` inside the installed package
   (e.g. `~/.local/lib/node_modules/@earendil-works/pi-coding-agent/docs/`)
 

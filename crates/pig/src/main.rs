@@ -135,6 +135,12 @@ struct Ui {
     /// Read-only by construction: `Mirror` has no command channel, so the
     /// phone can watch and nothing else.
     bridge: Rc<RefCell<BridgeState>>,
+    /// What `pi --version` reported, once the check has answered.
+    ///
+    /// `None` while it is still in flight: it spawns a process, and About
+    /// opened in the first moments after launch must not claim pi is missing
+    /// merely because nothing has answered yet.
+    pi_support: Rc<RefCell<Option<pi_client::project::version::Support>>>,
     /// Whether a finished run raises a desktop notification.
     notify_on_finish: Rc<bool>,
     /// Hide a chat from the sidebar once it has gone this long untouched.
@@ -3976,6 +3982,7 @@ fn activate(
         mcp_status: Rc::new(RefCell::new(Default::default())),
         commands: Rc::new(RefCell::new(Default::default())),
         project_files: Rc::new(RefCell::new(Default::default())),
+        pi_support: Rc::new(RefCell::new(None)),
         notify_on_finish: Rc::new(config.defaults.notify_on_finish),
         archive_after_days: Rc::new(config.defaults.archive_after_days),
         bridge: Rc::new(RefCell::new(BridgeState::default())),
@@ -4015,12 +4022,13 @@ fn activate(
             tracing::info!(?support, tested = %pi_client::project::version::TESTED, "pi version");
             if let Some(message) = support.message() {
                 tracing::warn!(message, "pi version differs from the tested one");
-                // Not while rendering the published screenshots: a toast
-                // about the author's machine is not part of the product.
-                if std::env::var_os("PIG_SELFTEST_SCREENSHOTS").is_none() {
-                    ui.window.present(&Presentation::Toast { message });
-                }
             }
+            // Kept for About rather than toasted. A toast fires on every
+            // launch whether or not anything is wrong with the run about to
+            // happen, and is gone seconds before it becomes useful — which is
+            // when chats start behaving oddly and the question "what am I
+            // running?" is finally asked.
+            *ui.pi_support.borrow_mut() = Some(support);
         });
     }
 
@@ -4388,6 +4396,17 @@ fn activate(
     ));
     app.add_action(&settings);
 
+    let about = gtk::gio::SimpleAction::new("about", None);
+    about.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| {
+            let support = ui.pi_support.borrow();
+            ui::about_dialog::present(&ui.window.window, support.as_ref());
+        }
+    ));
+    app.add_action(&about);
+
     let statistics = gtk::gio::SimpleAction::new("statistics", None);
     statistics.connect_activate(glib::clone!(
         #[strong]
@@ -4690,6 +4709,20 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 session.view.close_search(&session.conversation.borrow());
             }
 
+            // About, which is where the pi version is reported now that it
+            // is not a toast.
+            app.activate_action("about", None);
+            for _ in 0..25 {
+                tick().await;
+            }
+            capture(&ui, &dir.join("05-about.png"));
+            if let Some(dialog) = ui.window.window.visible_dialog() {
+                dialog.close();
+            }
+            for _ in 0..10 {
+                tick().await;
+            }
+
             // The chat list, which is the other half of the navigation.
             ui.window.sidebar_nav.pop();
             for _ in 0..25 {
@@ -4747,6 +4780,19 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     eprintln!("SELFTEST: bigchat reopen={:?}", again.elapsed());
                 }
             }
+        }
+
+        {
+            // About exists, is reachable as an action, and reports the agent
+            // version. The toast it replaced fired on every launch; this has
+            // to be openable instead, or the warning has nowhere to live.
+            let support = ui.pi_support.borrow().clone();
+            eprintln!(
+                "SELFTEST: about action={} pi={:?} detail={:?}",
+                app.list_actions().iter().any(|a| a == "about"),
+                support.as_ref().map(|s| s.is_noteworthy()),
+                ui::about_dialog::agent_detail(support.as_ref()),
+            );
         }
 
         // Model controls are populated asynchronously after connecting.

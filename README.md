@@ -46,10 +46,10 @@ in to; exposure changes remain terminal-only (see `docs/mcp-feasibility.md`).
 - GTK 4.12+, libadwaita 1.7+
 - `pi` on `PATH` (runtime dependency, not bundled)
 
-PiG is measured against a specific `pi` release — see `PiVersion::TESTED` in
-`crates/pi-client/src/project/version.rs`. A different one is not refused, but
-it is reported at startup: nearly every behaviour PiG relies on is observed
-rather than specified.
+PiG is measured against a specific `pi` release — **1.8.0**, see
+`version::TESTED` in `crates/pi-client/src/project/version.rs`. A different one
+is not refused, but it is reported in **About PiG**: nearly every behaviour PiG
+relies on is observed rather than specified.
 
 ## Build and run
 

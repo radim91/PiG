@@ -20,8 +20,8 @@ use std::io;
 /// transcript fixtures.
 pub const TESTED: Version = Version {
     major: 1,
-    minor: 6,
-    patch: 1,
+    minor: 8,
+    patch: 0,
 };
 
 /// The first release known to break something, when one is known.
@@ -46,7 +46,7 @@ impl std::fmt::Display for Version {
 impl Version {
     /// Parse `1.8.0`, tolerating a `v` prefix and trailing build metadata.
     ///
-    /// Measured: `pi --version` prints a bare `1.8.0` and nothing else. The
+    /// Measured: `pi --version` prints a bare version and nothing else. The
     /// tolerance is for a future that decorates it, not for a format in use.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
@@ -198,30 +198,29 @@ mod tests {
 
     #[test]
     fn the_tested_version_says_nothing() {
-        assert_eq!(classify("1.6.1"), Support::Tested);
-        assert!(!classify("1.6.1").is_noteworthy());
+        assert_eq!(classify("1.8.0"), Support::Tested);
+        assert!(!classify("1.8.0").is_noteworthy());
     }
 
     #[test]
     fn newer_older_and_major_bumps_are_distinguished() {
-        // The real case right now: 1.8.0 installed, 1.6.1 measured.
         assert_eq!(
-            classify("1.8.0"),
-            Support::Newer(Version::parse("1.8.0").unwrap())
+            classify("1.9.0"),
+            Support::Newer(Version::parse("1.9.0").unwrap())
         );
         assert_eq!(
-            classify("1.5.9"),
-            Support::TooOld(Version::parse("1.5.9").unwrap())
+            classify("1.6.1"),
+            Support::TooOld(Version::parse("1.6.1").unwrap())
         );
         assert_eq!(
             classify("2.0.0"),
             Support::Untested(Version::parse("2.0.0").unwrap())
         );
         // A patch below the tested one is still too old: the measurements
-        // were taken at 1.6.1, not at 1.6.x.
+        // were taken at one release, not at a series.
         assert_eq!(
-            classify("1.6.0"),
-            Support::TooOld(Version::parse("1.6.0").unwrap())
+            classify("1.7.9"),
+            Support::TooOld(Version::parse("1.7.9").unwrap())
         );
     }
 

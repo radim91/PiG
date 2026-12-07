@@ -1236,13 +1236,29 @@ AppStream screenshots are rendered from the widget tree by
 `scripts/screenshots.sh` against a throwaway HOME, so no real conversation is
 published. Tagging and publishing are deliberately not scripted.
 
-**Which `pi` was measured** is `version::TESTED` in `pi-client`. Checked once at
-startup through the same argv prefix a child gets (so inside Flatpak it asks the
-host's `pi`) and reported when it differs — not enforced, since a newer `pi`
-usually works and refusing to start would be worse than the risk. Unreadable
-output is `Unknown`, never treated as fine: that would make everything look
-verified when nothing was checked. Bump `TESTED` only together with re-vendored
-`docs/pi-rpc/` and re-captured fixtures.
+**Which `pi` was measured** is `version::TESTED` in `pi-client`, currently
+**1.8.0**. Checked once at startup through the same argv prefix a child gets (so
+inside Flatpak it asks the host's `pi`) and reported when it differs — not
+enforced, since a newer `pi` usually works and refusing to start would be worse
+than the risk. Unreadable output is `Unknown`, never treated as fine: that would
+make everything look verified when nothing was checked. Bump `TESTED` only
+together with re-vendored `docs/pi-rpc/` and re-verified behaviour.
+
+**It is reported in About, not as a toast** (`ui/about_dialog.rs`). A toast
+fired on every launch whether or not anything was wrong with the run about to
+happen, and was gone seconds before it became useful — which is when chats start
+behaving oddly and "what am I actually running?" is finally asked. About is
+where anyone looks for that, and it is also where the version, author, licence
+and a copyable debug block belong. A version worth warning about is put at the
+*top* of the Details page, since a warning under a paragraph of description is
+unread for the second time.
+
+Notes elsewhere in this document still say "measured against pi 1.6.1", which is
+where each measurement was first taken; they are not rewritten, because a date
+on evidence is part of the evidence. Re-verified against 1.8.0 when `TESTED` was
+bumped: the whole `live_pi` suite, `set_thinking_level` still answering
+`success: true` for a level it does not support (`"banana"`), and `new_session`
+during a run still ending it (`agent_settled { aborted: true }`, 0.05s later).
 
 ## Packaging
 
