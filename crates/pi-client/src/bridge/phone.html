@@ -26,9 +26,55 @@
   @keyframes pulse { 50% { opacity:.3 } }
   #title { font-weight:600; flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   main { padding:16px; display:flex; flex-direction:column; gap:12px; }
-  .msg { background:var(--card); border-radius:12px; padding:12px 14px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  .msg { background:var(--card); border-radius:12px; padding:12px 14px; overflow-wrap:anywhere; }
+  /* Only the user's text is verbatim; an assistant reply is markdown and is
+     rendered, so it must not also preserve the source's line breaks. */
+  .msg.user, .msg.plain { white-space:pre-wrap; }
   .msg.user { border-left:3px solid var(--accent); }
   .tool { color:var(--dim); font-size:14px; font-family:ui-monospace,monospace; }
+
+  /* Rendered markdown. Spacing is collapsed at the edges so a reply does not
+     start with a blank line inside its own card. */
+  .md > :first-child { margin-top:0; }
+  .md > :last-child { margin-bottom:0; }
+  .md p { margin:0 0 .75em; }
+  .md h1, .md h2, .md h3, .md h4 { margin:1em 0 .4em; line-height:1.25; }
+  .md h1 { font-size:1.35em; } .md h2 { font-size:1.2em; }
+  .md h3 { font-size:1.05em; } .md h4 { font-size:1em; }
+  .md ul, .md ol { margin:0 0 .75em; padding-left:1.4em; }
+  .md li { margin:.2em 0; }
+  .md li > p { margin:0; }
+  .md blockquote {
+    margin:0 0 .75em; padding:.1em 0 .1em .8em;
+    border-left:3px solid color-mix(in srgb, var(--fg) 25%, transparent);
+    color:var(--dim);
+  }
+  .md hr { border:0; border-top:1px solid color-mix(in srgb, var(--fg) 18%, transparent); margin:1em 0; }
+  .md a { color:var(--accent); }
+  .md code {
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:.9em;
+    background:color-mix(in srgb, var(--fg) 10%, transparent);
+    padding:.1em .35em; border-radius:4px;
+  }
+  /* A code block scrolls sideways rather than wrapping: wrapped code is
+     harder to read than code you have to push, and on a phone the lines are
+     long whatever is done. */
+  .md pre {
+    margin:0 0 .75em; padding:10px 12px; border-radius:8px; overflow-x:auto;
+    background:color-mix(in srgb, var(--fg) 8%, transparent);
+    -webkit-overflow-scrolling:touch;
+  }
+  .md pre code { background:none; padding:0; font-size:.85em; line-height:1.45; }
+  .md .lang {
+    display:block; font-size:.7em; letter-spacing:.06em; text-transform:uppercase;
+    color:var(--dim); margin-bottom:.4em;
+  }
+  .md table { border-collapse:collapse; margin:0 0 .75em; display:block; overflow-x:auto; }
+  .md th, .md td {
+    border:1px solid color-mix(in srgb, var(--fg) 18%, transparent);
+    padding:.3em .5em; text-align:left;
+  }
+  .md th { background:color-mix(in srgb, var(--fg) 8%, transparent); }
   .note { color:var(--dim); font-size:14px; text-align:center; padding:8px; }
   .note.warn { color:#e5a50a; }
 </style>
@@ -52,6 +98,159 @@ const title = document.getElementById('title');
 // shoulder-surfer does not capture it.
 if (token) history.replaceState(null, '', location.pathname);
 
+// ---------------------------------------------------------------------------
+// Markdown, rendered here rather than shipped from a CDN: the phone reaches
+// this page over the LAN with no internet guaranteed, and a bridge that
+// fetches a script from a third party tells that third party when and from
+// where the user reads their chats. The transcript used to be `textContent`
+// with `pre-wrap`, so every reply arrived as its own source: literal `###`,
+// `**bold**` and ``` fences down the screen.
+//
+// Everything is escaped **before** any markup is produced, and the only tags
+// ever emitted are the ones below — no `innerHTML` of model output reaches
+// the DOM unescaped.
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+}
+
+// Only http(s) and mailto survive. `javascript:` in a link is the one way a
+// model's output could execute something, so the scheme is checked rather
+// than sanitised.
+function safeUrl(url) {
+  return /^(https?:\/\/|mailto:)/i.test(url) ? url : null;
+}
+
+function inline(text) {
+  let out = escapeHtml(text);
+  // Code spans first, and their contents are parked while the rest is
+  // transformed: `**` inside a code span is two asterisks, not emphasis.
+  const spans = [];
+  out = out.replace(/(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)/g, (_, _ticks, code) => {
+    spans.push(code.trim());
+    return '\u0000' + (spans.length - 1) + '\u0000';
+  });
+
+  out = out
+    .replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (m, label, url) => {
+      const href = safeUrl(url);
+      return href ? `<a href="${href}" rel="noreferrer noopener">${label}</a>` : m;
+    })
+    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g,
+             (_, lead, url) => `${lead}<a href="${url}" rel="noreferrer noopener">${url}</a>`)
+    .replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>')
+    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^*\w])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    .replace(/(^|[^_\w])__([^_]+)__/g, '$1<strong>$2</strong>')
+    .replace(/(^|[^_\w])_([^_\n]+)_/g, '$1<em>$2</em>')
+    .replace(/~~([^~]+)~~/g, '<del>$1</del>');
+
+  return out.replace(/\u0000(\d+)\u0000/g, (_, i) => `<code>${spans[i]}</code>`);
+}
+
+function renderMarkdown(src) {
+  const lines = String(src).replace(/\r\n?/g, '\n').split('\n');
+  let html = '';
+  let i = 0;
+
+  // A fence that never closes is the normal state of a streaming reply, so an
+  // unterminated block renders as a block rather than as nothing.
+  const fence = /^\s*(```+|~~~+)\s*([A-Za-z0-9_+#.-]*)\s*$/;
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    const f = line.match(fence);
+    if (f) {
+      const marker = f[1][0];
+      const lang = f[2];
+      const body = [];
+      i++;
+      while (i < lines.length && !new RegExp('^\\s*' + marker + '{3,}\\s*$').test(lines[i])) {
+        body.push(lines[i]);
+        i++;
+      }
+      i++; // closing fence, if there was one
+      html += '<pre>' + (lang ? `<span class="lang">${escapeHtml(lang)}</span>` : '')
+            + '<code>' + escapeHtml(body.join('\n')) + '</code></pre>';
+      continue;
+    }
+
+    if (/^\s*$/.test(line)) { i++; continue; }
+
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      const level = Math.min(heading[1].length, 4);
+      html += `<h${level}>${inline(heading[2].trim())}</h${level}>`;
+      i++;
+      continue;
+    }
+
+    if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line)) { html += '<hr>'; i++; continue; }
+
+    // A table needs its separator row to be a table at all; without it the
+    // pipes are ordinary text and stay that way.
+    if (/\|/.test(line) && i + 1 < lines.length && /^\s*\|?[\s:-]*-[\s|:-]*$/.test(lines[i + 1])) {
+      const cells = (row) => row.replace(/^\s*\|/, '').replace(/\|\s*$/, '').split('|');
+      const head = cells(line);
+      i += 2;
+      let rows = '';
+      while (i < lines.length && /\|/.test(lines[i]) && !/^\s*$/.test(lines[i])) {
+        rows += '<tr>' + cells(lines[i]).map((c) => `<td>${inline(c.trim())}</td>`).join('') + '</tr>';
+        i++;
+      }
+      html += '<table><thead><tr>'
+            + head.map((c) => `<th>${inline(c.trim())}</th>`).join('')
+            + '</tr></thead><tbody>' + rows + '</tbody></table>';
+      continue;
+    }
+
+    if (/^\s*>/.test(line)) {
+      const body = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) {
+        body.push(lines[i].replace(/^\s*>\s?/, ''));
+        i++;
+      }
+      html += `<blockquote>${renderMarkdown(body.join('\n'))}</blockquote>`;
+      continue;
+    }
+
+    const bullet = /^(\s*)[-*+]\s+(.*)$/;
+    const number = /^(\s*)\d+[.)]\s+(.*)$/;
+    if (bullet.test(line) || number.test(line)) {
+      const ordered = !bullet.test(line);
+      const pattern = ordered ? number : bullet;
+      let items = '';
+      while (i < lines.length && pattern.test(lines[i])) {
+        const parts = [lines[i].match(pattern)[2]];
+        i++;
+        // Continuation lines belong to the item they are indented under.
+        while (i < lines.length && /^\s+\S/.test(lines[i]) && !pattern.test(lines[i])
+               && !fence.test(lines[i])) {
+          parts.push(lines[i].trim());
+          i++;
+        }
+        items += `<li>${inline(parts.join(' '))}</li>`;
+      }
+      html += ordered ? `<ol>${items}</ol>` : `<ul>${items}</ul>`;
+      continue;
+    }
+
+    // Paragraph: runs to the next blank line, a fence, or a block that starts
+    // on its own.
+    const para = [];
+    while (i < lines.length && !/^\s*$/.test(lines[i]) && !fence.test(lines[i])
+           && !/^(#{1,6})\s/.test(lines[i]) && !/^\s*>/.test(lines[i])
+           && !bullet.test(lines[i]) && !number.test(lines[i])) {
+      para.push(lines[i]);
+      i++;
+    }
+    if (para.length) html += `<p>${inline(para.join('\n')).replace(/\n/g, '<br>')}</p>`;
+  }
+
+  return html;
+}
+
 function note(text, warn) {
   const el = document.createElement('div');
   el.className = 'note' + (warn ? ' warn' : '');
@@ -72,24 +271,48 @@ function append(el) {
 }
 
 let current = null;
+let currentText = '';
+let pending = false;
+
+// Deltas arrive a few characters at a time, and markdown has to be re-rendered
+// from the whole accumulated text each time — a half-written fence is not a
+// code block until it closes. Batched to one render per frame so a fast
+// stream does not re-parse the reply on every keystroke's worth of text.
+function drawCurrent() {
+  pending = false;
+  const follow = atBottom();
+  current.innerHTML = renderMarkdown(currentText);
+  if (follow) window.scrollTo(0, document.body.scrollHeight);
+}
+
 function delta(text) {
   if (!current) {
     current = document.createElement('div');
-    current.className = 'msg';
+    current.className = 'msg md';
+    currentText = '';
     append(current);
   }
-  const follow = atBottom();
-  current.textContent += text;
-  if (follow) window.scrollTo(0, document.body.scrollHeight);
+  currentText += text;
+  if (!pending) {
+    pending = true;
+    requestAnimationFrame(drawCurrent);
+  }
 }
 
 function message(role, text) {
   // `message_end` is authoritative: it replaces what the deltas accumulated
   // rather than being appended to them.
-  if (current) { current.remove(); current = null; }
+  if (current) { current.remove(); current = null; currentText = ''; }
   const el = document.createElement('div');
-  el.className = 'msg' + (role === 'user' ? ' user' : '');
-  el.textContent = text;
+  if (role === 'user') {
+    // The user's own text is shown verbatim, as it is on the desktop: a
+    // pasted file or a stack trace is input, not a document to render.
+    el.className = 'msg user';
+    el.textContent = text;
+  } else {
+    el.className = 'msg md';
+    el.innerHTML = renderMarkdown(text);
+  }
   append(el);
 }
 

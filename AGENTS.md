@@ -813,6 +813,31 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   `Referer`, which is the property the fragment was chosen for. The server accepts
   either channel.
 
+  **The phone renders markdown itself** (`renderMarkdown` in `phone.html`).
+  The transcript used to be `textContent` with `pre-wrap`, so every reply
+  arrived as its own source: literal `###`, `**bold**` and ``` fences down a
+  phone screen. The renderer is in the page rather than fetched from a CDN —
+  the phone reaches this over the LAN with no internet guaranteed, and a
+  fetched script would tell a third party when and from where someone reads
+  their chats.
+
+  Escaping happens **before** any markup is produced, and the only tags emitted
+  are the ones the renderer writes; a code span's contents are parked before
+  emphasis is applied, so `**` inside backticks stays two asterisks. Links are
+  restricted to `http(s)` and `mailto` by scheme, since a `javascript:` URL is
+  the one way model output could execute something.
+
+  An unterminated fence renders as a code block rather than disappearing: that
+  is the normal state of a streaming reply. Deltas re-render the whole
+  accumulated text — a half-written fence is not a block until it closes — so
+  the redraw is batched to one per animation frame. The user's own message
+  stays verbatim, as on the desktop: a pasted file is input, not a document.
+
+  Tested through `node` (`tests/phone_markdown.rs`), which is installed
+  wherever `pi` is, since `pi` is a Node program; the suite skips loudly
+  without it. It covers the escaping and the scheme check, not only the
+  formatting.
+
   The stream opens with a `: open` SSE comment so the response headers are flushed
   before any event exists; a chat where nothing has happened yet otherwise produces no
   body chunk at all.
