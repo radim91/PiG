@@ -70,9 +70,13 @@ desktop-file-validate data/dev.radim91.PiG.desktop
 Then the two things CI cannot do, because they need a display, a `pi` and
 several GB of SDK:
 
+The Flatpak build must be run from inside `packaging/flatpak/`: flatpak-builder
+refuses a target directory on a different filesystem from its state dir, so a
+`/tmp` build directory fails before it starts.
+
 ```bash
-# Flatpak, if flatpak-builder is available:
-flatpak-builder --user --install --force-clean build packaging/flatpak/dev.radim91.PiG.yml
+cd packaging/flatpak
+flatpak-builder --user --install --force-clean build-dir dev.radim91.PiG.yml
 
 # Without it, at minimum prove the generated sources are complete:
 #   materialize cargo-sources.json into a scratch tree, point CARGO_HOME at it,
@@ -82,6 +86,11 @@ flatpak-builder --user --install --force-clean build packaging/flatpak/dev.radim
 # Arch:
 makepkg -si
 ```
+
+`finish-args` is validated only at the very end of the build, by
+`flatpak build-finish` — an invalid `--filesystem=` is not caught by anything
+earlier, and was not caught by the offline-vendoring check either. Do not skip
+this step on the strength of the sources building.
 
 Launch the installed build once, from the desktop file rather than the terminal:
 that is the path that proves `glib::set_prgname` and the icon are right, and

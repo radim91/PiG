@@ -31,11 +31,14 @@ finish-args:
   # a directory, so this is read-write rather than :ro.
   - --filesystem=~/.pi
 
-  # The permission policy PiG writes for its bundled extension, and the staged
-  # copy of the extension itself. `pi` runs on the host and must be able to
-  # read both, so they live in the host-visible XDG state directory rather
-  # than inside the sandbox (/app does not exist on the host).
-  - --filesystem=xdg-state/pig:create
+  # No permission is needed for the policy file or the staged extension, even
+  # though the host's `pi` has to read both. Inside the sandbox
+  # $XDG_STATE_HOME is ~/.var/app/dev.radim91.PiG/.local/state, which is a real
+  # path on the host under the same name — so what PiG writes there is visible
+  # to a host process without any portal involved. (`xdg-state` is not a
+  # filesystem location flatpak accepts: the manifest declared
+  # `--filesystem=xdg-state/pig:create` and `flatpak build-finish` rejected it,
+  # which is why this needed a real flatpak-builder run to find.)
 
   # Projects the user registers live anywhere; `pi` is spawned with the project
   # as its cwd, and PiG reads each project's .pi/mcp.json to list MCP servers.

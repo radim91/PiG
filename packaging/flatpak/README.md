@@ -41,6 +41,16 @@ Then build:
 flatpak-builder --user --install --force-clean build dev.radim91.PiG.yml
 ```
 
+A full build was last verified against `org.gnome.Platform//51` with
+`org.freedesktop.Sdk.Extension.rust-stable`, including launching the installed
+app: it stages the permission extension into
+`~/.var/app/dev.radim91.PiG/.local/state/pig/`, spawns `flatpak-spawn --host --
+pi --mode rpc -e <that path>`, and reaches a chat view with the host's models.
+
+Note that flatpak sets the XDG variables itself, so configuration lives under
+`~/.var/app/dev.radim91.PiG/{config,data}/pig/` rather than in `~/.config` —
+passing `--env=XDG_CONFIG_HOME` to `flatpak run` does not change that.
+
 ## Validating without flatpak-builder
 
 A full `flatpak-builder` run needs `org.gnome.Sdk` and the Rust SDK extension
