@@ -92,6 +92,14 @@ struct Ui {
     recent: Rc<RefCell<Vec<recent::RecentChat>>>,
     /// Chats still working after the user moved on, each on its own child.
     background: Rc<RefCell<background_runs::BackgroundRuns>>,
+    /// Transcripts of chats running on a child of their own.
+    ///
+    /// A detached child's events belong to a chat that is not on screen, so
+    /// they cannot be rendered — but dropping them loses everything the run
+    /// produced while the user was away. They are folded into this copy
+    /// instead, which is installed back into the view on return.
+    background_transcripts:
+        Rc<RefCell<std::collections::HashMap<String, conversation::Conversation>>>,
     /// Chats whose background run finished while the user was looking
     /// elsewhere, so the widgets they left behind are out of date.
     ///
@@ -352,21 +360,18 @@ impl Ui {
 
                 // Update the spawn template so new children get the new settings.
                 // Existing children are not affected — they keep their original config.
-                let mut spawn_template =
-                    pi_client::rpc::transport::SpawnConfig::new(".")
-                        .with_binary(
-                            config
-                                .defaults
-                                .pi_binary
-                                .clone()
-                                .unwrap_or_else(|| "pi".to_string()),
-                        )
-                        .with_argv_prefix(pi_client::rpc::transport::host_argv_prefix());
+                let mut spawn_template = pi_client::rpc::transport::SpawnConfig::new(".")
+                    .with_binary(
+                        config
+                            .defaults
+                            .pi_binary
+                            .clone()
+                            .unwrap_or_else(|| "pi".to_string()),
+                    )
+                    .with_argv_prefix(pi_client::rpc::transport::host_argv_prefix());
 
                 if let Some(model) = &config.defaults.model {
-                    spawn_template = spawn_template
-                        .with_arg("--model")
-                        .with_arg(model.clone());
+                    spawn_template = spawn_template.with_arg("--model").with_arg(model.clone());
                 }
 
                 if let Some(rules) = config
@@ -1319,6 +1324,16 @@ impl Ui {
             recent::RECENT_LIMIT,
         );
 
+        // The same information from inside the chat: the sidebar's marker is
+        // in another part of the window, and a run left behind in a sibling
+        // chat is otherwise invisible from where the user is working.
+        if let Some(project_id) = self.current.borrow().clone() {
+            if let Some(session) = self.sessions.get(&project_id) {
+                let count = self.background.borrow().in_project(&project_id).len();
+                session.view.set_background_runs(count);
+            }
+        }
+
         *self.recent.borrow_mut() = recent.clone();
         let ui = self.clone();
         self.window.populate_recent(&recent, move |index| {
@@ -1609,9 +1624,37 @@ impl Ui {
         // anything: the run continues uninterrupted, and the project gets a
         // fresh child for whatever the user does next.
         if !self.host.borrow_mut().detach(project_id, &key) {
-            tracing::warn!(project_id, "no child to detach; run may be lost");
+            // The run cannot be preserved and the user is not told by
+            // anything else: the chat would simply stop, which is what a
+            // silent swallow looks like (AGENTS.md § Error handling).
+            tracing::error!(project_id, session_id, "no child to detach; run lost");
+            session.fail_run("Run stopped: the connection to pi was gone when this chat was left.");
+            self.window.present(&Presentation::for_error(
+                &ErrorEvent::transient(
+                    Some(project_id.to_string()),
+                    "Run stopped: pi was not connected when the chat was left",
+                ),
+                false,
+            ));
             return None;
         }
+
+        // A `switch_session` still awaiting an answer will never get one:
+        // the child that was asked is no longer the project's. Released here
+        // rather than waiting out `clear_stale_switch`'s backstop, which
+        // swallows every event in the chat for the ten seconds it takes.
+        if session.is_switching() {
+            tracing::debug!(project_id, "releasing a switch the detached child owed");
+            session.end_switch();
+        }
+
+        // The transcript goes with the run. Its events keep arriving under
+        // the detached key, where they are folded into this copy rather than
+        // dropped — so returning to the chat shows what happened while the
+        // user was away, without waiting for pi to flush it to the file.
+        self.background_transcripts
+            .borrow_mut()
+            .insert(session_id.clone(), session.conversation.borrow().clone());
 
         self.background
             .borrow_mut()
@@ -1653,6 +1696,14 @@ impl Ui {
         // be displaced by the child that is actually working. Stopped first:
         // `reattach` overwrites the project's entry, which would otherwise
         // leave a pi process running with nothing able to reach it.
+        // Same reason as in `detach_running_chat_inner`: the child that owed
+        // the answer is about to be gone.
+        if let Some(session) = self.sessions.get(project_id) {
+            if session.is_switching() {
+                session.end_switch();
+            }
+        }
+
         self.host.borrow_mut().stop(project_id);
         if !self.host.borrow_mut().reattach(&run.host_key, project_id) {
             tracing::warn!(project_id, session_id, "no detached child to resume");
@@ -1706,13 +1757,7 @@ impl Ui {
 
         if self.background.borrow().is_running(&session_id) {
             if self.resume_background_chat(project_id, &session_id) {
-                // What the run wrote while it was detached is in the file and
-                // not in the widgets; the rest of it will stream in now that
-                // its child reports under the project id again.
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    session.load(messages_of(&text, &path));
-                }
-                session.resume_running();
+                self.install_background_transcript(project_id, &session_id, &path);
             }
             return;
         }
@@ -1721,7 +1766,43 @@ impl Ui {
         // was never rendered.
         let stale = self.stale_chats.borrow().contains(&session_id);
         if stale {
-            self.reload_open_chat_if(project_id, &session_id);
+            self.stale_chats.borrow_mut().remove(&session_id);
+            self.install_background_transcript(project_id, &session_id, &path);
+        }
+    }
+
+    /// Put a chat's background transcript back on screen.
+    ///
+    /// Preferred over re-reading the session file: it holds the run's events
+    /// as they arrived, including whatever pi has not flushed yet, and it
+    /// carries the run state with it — a chat still working comes back with
+    /// its spinner. Falls back to the file when no copy was kept.
+    fn install_background_transcript(
+        &self,
+        project_id: &str,
+        session_id: &str,
+        path: &std::path::Path,
+    ) {
+        let Some(session) = self.sessions.get(project_id) else {
+            return;
+        };
+        if let Some(conversation) = self.background_transcripts.borrow_mut().remove(session_id) {
+            let running = conversation.is_running();
+            *session.conversation.borrow_mut() = conversation;
+            session.redraw();
+            tracing::debug!(
+                project_id,
+                session_id,
+                running,
+                "restored background transcript"
+            );
+            return;
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) => session.load(messages_of(&text, path)),
+            Err(e) => {
+                tracing::error!(error = %e, path = %path.display(), "cannot reload session")
+            }
         }
     }
 
@@ -1739,9 +1820,7 @@ impl Ui {
         // Even if that chat is not on screen, the widgets it left behind are
         // now out of date: everything the run produced after it was detached
         // was dropped. Noted so returning to it reloads once.
-        self.stale_chats
-            .borrow_mut()
-            .insert(session_id.to_string());
+        self.stale_chats.borrow_mut().insert(session_id.to_string());
 
         if self.is_current(&run.project_id) {
             self.refresh_chats_preserving(&run.project_id, None);
@@ -1773,12 +1852,7 @@ impl Ui {
             return;
         }
         self.stale_chats.borrow_mut().remove(session_id);
-        match std::fs::read_to_string(&path) {
-            Ok(text) => session.load(messages_of(&text, &path)),
-            Err(e) => {
-                tracing::error!(error = %e, path = %path.display(), "cannot reload session")
-            }
-        }
+        self.install_background_transcript(project_id, session_id, &path);
     }
 
     /// Switch the project's child to a chat and load its transcript.
@@ -1861,21 +1935,24 @@ impl Ui {
             );
         }
 
-        // Render from the file immediately; `switch_session` only confirms the
-        // child followed us, and the file is the same data Pi just loaded.
-        match std::fs::read_to_string(&entry.path) {
-            Ok(text) => session.load(messages_of(&text, &entry.path)),
-            Err(e) => {
-                tracing::error!(error = %e, path = %entry.path.display(), "cannot read session");
-                self.window.present(&Presentation::Toast {
-                    message: format!("Could not open chat: {e}"),
-                });
+        if resumed || self.stale_chats.borrow().contains(&entry.session_id) {
+            // The transcript kept while the chat ran detached, which has the
+            // run's output and its state; the file is only the fallback.
+            self.stale_chats.borrow_mut().remove(&entry.session_id);
+            self.install_background_transcript(project_id, &entry.session_id, &entry.path);
+        } else {
+            // Render from the file immediately; `switch_session` only confirms
+            // the child followed us, and the file is the same data Pi just
+            // loaded.
+            match std::fs::read_to_string(&entry.path) {
+                Ok(text) => session.load(messages_of(&text, &entry.path)),
+                Err(e) => {
+                    tracing::error!(error = %e, path = %entry.path.display(), "cannot read session");
+                    self.window.present(&Presentation::Toast {
+                        message: format!("Could not open chat: {e}"),
+                    });
+                }
             }
-        }
-
-        // After the load, which clears run state: the run is still going.
-        if resumed {
-            session.resume_running();
         }
 
         self.window.set_content_title(&entry.title, &entry.subtitle);
@@ -3755,6 +3832,7 @@ fn activate(
         pending_commands: Rc::new(RefCell::new(Default::default())),
         background: Rc::new(RefCell::new(Default::default())),
         stale_chats: Rc::new(RefCell::new(Default::default())),
+        background_transcripts: Rc::new(RefCell::new(Default::default())),
         recent: Rc::new(RefCell::new(Vec::new())),
     };
 
@@ -4016,8 +4094,6 @@ fn activate(
         }
     ));
     app.add_action(&export);
-
-
 
     let compact = gtk::gio::SimpleAction::new("compact", None);
     compact.connect_activate(glib::clone!(
@@ -6084,6 +6160,15 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             }
             eprintln!("SELFTEST: background run started={started}");
 
+            // The chat the run belongs to, for the return trip below.
+            let mine = ui
+                .chats
+                .borrow()
+                .entries
+                .iter()
+                .find(|e| Some(&e.path) == session.session_path.borrow().as_ref())
+                .cloned();
+
             // Leave it: open another chat, exactly as a user would.
             let other = ui
                 .chats
@@ -6092,20 +6177,63 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 .iter()
                 .find(|e| Some(&e.path) != session.session_path.borrow().as_ref())
                 .cloned();
-            match other {
+            match other.clone() {
                 Some(entry) => {
                     ui.open_chat(&project.id, &entry);
                     for _ in 0..60 {
                         tick().await;
                     }
-                    let bg = ui.background.borrow();
-                    eprintln!(
-                        "SELFTEST: background runs={} in_project={:?}",
-                        bg.len(),
-                        bg.in_project(&project.id)
-                    );
+                    let (len, in_project) = {
+                        let bg = ui.background.borrow();
+                        (bg.len(), bg.in_project(&project.id).len())
+                    };
+                    eprintln!("SELFTEST: background runs={len} in_project={in_project}");
                 }
                 None => eprintln!("SELFTEST: background no other chat to switch to"),
+            }
+
+            // Go back to it. The run has to come back with the chat: its
+            // child is reattached, the transcript kept while it was detached
+            // is restored, and the spinner is on again. Each of the three
+            // bugs this scenario was written for showed here as
+            // `running=false`.
+            if let (Some(mine), Some(other)) = (mine.clone(), other.clone()) {
+                ui.open_chat(&project.id, &mine);
+                for _ in 0..60 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: background resumed running={} tracked={} rows={}",
+                    session.is_running(),
+                    ui.background.borrow().len(),
+                    session.view.rendered_rows()
+                );
+
+                // Selecting the chat that is already open must change
+                // nothing. Measured in a real session: this detached the run
+                // again 0.16ms after it was resumed, every time, and the chat
+                // went quiet for good.
+                ui.open_chat(&project.id, &mine);
+                for _ in 0..30 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: background reselect running={} tracked={}",
+                    session.is_running(),
+                    ui.background.borrow().len()
+                );
+
+                // Leave it again, so the rest of the scenario starts where
+                // it used to.
+                ui.open_chat(&project.id, &other);
+                for _ in 0..60 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: background left_again tracked={} indicator={:?}",
+                    ui.background.borrow().len(),
+                    session.view.background_runs_label()
+                );
             }
 
             // The user's actual next move: start a new chat and prompt it
@@ -6586,6 +6714,17 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // across the call panics.
             let detached = ui.background.borrow().by_host_key(&project_id).cloned();
             if let Some(run) = detached {
+                // Folded into the chat's own transcript, not the view: the
+                // view is showing another chat. Without this the run's
+                // output exists only in pi's session file, and the chat has
+                // to be re-read from disk to show what it did.
+                if let Some(conversation) = ui
+                    .background_transcripts
+                    .borrow_mut()
+                    .get_mut(&run.session_id)
+                {
+                    conversation.apply(&event);
+                }
                 if event.is_settled() {
                     tracing::info!(
                         project_id = %run.project_id,

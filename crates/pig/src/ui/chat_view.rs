@@ -160,6 +160,8 @@ pub struct ChatView {
     /// The label inside `permission_button`; the button itself holds a box.
     permission_label: gtk::Label,
     status: gtk::Label,
+    /// Runs in other chats of the same project.
+    background_status: gtk::Label,
     /// Shown while a run is in flight, including before it produces output.
     busy_spinner: adw::Spinner,
     /// Slash-command completions, anchored under the composer.
@@ -394,6 +396,17 @@ impl ChatView {
             .css_classes(["dim-label", "caption"])
             .build();
 
+        // Runs in *other* chats of this project. The sidebar marks them, but
+        // the sidebar is a different place to look: from inside a chat there
+        // was no sign that the chat next to it was still working, which reads
+        // as the run having been dropped when it was left.
+        let background_status = gtk::Label::builder()
+            .xalign(1.0)
+            .halign(gtk::Align::End)
+            .visible(false)
+            .css_classes(["dim-label", "caption"])
+            .build();
+
         // Clicking the queue count takes the queued messages back into the
         // composer. Without this the queue is state the user can see the size
         // of and cannot touch — the one place the application holds something
@@ -430,6 +443,7 @@ impl ChatView {
         // A spinner beside the text: "Working…" alone is static, and a run
         // that produces nothing for 14s needs something that visibly moves to
         // distinguish it from a frozen window.
+        controls_end.append(&background_status);
         controls_end.append(&busy_spinner);
         // `status` rides with the right-hand group: it describes the queue,
         // which is what the send and stop buttons act on.
@@ -649,6 +663,7 @@ impl ChatView {
             permission_button,
             permission_label,
             status,
+            background_status,
             busy_spinner,
             command_popover,
             command_list,
@@ -1959,6 +1974,26 @@ impl ChatView {
         }
     }
 
+    /// Say how many other chats in this project are still working.
+    pub fn set_background_runs(&self, count: usize) {
+        if count == 0 {
+            self.background_status.set_visible(false);
+            return;
+        }
+        self.background_status.set_text(&format!(
+            "{count} other chat{} working",
+            if count == 1 { "" } else { "s" }
+        ));
+        self.background_status.set_visible(true);
+    }
+
+    /// What that indicator says, for the self-test.
+    pub fn background_runs_label(&self) -> Option<String> {
+        self.background_status
+            .is_visible()
+            .then(|| self.background_status.text().to_string())
+    }
+
     /// Row count and the last row's allocated height, for the self-test.
     ///
     /// A widget that exists but was never allocated draws as nothing, which
@@ -2663,7 +2698,9 @@ fn render_table(header: &[String], rows: &[Vec<String>]) -> gtk::Widget {
         .margin_bottom(8)
         .build();
 
-    let col_count = header.len().max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+    let col_count = header
+        .len()
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
     if col_count == 0 {
         return grid.upcast();
     }
