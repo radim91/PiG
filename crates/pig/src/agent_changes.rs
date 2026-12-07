@@ -12,7 +12,7 @@
 //!
 //! GTK-free so the comparison is testable without a display.
 
-use pi_client::git::status::{Change, Entry, Status};
+use pi_client::git::status::{Change, Status};
 use std::collections::BTreeMap;
 
 /// A snapshot of the working tree, as a path → change map.
@@ -75,15 +75,6 @@ pub fn touched(before: &Snapshot, after: &Snapshot) -> Vec<Touched> {
     out
 }
 
-/// Heading for the transcript row.
-pub fn summary(touched: &[Touched]) -> String {
-    let n = touched.len();
-    format!(
-        "Agent changed {n} {}",
-        if n == 1 { "file" } else { "files" }
-    )
-}
-
 /// Describe one path for the expanded list.
 pub fn describe(entry: &Touched) -> &'static str {
     match entry.change {
@@ -97,8 +88,10 @@ pub fn describe(entry: &Touched) -> &'static str {
     }
 }
 
-/// Build a snapshot from paths, for tests and for callers with no `Status`.
-pub fn snapshot_of(entries: &[Entry]) -> Snapshot {
+/// Build a snapshot from paths, for tests: production takes one from
+/// `git status` instead.
+#[cfg(test)]
+pub fn snapshot_of(entries: &[pi_client::git::status::Entry]) -> Snapshot {
     entries
         .iter()
         .map(|e| (e.path.clone(), Some(e.primary())))
@@ -108,6 +101,7 @@ pub fn snapshot_of(entries: &[Entry]) -> Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pi_client::git::status::Entry;
 
     fn entry(path: &str, change: Change) -> Entry {
         Entry {
@@ -184,15 +178,5 @@ mod tests {
             t.iter().map(|x| x.path.as_str()).collect::<Vec<_>>(),
             ["a.rs", "z.rs"]
         );
-        assert_eq!(summary(&t), "Agent changed 2 files");
-    }
-
-    #[test]
-    fn one_file_is_singular() {
-        let t = vec![Touched {
-            path: "a.rs".into(),
-            change: Change::Modified,
-        }];
-        assert_eq!(summary(&t), "Agent changed 1 file");
     }
 }

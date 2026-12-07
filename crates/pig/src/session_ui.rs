@@ -228,17 +228,9 @@ impl SessionRegistry {
         self.sessions.borrow().get(project_id).cloned()
     }
 
-    pub fn len(&self) -> usize {
-        self.sessions.borrow().len()
-    }
-
     /// Every open session, for settings that affect all of them.
     pub fn all(&self) -> Vec<Rc<ChatSession>> {
         self.sessions.borrow().values().cloned().collect()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.sessions.borrow().is_empty()
     }
 }
 

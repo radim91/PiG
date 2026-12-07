@@ -104,20 +104,6 @@ fn stops_following(previous: f64, current: f64) -> bool {
     previous - current > UNFOLLOW_THRESHOLD
 }
 
-/// Whether a deferred scroll should keep chasing the bottom.
-///
-/// Separated from the widget so the rule can be tested without a display.
-///
-/// `last_set` is where the previous pass left the view, and the comparison is
-/// against *that*, not against the bottom. Comparing to the bottom made the
-/// retry cancel itself: content added since the last pass reads as a gap by
-/// that measure, and a block arriving in one piece — a collapsed reasoning
-/// row is 72px — aborted the very scroll meant to follow it, which is why
-/// following stopped as soon as the model started thinking.
-fn user_moved_away(value: f64, last_set: f64) -> bool {
-    !last_set.is_nan() && (value - last_set).abs() > SCROLL_BUTTON_THRESHOLD
-}
-
 /// How far from the bottom the transcript must be before the jump-to-bottom
 /// button appears, in pixels.
 ///
@@ -836,44 +822,6 @@ impl ChatView {
         out
     }
 
-    /// Height and scroll policy of the rendered code blocks, for the
-    /// self-test: a block must be as tall as its code, not a scroll trap.
-    pub fn code_block_report(&self) -> String {
-        fn walk(w: &gtk::Widget, out: &mut Vec<String>) {
-            if let Some(sw) = w.downcast_ref::<gtk::ScrolledWindow>() {
-                // The child is wrapped in a Viewport, so look for the label
-                // one level down rather than directly.
-                let inner = sw
-                    .child()
-                    .and_then(|c| c.downcast::<gtk::Viewport>().ok())
-                    .and_then(|v| v.child())
-                    .or_else(|| sw.child());
-                if let Some(label) = inner.and_then(|c| c.downcast::<gtk::Label>().ok()) {
-                    out.push(format!(
-                        "h={} label_h={} vpolicy={:?}",
-                        sw.height(),
-                        label.height(),
-                        sw.vscrollbar_policy()
-                    ));
-                }
-            }
-            let mut c = w.first_child();
-            while let Some(x) = c {
-                walk(&x, out);
-                c = x.next_sibling();
-            }
-        }
-        let mut out = Vec::new();
-        for row in self.rows.borrow().iter() {
-            walk(row, &mut out);
-        }
-        format!(
-            "n={} {:?}",
-            out.len(),
-            out.iter().take(3).collect::<Vec<_>>()
-        )
-    }
-
     /// Titles of every expander row in the transcript (tool calls, reasoning).
     ///
     /// `rendered_text` deliberately skips these to avoid double-counting, so
@@ -892,10 +840,6 @@ impl ChatView {
         };
         let (_, natural, _, _) = widget.measure(gtk::Orientation::Vertical, -1);
         natural
-    }
-
-    pub fn entry_height_request(&self) -> i32 {
-        self.entry.height_request()
     }
 
     /// Expand every expander row, for the self-test.
@@ -1290,32 +1234,6 @@ impl ChatView {
         self.permission_label.set_text(text);
     }
 
-    /// Whether the approval control still shows its shield.
-    ///
-    /// Checked because setting the label the obvious way replaces the whole
-    /// child and silently drops the icon.
-    pub fn permission_has_icon(&self) -> bool {
-        fn walk(w: &gtk::Widget) -> bool {
-            if w.downcast_ref::<gtk::Image>().is_some() {
-                return true;
-            }
-            let mut c = w.first_child();
-            while let Some(x) = c {
-                if walk(&x) {
-                    return true;
-                }
-                c = x.next_sibling();
-            }
-            false
-        }
-        self.permission_button.child().is_some_and(|c| walk(&c))
-    }
-
-    /// The approval control's current text, for the self-test.
-    pub fn permission_label(&self) -> String {
-        self.permission_label.text().to_string()
-    }
-
     /// Put the "Start a chat" placeholder up.
     ///
     /// Also called when the view is built, not only from `rebuild`: selecting
@@ -1438,12 +1356,6 @@ impl ChatView {
     /// Visible row count and window offset, for the self-test.
     pub fn row_window(&self) -> (usize, usize) {
         (self.first_row.get(), self.rows.borrow().len())
-    }
-
-    /// Whether the transcript is scrolled to (or very near) its end.
-    pub fn at_bottom(&self) -> bool {
-        let adj = self.scroller.vadjustment();
-        is_at_bottom(adj.value(), adj.upper(), adj.page_size())
     }
 
     /// Run `f` when the query changes.
@@ -2029,20 +1941,6 @@ impl ChatView {
     /// Whether the jump-to-bottom button is currently offered.
     pub fn scroll_button_visible(&self) -> bool {
         self.scroll_down_button.is_visible()
-    }
-
-    /// Where the jump-to-bottom button actually sits, for the self-test.
-    pub fn scroll_button_report(&self) -> String {
-        let b = &self.scroll_down_button;
-        let bounds = b.compute_bounds(&self.root);
-        format!(
-            "visible={} mapped={} w={} h={} bounds={:?}",
-            b.is_visible(),
-            b.is_mapped(),
-            b.width(),
-            b.height(),
-            bounds.map(|r| (r.x(), r.y()))
-        )
     }
 
     /// Scroll the transcript, for the self-test (no pointer to drag with).

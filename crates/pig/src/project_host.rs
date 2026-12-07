@@ -208,10 +208,20 @@ impl ProjectHost {
     ///
     /// Testing a provider endpoint is network I/O with no child involved, and
     /// it still must not run on the UI thread.
+    /// The `pi` binary every child is spawned from.
+    pub fn binary(&self) -> &str {
+        &self.template.binary
+    }
+
     pub fn runtime(&self) -> &RuntimeHandle {
         &self.runtime
     }
 
+    /// The connection state as the host last recorded it.
+    ///
+    /// The window renders from `AppState`, which follows the same messages;
+    /// this is the host's own copy, asserted by its tests.
+    #[cfg(test)]
     pub fn state(&self, project_id: &str) -> ConnectionState {
         self.states
             .get(project_id)
@@ -228,6 +238,9 @@ impl ProjectHost {
     ///
     /// Returns immediately; the UI learns the outcome through [`UiMessage`].
     /// Called on first access (lazy spawn) and on an explicit reconnect.
+    /// Production always has per-project arguments, so it calls
+    /// [`Self::ensure_started_with`]; this is the bare form the tests use.
+    #[cfg(test)]
     pub fn ensure_started(&mut self, project_id: &str, cwd: PathBuf) {
         self.ensure_started_with(project_id, cwd, &[], &[]);
     }
@@ -766,8 +779,6 @@ pub enum ProjectCommand {
         message: String,
         images: Vec<ImageAttachment>,
     },
-    /// Queue a message for delivery once the agent stops.
-    FollowUp(String),
     Abort,
     /// Drop the queued steering and follow-up messages, returning their text.
     ClearQueue,
@@ -778,9 +789,6 @@ pub enum ProjectCommand {
     AbortBash,
     SwitchSession(PathBuf),
     NewSession,
-    GetEntries {
-        since: Option<String>,
-    },
     /// Ask which session file the child is on. Used after a brand-new chat's
     /// first run, when PiG does not yet know the path Pi chose for it.
     GetState,
@@ -917,10 +925,6 @@ impl ProjectCommand {
             ProjectCommand::SteerWithImages { message, images } => {
                 Command::Steer { message, images }
             }
-            ProjectCommand::FollowUp(message) => Command::FollowUp {
-                message,
-                images: Vec::new(),
-            },
             ProjectCommand::Abort => Command::Abort,
             ProjectCommand::ClearQueue => Command::ClearQueue,
             ProjectCommand::AbortBash => Command::AbortBash,
@@ -930,7 +934,6 @@ impl ProjectCommand {
             ProjectCommand::NewSession => Command::NewSession {
                 parent_session: None,
             },
-            ProjectCommand::GetEntries { since } => Command::GetEntries { since },
             ProjectCommand::GetState => Command::GetState,
             ProjectCommand::GetAvailableModels => Command::GetAvailableModels,
             ProjectCommand::SetModel { provider, model_id } => {
@@ -1444,21 +1447,10 @@ mod tests {
             }
         );
         assert_eq!(
-            ProjectCommand::FollowUp("f".into()).into_command(),
-            Command::FollowUp {
-                message: "f".into(),
-                images: vec![]
-            }
-        );
-        assert_eq!(
             ProjectCommand::NewSession.into_command(),
             Command::NewSession {
                 parent_session: None
             }
-        );
-        assert_eq!(
-            ProjectCommand::GetEntries { since: None }.into_command(),
-            Command::GetEntries { since: None }
         );
     }
 

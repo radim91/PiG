@@ -147,24 +147,6 @@ impl ProjectUsage {
     }
 }
 
-/// Sum usage values, for totals built from message-level usage.
-pub fn sum_usage<'a>(items: impl IntoIterator<Item = &'a Usage>) -> Usage {
-    let mut total = Usage::default();
-    for u in items {
-        total.input += u.input;
-        total.output += u.output;
-        total.cache_read += u.cache_read;
-        total.cache_write += u.cache_write;
-        total.total_tokens += u.total_tokens;
-        total.cost.input += u.cost.input;
-        total.cost.output += u.cost.output;
-        total.cost.cache_read += u.cost.cache_read;
-        total.cost.cache_write += u.cost.cache_write;
-        total.cost.total += u.cost.total;
-    }
-    total
-}
-
 /// Compact token counts: `812`, `4.2k`, `1.3M`.
 pub fn format_count(n: u64) -> String {
     match n {
@@ -401,26 +383,5 @@ mod tests {
         let total = ProjectUsage::from_summaries(std::iter::empty());
         assert_eq!(total.chats, 0);
         assert_eq!(total.label(), "0 chats · 0 tokens · $0.00");
-    }
-
-    #[test]
-    fn sum_usage_adds_every_field() {
-        let a = Usage {
-            input: 1,
-            output: 2,
-            cache_read: 3,
-            cache_write: 4,
-            total_tokens: 10,
-            cost: pi_client::rpc::message::Cost {
-                input: 0.1,
-                total: 0.5,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let total = sum_usage([&a, &a]);
-        assert_eq!(total.input, 2);
-        assert_eq!(total.total_tokens, 20);
-        assert!((total.cost.total - 1.0).abs() < 1e-9);
     }
 }

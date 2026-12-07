@@ -6,7 +6,7 @@
 
 use adw::prelude::*;
 
-use pi_client::session::{validate_session_name, MAX_SESSION_NAME_CHARS};
+use pi_client::session::validate_session_name;
 
 const RESPONSE_RENAME: &str = "rename";
 
@@ -110,19 +110,10 @@ pub fn set_text(dialog: &adw::AlertDialog, text: &str) {
     }
 }
 
-/// A hint for the entry, naming the limit PiG enforces.
-pub fn length_hint() -> String {
-    format!("Up to {MAX_SESSION_NAME_CHARS} characters")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn hint_names_the_enforced_limit() {
-        assert!(length_hint().contains(&MAX_SESSION_NAME_CHARS.to_string()));
-    }
+    use pi_client::session::MAX_SESSION_NAME_CHARS;
 
     #[test]
     fn the_dialog_only_accepts_names_pi_would_accept() {

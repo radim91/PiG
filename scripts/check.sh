@@ -31,10 +31,10 @@ step() {
 }
 
 step "cargo fmt --check" cargo fmt --all -- --check
-# `dead_code` is allowed deliberately: a good deal of this codebase exists for
-# the self-test and for unit tests, which clippy does not count as uses. Every
-# other lint is an error.
-step "cargo clippy" cargo clippy --all-targets -- -D warnings -A dead_code
+# No lint is excused, `dead_code` included: a helper only its own test calls
+# is either production code that lost its caller or a test fixture, and both
+# want saying out loud. Test-only helpers carry `#[cfg(test)]`.
+step "cargo clippy" cargo clippy --all-targets -- -D warnings
 step "cargo test" cargo test --workspace
 
 # Integration tests against a real `pi`. They skip themselves when it is not

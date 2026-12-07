@@ -58,14 +58,6 @@ impl SummaryCache {
     pub fn clear(&mut self) {
         self.entries.clear();
     }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
 }
 
 /// One row in a project's chat list.
@@ -162,6 +154,7 @@ impl ChatList {
     /// A project with no sessions yet is an empty list, not an error. Files
     /// that fail to read are collected rather than dropped, so the caller can
     /// report them instead of silently showing a short list.
+    #[cfg(test)]
     pub fn scan(sessions_root: &Path, project_path: &Path) -> std::io::Result<Self> {
         Self::scan_with_archive(sessions_root, project_path, &[])
     }
@@ -181,6 +174,7 @@ impl ChatList {
     /// Matching accepts either id a chat is known by, because a file renamed
     /// outside Pi can make its header id and filename id diverge; an archived
     /// chat must stay hidden either way.
+    #[cfg(test)]
     pub fn scan_with_archive(
         sessions_root: &Path,
         project_path: &Path,

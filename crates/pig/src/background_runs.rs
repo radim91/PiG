@@ -96,13 +96,6 @@ impl BackgroundRuns {
         ids
     }
 
-    pub fn host_keys(&self) -> Vec<String> {
-        let mut keys: Vec<String> = self.runs.values().map(|r| r.host_key.clone()).collect();
-        keys.sort();
-        keys.dedup();
-        keys
-    }
-
     /// Drop every run belonging to a project, returning their host keys.
     pub fn clear_project(&mut self, project_id: &str) -> Vec<String> {
         let ids: Vec<String> = self
@@ -208,14 +201,6 @@ mod tests {
         assert_eq!(keys, vec!["k1", "k2"]);
         // The other project is untouched.
         assert_eq!(runs.in_project("p2"), vec!["s3"]);
-    }
-
-    #[test]
-    fn host_keys_are_deduplicated() {
-        let mut runs = BackgroundRuns::default();
-        runs.insert("p1", "s1", "k1");
-        runs.insert("p1", "s2", "k1");
-        assert_eq!(runs.host_keys(), vec!["k1"]);
     }
 
     #[test]

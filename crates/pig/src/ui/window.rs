@@ -24,7 +24,6 @@ pub struct MainWindow {
     chats_page: adw::NavigationPage,
     sidebar_filter: gtk::SearchEntry,
     chats_title: adw::WindowTitle,
-    details_revealer: gtk::Revealer,
     /// Colour swatch beside the chat page's project name.
     chats_accent: gtk::Box,
     archive_button: gtk::Button,
@@ -33,7 +32,6 @@ pub struct MainWindow {
     /// Contents of the details panel, rebuilt as statistics change.
     details_content: gtk::Box,
     pub details_button: gtk::ToggleButton,
-    pub split_view: adw::NavigationSplitView,
     /// Handler for the MCP switches, set once and reused as the panel is
     /// rebuilt. `set_details` is called from several places that have no
     /// business knowing about the toggle, so it is not a parameter.
@@ -357,7 +355,6 @@ impl MainWindow {
             sidebar_filter,
             chats_title,
             chats_accent,
-            details_revealer,
             archive_button,
             content,
             content_title,
@@ -366,28 +363,7 @@ impl MainWindow {
             on_thinking_toggled: std::rc::Rc::new(std::cell::RefCell::new(None)),
             on_mcp_toggled: std::rc::Rc::new(std::cell::RefCell::new(None)),
             details_button,
-            split_view,
         }
-    }
-
-    /// Show token usage for the open chat, or hide it when there is none yet.
-    /// Width the details side occupies, for the self-test.
-    ///
-    /// The revealer *and* whatever sits beside it: a separator outside the
-    /// revealer stays visible when the panel is closed, which is what an
-    /// "empty sidebar that will not toggle away" looks like.
-    pub fn details_width(&self) -> i32 {
-        let mut total = self.details_revealer.width();
-        if let Some(parent) = self.details_revealer.parent() {
-            let mut child = parent.first_child();
-            while let Some(c) = child {
-                if c.is::<gtk::Separator>() {
-                    total += c.width();
-                }
-                child = c.next_sibling();
-            }
-        }
-        total
     }
 
     /// Section headings currently in the details panel, for the self-test.
@@ -410,15 +386,6 @@ impl MainWindow {
         let mut out = Vec::new();
         walk(self.details_content.upcast_ref(), &mut out);
         out
-    }
-
-    /// Heights inside the details panel, for the self-test.
-    pub fn details_content_height(&self) -> i32 {
-        self.details_content.height()
-    }
-
-    pub fn details_viewport_height(&self) -> i32 {
-        self.details_revealer.height()
     }
 
     /// Replace the details panel contents.
@@ -740,11 +707,6 @@ impl MainWindow {
         classes.join(",")
     }
 
-    /// Subtitle of the chat-list page, used for per-project usage totals.
-    pub fn set_chats_subtitle(&self, subtitle: &str) {
-        self.chats_title.set_subtitle(subtitle);
-    }
-
     /// Drill into a project's chat list.
     pub fn show_chats(
         &self,
@@ -945,15 +907,6 @@ impl MainWindow {
 
     pub fn clear_banner(&self) {
         self.banner.set_revealed(false);
-    }
-
-    /// Current geometry, for persisting into `state.toml`.
-    pub fn geometry(&self) -> (i32, i32, bool) {
-        (
-            self.window.width(),
-            self.window.height(),
-            self.window.is_maximized(),
-        )
     }
 
     /// Show the "no project selected" placeholder.

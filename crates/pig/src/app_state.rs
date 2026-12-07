@@ -166,27 +166,12 @@ impl AppState {
             .running = running;
     }
 
+    /// Whether a run is in flight. The UI tracks this per chat; here it is
+    /// the state the connection handling clears on a child's death, so it is
+    /// asserted by the tests rather than read by the window.
+    #[cfg(test)]
     pub fn is_running(&self, project_id: &str) -> bool {
         self.projects.get(project_id).is_some_and(|p| p.running)
-    }
-
-    /// Projects with a live child. Switching between these must be instant, and
-    /// their runs continue while another project is focused.
-    pub fn connected_projects(&self) -> Vec<&str> {
-        let mut ids: Vec<&str> = self
-            .projects
-            .iter()
-            .filter(|(_, p)| p.connection.as_ref().is_some_and(ConnectionState::is_ready))
-            .map(|(id, _)| id.as_str())
-            .collect();
-        ids.sort_unstable();
-        ids
-    }
-
-    pub fn banner(&self, project_id: &str) -> Option<&str> {
-        self.projects
-            .get(project_id)
-            .and_then(|p| p.banner.as_deref())
     }
 }
 
@@ -277,7 +262,6 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-        assert!(state.banner("p1").is_some());
     }
 
     #[test]
@@ -336,7 +320,6 @@ mod tests {
         state.set_connection("a", ConnectionState::Ready);
         state.set_connection("b", ConnectionState::Ready);
         state.set_running("a", true);
-        assert_eq!(state.connected_projects(), vec!["a", "b"]);
         assert!(state.is_running("a"));
         assert!(!state.is_running("b"));
     }
@@ -359,7 +342,6 @@ mod tests {
             state.should_spawn_on_open("p1"),
             "after an explicit reconnect the project may spawn again"
         );
-        assert!(state.banner("p1").is_none());
     }
 
     #[test]

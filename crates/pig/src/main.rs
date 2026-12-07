@@ -1895,7 +1895,7 @@ impl Ui {
 
         if self.background.borrow().is_running(&session_id) {
             if self.resume_background_chat(project_id, &session_id) {
-                self.install_background_transcript(project_id, &session_id, &path);
+                self.install_background_transcript(project_id, &session_id, &path, true);
             }
             return;
         }
@@ -1905,7 +1905,8 @@ impl Ui {
         let stale = self.stale_chats.borrow().contains(&session_id);
         if stale {
             self.stale_chats.borrow_mut().remove(&session_id);
-            self.install_background_transcript(project_id, &session_id, &path);
+            // Settled while the user was away: nothing is running now.
+            self.install_background_transcript(project_id, &session_id, &path, false);
         }
     }
 
@@ -1920,6 +1921,7 @@ impl Ui {
         project_id: &str,
         session_id: &str,
         path: &std::path::Path,
+        still_running: bool,
     ) {
         let Some(session) = self.sessions.get(project_id) else {
             return;
@@ -1936,8 +1938,18 @@ impl Ui {
             );
             return;
         }
+        // No copy was kept — the chat was detached by an earlier build, or
+        // the transcript was already installed once. The file is the next
+        // best source, but it carries no run state: a chat still working
+        // would come back idle, with no spinner and no Stop, and leaving it
+        // again would not detach it.
         match std::fs::read_to_string(path) {
-            Ok(text) => session.load(messages_of(&text, path)),
+            Ok(text) => {
+                session.load(messages_of(&text, path));
+                if still_running {
+                    session.resume_running();
+                }
+            }
             Err(e) => {
                 tracing::error!(error = %e, path = %path.display(), "cannot reload session")
             }
@@ -1990,7 +2002,7 @@ impl Ui {
             return;
         }
         self.stale_chats.borrow_mut().remove(session_id);
-        self.install_background_transcript(project_id, session_id, &path);
+        self.install_background_transcript(project_id, session_id, &path, false);
     }
 
     /// Switch the project's child to a chat and load its transcript.
@@ -2077,7 +2089,7 @@ impl Ui {
             // The transcript kept while the chat ran detached, which has the
             // run's output and its state; the file is only the fallback.
             self.stale_chats.borrow_mut().remove(&entry.session_id);
-            self.install_background_transcript(project_id, &entry.session_id, &entry.path);
+            self.install_background_transcript(project_id, &entry.session_id, &entry.path, resumed);
         } else {
             // Render from the file immediately; `switch_session` only confirms
             // the child followed us, and the file is the same data Pi just
@@ -3978,6 +3990,34 @@ fn activate(
 
     if registry.is_empty() {
         window.show_placeholder();
+    }
+
+    // Which `pi` is actually installed. Every non-obvious behaviour PiG
+    // depends on — `switch_session` aborting the run, `disposition:
+    // "handled"`, `set_thinking_level` accepting anything — is observed, not
+    // specified, so a version other than the measured one is worth saying.
+    // Said once and not enforced: a newer pi usually works, and refusing to
+    // start would be worse than the risk.
+    {
+        let binary = ui.host.borrow().binary().to_string();
+        let prefix = pi_client::rpc::transport::host_argv_prefix();
+        let (tx, rx) = async_channel::bounded(1);
+        ui.host.borrow().runtime().spawn(async move {
+            let _ = tx
+                .send(pi_client::project::version::detect(&binary, &prefix).await)
+                .await;
+        });
+        let ui = ui.clone();
+        glib::spawn_future_local(async move {
+            let Ok(support) = rx.recv().await else {
+                return;
+            };
+            tracing::info!(?support, tested = %pi_client::project::version::TESTED, "pi version");
+            if let Some(message) = support.message() {
+                tracing::warn!(message, "pi version differs from the tested one");
+                ui.window.present(&Presentation::Toast { message });
+            }
+        });
     }
 
     // Clicking a "run finished" notification lands on the project it names.
@@ -6041,9 +6081,21 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 );
             }
             ui.window.details_button.set_active(true);
+            for _ in 0..10 {
+                tick().await;
+            }
+            // The order is a side effect of construction order in
+            // `set_details`, so it is asserted rather than assumed: usage is
+            // what gets read in passing while working, and git is a block of
+            // controls wanted only when deliberately looked for, which at the
+            // top pushed the statistics off the first screenful.
+            let sections = ui.window.details_section_titles();
+            let position = |name: &str| sections.iter().position(|s| s == name);
             eprintln!(
-                "SELFTEST: details revealed={}",
-                ui.window.details_button.is_active()
+                "SELFTEST: details revealed={} sections={sections:?} usage_first={} git_last={}",
+                ui.window.details_button.is_active(),
+                position("Usage") == Some(0),
+                position("Git").is_none_or(|git| git + 1 == sections.len()),
             );
         }
 

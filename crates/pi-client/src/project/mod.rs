@@ -8,6 +8,7 @@ pub mod policy;
 pub mod providers;
 pub mod registry;
 pub mod trust;
+pub mod version;
 
 pub use accent::Accent;
 pub use connection::{ConnectionState, DeadReason, ErrorEvent, Severity};
@@ -20,3 +21,4 @@ pub use policy::{
 pub use providers::{ModelEntry, NewProvider, Provider, ProviderError};
 pub use registry::{Project, ProjectRegistry, RegistryError};
 pub use trust::{ProtectedResources, TrustDecision, TrustStore};
+pub use version::{Support as PiSupport, Version as PiVersion};

@@ -139,12 +139,6 @@ impl PendingCommands {
         }
     }
 
-    /// Forget a project's expectation, e.g. when its child dies.
-    pub fn clear(&mut self, project_id: &str) {
-        self.pending.remove(project_id);
-        self.startup_silence.remove(project_id);
-    }
-
     /// Forget only a *user's* pending command.
     ///
     /// A child's death cancels whatever the user was waiting for, but not a
@@ -317,14 +311,6 @@ mod tests {
         let mut p = PendingCommands::default();
         p.expect("p1", "/mcp");
         p.clear_user("p1");
-        assert!(matches!(p.route("p1", "x"), NotifyRoute::Toast { .. }));
-    }
-
-    #[test]
-    fn clearing_forgets_the_expectation() {
-        let mut p = PendingCommands::default();
-        p.expect("p1", "/mcp");
-        p.clear("p1");
         assert!(matches!(p.route("p1", "x"), NotifyRoute::Toast { .. }));
     }
 }

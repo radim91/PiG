@@ -77,42 +77,6 @@ pub fn find(texts: &[String], query: &Query) -> Vec<Match> {
     out
 }
 
-/// Character ranges `(start, end)` of every occurrence, for highlighting.
-///
-/// Separate from `Match` because a rendered label has no turn index, and
-/// because highlighting wants the span rather than the text it matched.
-pub fn ranges_in(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
-    let len = needle.chars().count();
-    occurrences(text, needle, case_sensitive)
-        .into_iter()
-        .map(|start| (start, start + len))
-        .collect()
-}
-
-/// Byte ranges of every occurrence, for Pango attributes.
-///
-/// Pango's attribute indices are **byte** offsets into UTF-8, not character
-/// offsets. Measured on "příliš žluťoučký": the needle starts at character 7
-/// and byte 10, so a character offset shifts the highlight three characters
-/// along — exactly the "it is a few characters early" that was reported.
-pub fn byte_ranges_in(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
-    let char_len = needle.chars().count();
-    occurrences(text, needle, case_sensitive)
-        .into_iter()
-        .filter_map(|start| {
-            let bytes = |n: usize| {
-                text.char_indices()
-                    .nth(n)
-                    .map(|(b, _)| b)
-                    .unwrap_or(text.len())
-            };
-            let begin = bytes(start);
-            let end = bytes(start + char_len);
-            (begin < end).then_some((begin, end))
-        })
-        .collect()
-}
-
 /// Which occurrence is being stepped to.
 pub type Current = Option<(usize, usize)>;
 
@@ -325,27 +289,32 @@ mod tests {
     }
 
     #[test]
-    fn ranges_are_spans_in_characters() {
-        // What the highlight is drawn from: a start and an end per
-        // occurrence, positioned in the label's own text.
-        assert_eq!(
-            ranges_in("a cat and a cat", "cat", false),
-            vec![(2, 5), (12, 15)]
+    fn spans_carry_both_offsets_and_select_the_needle() {
+        // Highlighting needs the character offset to decide which match is
+        // current, and byte offsets for Pango, whose attribute indices are
+        // **bytes**. Measured on this text: the needle starts at character 7
+        // and byte 10, so using the character offset for Pango shifted the
+        // highlight three characters along.
+        let spans = spans_in(
+            "p\u{159}\u{ed}li\u{161} \u{17e}lu\u{165}ou\u{10d}k\u{fd}",
+            "\u{17e}lu\u{165}",
+            false,
         );
-        assert!(ranges_in("nothing here", "cat", false).is_empty());
-        // Multibyte text must not shift the span.
-        assert_eq!(ranges_in("příliš žluťoučký", "žluť", false), vec![(7, 11)]);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].start_char, 7);
+        assert_eq!((spans[0].start_byte, spans[0].end_byte), (10, 16));
 
-        // Pango wants bytes: the same match is 10..16 there, and using the
-        // character range shifted the highlight three characters along.
-        assert_eq!(
-            byte_ranges_in("příliš žluťoučký", "žluť", false),
-            vec![(10, 16)]
-        );
-        // The range must select the needle itself, whatever the text.
-        for text in ["a cat", "příliš žluťoučký", "😀 cat 😀"] {
-            for (begin, end) in byte_ranges_in(text, "cat", false) {
-                assert_eq!(&text[begin..end], "cat", "{text}");
+        assert_eq!(spans_in("a cat and a cat", "cat", false).len(), 2);
+        assert!(spans_in("nothing here", "cat", false).is_empty());
+
+        // Whatever the text, the byte range must slice to the needle itself.
+        for text in [
+            "a cat",
+            "p\u{159}\u{ed}li\u{161} \u{17e}lu\u{165}ou\u{10d}k\u{fd}",
+            "\u{1F600} cat \u{1F600}",
+        ] {
+            for span in spans_in(text, "cat", false) {
+                assert_eq!(&text[span.start_byte..span.end_byte], "cat", "{text}");
             }
         }
     }

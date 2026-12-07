@@ -22,17 +22,6 @@ pub struct EditSummary {
 }
 
 impl EditSummary {
-    /// `+3 −1`, or `None` when nothing changed.
-    ///
-    /// A minus sign (U+2212), not a hyphen: this sits next to a plus in a
-    /// label, where a hyphen reads as punctuation.
-    pub fn label(&self) -> Option<String> {
-        if self.added == 0 && self.removed == 0 {
-            return None;
-        }
-        Some(format!("+{} \u{2212}{}", self.added, self.removed))
-    }
-
     /// The two halves, for rendering each in its own colour.
     ///
     /// Returned separately rather than as one string because additions and
@@ -168,10 +157,10 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_edit_list_has_no_label() {
+    fn an_empty_edit_list_shows_nothing() {
         let summary = summarize("edit", r#"{"path":"a.rs","edits":[]}"#).unwrap();
         assert_eq!(summary, EditSummary::default());
-        assert_eq!(summary.label(), None);
+        assert_eq!(summary.parts(), None);
     }
 
     #[test]
@@ -205,19 +194,6 @@ mod tests {
     #[test]
     fn no_change_has_no_parts() {
         assert_eq!(EditSummary::default().parts(), None);
-    }
-
-    #[test]
-    fn label_reads_as_a_diff_stat() {
-        assert_eq!(
-            EditSummary {
-                added: 3,
-                removed: 1
-            }
-            .label()
-            .as_deref(),
-            Some("+3 \u{2212}1")
-        );
     }
 
     /// Shape taken verbatim from a real session file.

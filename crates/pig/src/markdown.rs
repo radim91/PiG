@@ -349,14 +349,6 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// Whether a document needs block rendering at all.
-///
-/// A plain one-paragraph reply is the common case and can skip the extra
-/// widgets entirely.
-pub fn is_plain(blocks: &[MdBlock]) -> bool {
-    matches!(blocks, [MdBlock::Paragraph(_)] | [])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,7 +367,6 @@ mod tests {
     fn plain_text_is_one_paragraph() {
         let blocks = parse("Just a sentence.");
         assert_eq!(blocks, vec![MdBlock::Paragraph("Just a sentence.".into())]);
-        assert!(is_plain(&blocks));
     }
 
     #[test]
@@ -563,15 +554,19 @@ mod tests {
     fn empty_input_yields_no_blocks() {
         assert!(parse("").is_empty());
         assert!(parse("   \n\n  ").is_empty());
-        assert!(is_plain(&parse("")));
     }
 
     #[test]
-    fn a_document_with_structure_is_not_plain() {
-        assert!(!is_plain(&parse("# Heading")));
-        assert!(!is_plain(&parse("- item")));
-        assert!(!is_plain(&parse("```\ncode\n```")));
-        assert!(!is_plain(&parse("one\n\ntwo")));
+    fn structure_is_parsed_into_distinct_blocks() {
+        // Each of these must become something other than a single paragraph,
+        // or it renders as literal markup in the transcript.
+        assert!(matches!(parse("# Heading")[..], [MdBlock::Heading { .. }]));
+        assert!(matches!(parse("- item")[..], [MdBlock::ListItem { .. }]));
+        assert!(matches!(
+            parse("```\ncode\n```")[..],
+            [MdBlock::Code { .. }]
+        ));
+        assert_eq!(parse("one\n\ntwo").len(), 2);
     }
 
     /// Everything produced for a label must be parseable by Pango, or the

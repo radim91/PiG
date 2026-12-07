@@ -32,15 +32,6 @@ pub fn matches<T: Searchable>(query: &str, row: &T) -> bool {
         .any(|field| field.to_lowercase().contains(&needle))
 }
 
-/// Indices of the rows that match, in order.
-pub fn visible_indices<T: Searchable>(query: &str, rows: &[T]) -> Vec<usize> {
-    rows.iter()
-        .enumerate()
-        .filter(|(_, row)| matches(query, *row))
-        .map(|(i, _)| i)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,33 +52,44 @@ mod tests {
         ]
     }
 
+    /// Indices of the rows a query keeps, which is what the sidebar does
+    /// with `matches` row by row.
+    fn visible(query: &str) -> Vec<usize> {
+        rows()
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| matches(query, *row))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     #[test]
     fn an_empty_query_keeps_everything() {
         // Clearing the field has to restore the list, not empty it.
-        assert_eq!(visible_indices("", &rows()).len(), 3);
-        assert_eq!(visible_indices("   ", &rows()).len(), 3);
+        assert!(rows().iter().all(|r| matches("", r)));
+        assert!(rows().iter().all(|r| matches("   ", r)));
     }
 
     #[test]
     fn matching_is_case_insensitive_and_substring() {
-        assert_eq!(visible_indices("pig", &rows()), vec![0]);
-        assert_eq!(visible_indices("PIG", &rows()), vec![0]);
+        assert_eq!(visible("pig"), vec![0]);
+        assert_eq!(visible("PIG"), vec![0]);
         // A fragment from the middle of a name.
-        assert_eq!(visible_indices("watch", &rows()), vec![1]);
+        assert_eq!(visible("watch"), vec![1]);
     }
 
     #[test]
     fn any_field_can_match_not_just_the_title() {
         // The path is what distinguishes two checkouts of the same name.
-        assert_eq!(visible_indices("dokumenty", &rows()), vec![2]);
+        assert_eq!(visible("dokumenty"), vec![2]);
     }
 
     #[test]
     fn czech_text_matches_including_its_diacritics() {
-        assert_eq!(visible_indices("poznám", &rows()), vec![2]);
+        assert_eq!(visible("poznám"), vec![2]);
         // Without diacritics is a different string, and deliberately not
         // folded: guessing would match names the user did not type.
-        assert!(visible_indices("poznam", &rows()).is_empty());
+        assert!(visible("poznam").is_empty());
     }
 
     #[test]
@@ -100,13 +102,13 @@ mod tests {
 
     #[test]
     fn nothing_matching_gives_an_empty_list() {
-        assert!(visible_indices("zzz", &rows()).is_empty());
+        assert!(visible("zzz").is_empty());
     }
 
     #[test]
     fn order_is_preserved() {
         // The sidebar's existing order is meaningful (recent, then projects);
         // a filter must not reorder it.
-        assert_eq!(visible_indices("e", &rows()), vec![0, 1, 2]);
+        assert_eq!(visible("e"), vec![0, 1, 2]);
     }
 }
