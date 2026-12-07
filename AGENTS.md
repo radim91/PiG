@@ -319,6 +319,22 @@ Pi owns session storage. PiG is a reader and a commander, never a writer of sess
   `archived_chats` in `projects.toml`, while the session file stays exactly where Pi put
   it and remains visible in the Pi TUI. Revisit if Pi gains a delete command.
 - Archived chats still count toward a project's token totals — those tokens were spent.
+- **Chats untouched for `archive_after_days` (default 10) are archived automatically**
+  (`auto_archive.rs`), because a project accumulates chats faster than anyone prunes
+  them and the list is how chats are navigated. Still archiving, never deleting: the
+  session file is untouched, the chat stays in the archive dialog and in the Pi TUI,
+  and its tokens still count.
+
+  Age is the file's **mtime**, not the timestamp in its filename — that records
+  creation, so a chat started weeks ago and worked on this morning would be archived
+  out from under the user. The same reason the Recent section sorts by mtime.
+
+  Done when a project is **opened**, not on a timer: a chat vanishing from a list
+  being read is worse than one that was already gone on arrival. The open chat and any
+  chat carrying a background run are excluded whatever their mtime says, and a file
+  dated in the future is left alone — a clock change is not evidence of age. The count
+  is toasted, since a chat disappearing with no explanation reads as data loss.
+  `archive_after_days = 0` turns it off.
 
 ## Storage
 

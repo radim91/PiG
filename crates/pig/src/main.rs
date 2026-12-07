@@ -6,6 +6,7 @@
 mod agent_changes;
 mod app_state;
 mod attachment;
+mod auto_archive;
 mod background_runs;
 mod branching;
 mod chat_list;
@@ -136,6 +137,9 @@ struct Ui {
     bridge: Rc<RefCell<BridgeState>>,
     /// Whether a finished run raises a desktop notification.
     notify_on_finish: Rc<bool>,
+    /// Hide a chat from the sidebar once it has gone this long untouched.
+    /// `0` turns it off. Read at startup, like the model default.
+    archive_after_days: Rc<u32>,
     /// Slash commands the connected project offers, from `get_commands`.
     ///
     /// Per-project rather than global: extensions, skills and prompt templates
@@ -1467,6 +1471,68 @@ impl Ui {
         }
     }
 
+    /// Hide chats that have gone untouched for `archive_after_days`.
+    ///
+    /// Done when the project is opened, which is when the list is about to be
+    /// looked at, rather than on a timer: a chat disappearing from a list the
+    /// user is reading is worse than one that was already gone when they got
+    /// there. Returns the ids archived, so the caller can rescan and say so.
+    fn auto_archive(&self, project: &ProjectEntry, list: &chat_list::ChatList) -> Vec<String> {
+        let open = self
+            .sessions
+            .get(&project.id)
+            .and_then(|s| s.session_path.borrow().clone());
+        let running: Vec<String> = self
+            .background
+            .borrow()
+            .in_project(&project.id)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+
+        let stale = auto_archive::stale(
+            list.entries.iter().map(|e| auto_archive::Candidate {
+                session_id: &e.session_id,
+                modified: e.modified,
+                archived: e.archived,
+                in_use: Some(&e.path) == open.as_ref() || running.iter().any(|id| e.matches(id)),
+            }),
+            std::time::SystemTime::now(),
+            *self.archive_after_days,
+        );
+        if stale.is_empty() {
+            return stale;
+        }
+
+        let file = self.paths.projects_file();
+        let mut registry = match pi_client::project::ProjectRegistry::load(&file) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read project registry");
+                return Vec::new();
+            }
+        };
+        let Some(entry) = registry.get_mut(&project.id) else {
+            return Vec::new();
+        };
+        for id in &stale {
+            entry.archive_chat(id);
+        }
+        if let Err(e) = registry.save(&file) {
+            // Not silent: the list the user is about to see would disagree
+            // with what was written.
+            tracing::error!(error = %e, "failed to save the archive list");
+            return Vec::new();
+        }
+        tracing::info!(
+            project_id = %project.id,
+            count = stale.len(),
+            days = *self.archive_after_days,
+            "auto-archived chats that had gone untouched"
+        );
+        stale
+    }
+
     fn open_project(&self, project: &ProjectEntry) {
         let archived = self.archived_ids(&project.id);
         // Scanned into a local first: the body below calls `refresh_recent`,
@@ -1480,6 +1546,36 @@ impl Ui {
         );
         match scanned {
             Ok(list) => {
+                // Chats nobody has touched in a long time are hidden before
+                // the list is built, so the user never sees one vanish while
+                // reading it.
+                let archived_now = self.auto_archive(project, &list);
+                let list = if archived_now.is_empty() {
+                    list
+                } else {
+                    let archived = self.archived_ids(&project.id);
+                    chat_list::ChatList::scan_with_cache(
+                        &mut self.chat_cache.borrow_mut(),
+                        &self.sessions_root,
+                        &project.path,
+                        &archived,
+                    )
+                    .unwrap_or(list)
+                };
+                if !archived_now.is_empty() {
+                    // Said rather than done quietly: a chat disappearing from
+                    // the sidebar with no explanation reads as data loss, and
+                    // the archive dialog is where it went.
+                    self.window.present(&Presentation::Toast {
+                        message: format!(
+                            "Archived {} chat{} unused for {} days",
+                            archived_now.len(),
+                            if archived_now.len() == 1 { "" } else { "s" },
+                            *self.archive_after_days
+                        ),
+                    });
+                }
+
                 for (path, error) in &list.unreadable {
                     // A chat we cannot read is a real failure, not an empty list.
                     tracing::error!(path = %path.display(), error, "unreadable session file");
@@ -3869,6 +3965,7 @@ fn activate(
         commands: Rc::new(RefCell::new(Default::default())),
         project_files: Rc::new(RefCell::new(Default::default())),
         notify_on_finish: Rc::new(config.defaults.notify_on_finish),
+        archive_after_days: Rc::new(config.defaults.archive_after_days),
         bridge: Rc::new(RefCell::new(BridgeState::default())),
         tree_before: Rc::new(RefCell::new(Default::default())),
         runtime: Rc::new(runtime.clone()),
@@ -4426,6 +4523,42 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
 
         let chats = ui.chats.borrow().len();
         eprintln!("SELFTEST: {chats} chat(s) listed");
+
+        {
+            // The auto-archive rule against the real chat list. Reported at a
+            // one-day threshold rather than the configured one, which would
+            // print zero on a machine where nothing is old enough and prove
+            // nothing about the wiring. Nothing is written: this is the
+            // decision, not the action.
+            let open = ui
+                .sessions
+                .get(&project.id)
+                .and_then(|s| s.session_path.borrow().clone());
+            let list = ui.chats.borrow();
+            let picked = auto_archive::stale(
+                list.entries.iter().map(|e| auto_archive::Candidate {
+                    session_id: &e.session_id,
+                    modified: e.modified,
+                    archived: e.archived,
+                    in_use: Some(&e.path) == open.as_ref(),
+                }),
+                std::time::SystemTime::now(),
+                1,
+            );
+            let open_id = open.as_ref().and_then(|p| {
+                list.entries
+                    .iter()
+                    .find(|e| &e.path == p)
+                    .map(|e| e.session_id.clone())
+            });
+            eprintln!(
+                "SELFTEST: auto_archive setting={}d would_archive_at_1d={}/{} open_excluded={}",
+                *ui.archive_after_days,
+                picked.len(),
+                list.entries.len(),
+                open_id.is_none_or(|id| !picked.contains(&id))
+            );
+        }
 
         // Model controls are populated asynchronously after connecting.
         let mut waited = 0;

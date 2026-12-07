@@ -177,6 +177,13 @@ pub struct Defaults {
     /// v1 — deliberately not exposed in the preferences UI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pi_binary: Option<String>,
+    /// Hide a chat from the sidebar once it has gone untouched this long.
+    ///
+    /// Archiving only, never deleting: the session file stays where Pi put it
+    /// and the chat is still listed in the archive dialog and in the Pi TUI.
+    /// `0` turns it off.
+    #[serde(default = "default_archive_after_days")]
+    pub archive_after_days: u32,
 }
 
 impl Default for Defaults {
@@ -188,8 +195,13 @@ impl Default for Defaults {
             agent_rules: None,
             notify_on_finish: true,
             pi_binary: None,
+            archive_after_days: default_archive_after_days(),
         }
     }
+}
+
+fn default_archive_after_days() -> u32 {
+    10
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
