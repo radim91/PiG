@@ -1302,6 +1302,15 @@ during a run still ending it (`agent_settled { aborted: true }`, 0.05s later).
   separate `host-spawn` project — `flatpak-spawn` ships in every Flatpak runtime image,
   needs no extra dependency, and forwards stdio transparently across the extra process
   hop.
+- **The sandbox has no network unless asked for.** `--share=network` is not
+  implied by anything else: without it `/proc/net/route` inside the sandbox is
+  empty, so `local_address()` — which asks the OS which source address would
+  reach an off-link one — finds nothing and the phone bridge reports that there
+  is no LAN address, while the loopback bridge binds a socket nothing off this
+  machine could reach anyway. Measured both ways: empty route table before,
+  eleven routes after, and a listener bound inside the sandbox answered a
+  `curl` from the host over the LAN address. Note what it does *not* grant: the
+  agent's own network access is the host's, since `pi` runs there.
 - **The environment does not cross `flatpak-spawn`.** Measured: a variable
   exported in the sandbox and read back with
   `flatpak-spawn --host -- sh -c 'echo $VAR'` comes out empty, while

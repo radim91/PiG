@@ -17,6 +17,17 @@ finish-args:
   - --socket=fallback-x11
   - --device=dri
 
+  # The phone bridge binds a socket and has to be reachable from the LAN, and
+  # the provider test does an HTTP GET. Without this the sandbox has no network
+  # namespace at all: measured, /proc/net/route inside it is empty, so
+  # `local_address()` — which asks the OS which source address would reach an
+  # off-link one — finds nothing and the bridge reports "no LAN address".
+  #
+  # Note what this does *not* grant: the agent's own network access is the
+  # host's, since `pi` runs there via flatpak-spawn. This is only PiG's own
+  # sockets, which are the bridge listener and the provider connection test.
+  - --share=network
+
   # `pi` runs on the HOST via `flatpak-spawn --host --`, not inside the sandbox.
   # PiG bundles neither Node nor Pi. Consequence, accepted deliberately (see
   # AGENTS.md § Packaging): the agent and its tools execute unsandboxed with the
