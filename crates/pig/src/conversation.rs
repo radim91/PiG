@@ -384,6 +384,23 @@ impl Conversation {
         Change::Appended(self.turns.len() - 1)
     }
 
+    /// Mark the transcript as running again after it was reloaded.
+    ///
+    /// `load` clears the run state, because chats in a project share this
+    /// object and a stale `running` would mark a freshly opened chat as busy.
+    /// A chat that was left running in the background is the one case where
+    /// the run really does outlive the reload: its child kept working while
+    /// the user was elsewhere, so re-opening it has to put the spinner and
+    /// the Stop button back rather than show an idle chat that is about to
+    /// start producing output on its own.
+    ///
+    /// Not `awaiting_agent`: the run is past its warm-up by definition.
+    pub fn resume_running(&mut self) -> Change {
+        self.running = true;
+        self.awaiting_agent = false;
+        Change::RunState
+    }
+
     /// Report that the run could not start or was cut short.
     ///
     /// A failed prompt otherwise leaves the chat spinning forever: the run
@@ -1074,6 +1091,26 @@ mod tests {
 
         c.load(Vec::new());
         assert!(!c.is_running(), "a freshly loaded chat is not running");
+    }
+
+    #[test]
+    fn a_chat_reopened_while_it_still_works_keeps_its_run_state() {
+        // Re-opening a chat that was left running reloads it from the file,
+        // which clears `running`. Without putting it back the chat shows no
+        // spinner and no Stop button while its child is still working, and
+        // leaving it again would not detach it.
+        let mut c = Conversation::new();
+        c.load(Vec::new());
+        assert!(!c.is_running());
+
+        assert_eq!(c.resume_running(), Change::RunState);
+        assert!(c.is_running());
+        // Past the warm-up by definition: output has already been produced.
+        assert!(!c.is_awaiting_agent());
+
+        // A settle still ends it, exactly as for a run started here.
+        c.apply(&ev(json!({"type":"agent_settled"})));
+        assert!(!c.is_running());
     }
 
     #[test]

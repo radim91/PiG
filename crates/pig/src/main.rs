@@ -92,6 +92,15 @@ struct Ui {
     recent: Rc<RefCell<Vec<recent::RecentChat>>>,
     /// Chats still working after the user moved on, each on its own child.
     background: Rc<RefCell<background_runs::BackgroundRuns>>,
+    /// Chats whose background run finished while the user was looking
+    /// elsewhere, so the widgets they left behind are out of date.
+    ///
+    /// A finished run is only folded into the view when the chat is on
+    /// screen; otherwise the transcript still ends where the run was when it
+    /// was detached. Reloading every chat on every project switch would undo
+    /// the reason chats are not opened eagerly, so the few that are actually
+    /// stale are remembered instead.
+    stale_chats: Rc<RefCell<std::collections::HashSet<String>>>,
     /// Commands the user submitted that are still expecting their output.
     pending_commands: Rc<RefCell<command_output::PendingCommands>>,
     /// Files and directories per project, for `@` completion.
@@ -1368,6 +1377,10 @@ impl Ui {
         // so it renders before the connection is up.
         self.open_project(&project);
 
+        // Before the spawn decision below: a resumed child makes the project
+        // connected, and spawning another would displace it.
+        self.refresh_open_chat_after_absence(&project.id);
+
         // Highlight the chat this project was last viewing. Opening it has
         // to wait for the child, so it happens when the connection reports
         // Ready.
@@ -1535,6 +1548,18 @@ impl Ui {
     }
 
     fn detach_running_chat(&self, project_id: &str) -> Option<String> {
+        self.detach_running_chat_inner(project_id, true)
+    }
+
+    /// `spawn_replacement` is false when the caller is about to take a
+    /// detached child back: spawning one only to stop it a moment later costs
+    /// a process launch and leaves the project briefly connected to a child
+    /// nothing will ever use.
+    fn detach_running_chat_inner(
+        &self,
+        project_id: &str,
+        spawn_replacement: bool,
+    ) -> Option<String> {
         let session = self.sessions.get(project_id)?;
         if !session.is_running() {
             return None;
@@ -1599,8 +1624,105 @@ impl Ui {
         );
 
         // Start the replacement immediately: the user is about to use it.
-        self.start_project(&project);
+        if spawn_replacement {
+            self.start_project(&project);
+        }
         Some(session_id)
+    }
+
+    /// Take a chat that was left running back onto the project's child.
+    ///
+    /// The run is carried by a child of its own under `project#session`, and
+    /// events from that key are not rendered — they belong to a chat the user
+    /// was not looking at. Returning to the chat makes that child the
+    /// project's again, so the rest of the run arrives under the project id
+    /// and is folded into the transcript by the ordinary path.
+    ///
+    /// The alternative — leaving it detached and pointing the project's idle
+    /// replacement at the same session file — puts two children on one file,
+    /// whose entry writes then interleave.
+    ///
+    /// Returns `true` when the chat is now live on the project's child, in
+    /// which case no `switch_session` is needed: it is already there.
+    fn resume_background_chat(&self, project_id: &str, session_id: &str) -> bool {
+        let Some(run) = self.background.borrow().get(session_id).cloned() else {
+            return false;
+        };
+
+        // The replacement spawned when the user left is idle, and is about to
+        // be displaced by the child that is actually working. Stopped first:
+        // `reattach` overwrites the project's entry, which would otherwise
+        // leave a pi process running with nothing able to reach it.
+        self.host.borrow_mut().stop(project_id);
+        if !self.host.borrow_mut().reattach(&run.host_key, project_id) {
+            tracing::warn!(project_id, session_id, "no detached child to resume");
+            // The project is now childless; a fresh one is better than none.
+            if let Some(project) = self.project(project_id) {
+                self.start_project(&project);
+            }
+            return false;
+        }
+
+        self.background.borrow_mut().remove(session_id);
+        // The reattached child is live, whatever the project's state said
+        // while it had none of its own.
+        let _ = self
+            .state
+            .borrow_mut()
+            .set_connection(project_id, ConnectionState::Ready);
+        self.refresh_recent();
+        tracing::info!(
+            project_id,
+            session_id,
+            "resumed a chat that was running in the background"
+        );
+        true
+    }
+
+    /// Bring the chat already on screen up to date after the user was away.
+    ///
+    /// Switching *projects* detaches a busy chat exactly as switching chats
+    /// does, but coming back to the project deliberately opens nothing — so
+    /// the chat's widgets stay on screen while its run reports under a host
+    /// key whose events are dropped. Without this it looks frozen: no
+    /// spinner, no output, for a run that is working the whole time.
+    fn refresh_open_chat_after_absence(&self, project_id: &str) {
+        let Some(session) = self.sessions.get(project_id) else {
+            return;
+        };
+        let Some(path) = session.session_path.borrow().clone() else {
+            return;
+        };
+        let Some(session_id) = self
+            .chats
+            .borrow()
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.session_id.clone())
+        else {
+            return;
+        };
+
+        if self.background.borrow().is_running(&session_id) {
+            if self.resume_background_chat(project_id, &session_id) {
+                // What the run wrote while it was detached is in the file and
+                // not in the widgets; the rest of it will stream in now that
+                // its child reports under the project id again.
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    session.load(messages_of(&text, &path));
+                }
+                session.resume_running();
+            }
+            return;
+        }
+
+        // It finished while the user was elsewhere, so the tail of the run
+        // was never rendered.
+        let stale = self.stale_chats.borrow().contains(&session_id);
+        if stale {
+            self.reload_open_chat_if(project_id, &session_id);
+        }
     }
 
     /// A background chat has stopped: release its child and repaint.
@@ -1614,19 +1736,87 @@ impl Ui {
         self.host.borrow_mut().stop(&run.host_key);
         self.refresh_recent();
 
+        // Even if that chat is not on screen, the widgets it left behind are
+        // now out of date: everything the run produced after it was detached
+        // was dropped. Noted so returning to it reloads once.
+        self.stale_chats
+            .borrow_mut()
+            .insert(session_id.to_string());
+
         if self.is_current(&run.project_id) {
             self.refresh_chats_preserving(&run.project_id, None);
+            // The chat may be the one on screen: its events were dropped
+            // while it was detached, so the transcript still ends where the
+            // run was when the user walked away. Reload it from the file Pi
+            // has just finished writing, or the answer stays invisible until
+            // the chat is switched away from and back.
+            self.reload_open_chat_if(&run.project_id, session_id);
+        }
+    }
+
+    /// Re-read the open chat's transcript from disk, if it is `session_id`.
+    fn reload_open_chat_if(&self, project_id: &str, session_id: &str) {
+        let Some(session) = self.sessions.get(project_id) else {
+            return;
+        };
+        let Some(path) = session.session_path.borrow().clone() else {
+            return;
+        };
+        let open = self
+            .chats
+            .borrow()
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .map(|e| e.session_id.clone());
+        if open.as_deref() != Some(session_id) {
+            return;
+        }
+        self.stale_chats.borrow_mut().remove(session_id);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => session.load(messages_of(&text, &path)),
+            Err(e) => {
+                tracing::error!(error = %e, path = %path.display(), "cannot reload session")
+            }
         }
     }
 
     /// Switch the project's child to a chat and load its transcript.
     fn open_chat(&self, project_id: &str, entry: &chat_list::ChatEntry) {
+        // Selecting the chat that is already open must not touch the child.
+        // `detach_running_chat` would park the run on a child of its own and
+        // `switch_session` would then abort it — for a click that asked for
+        // nothing. Measured: selecting a project resumes its background chat,
+        // and the sidebar re-opens the highlighted row 0.16ms later, which
+        // detached it again immediately and left the chat looking frozen.
+        let already_open = self
+            .sessions
+            .get(project_id)
+            .and_then(|s| s.session_path.borrow().clone())
+            .is_some_and(|open| open == entry.path);
+        if already_open {
+            // Still bring it up to date: it may have been detached and
+            // finished while the user was in another project.
+            self.refresh_open_chat_after_absence(project_id);
+            self.show_chat(project_id);
+            return;
+        }
+
         // Where the reader had got to, before the view is reused for another
         // chat.
         self.save_chat_scroll(project_id);
 
+        // Is the chat being opened one that was left running? Decided before
+        // detaching the current one, so the replacement child that detaching
+        // would spawn is skipped: the resumed child takes that place.
+        let resuming = self.background.borrow().is_running(&entry.session_id);
+
         // Leaving a busy chat must not abort it.
-        self.detach_running_chat(project_id);
+        self.detach_running_chat_inner(project_id, !resuming);
+
+        // Coming *back* to one must not leave it mute: its run is on a child
+        // of its own, whose events are not rendered.
+        let resumed = resuming && self.resume_background_chat(project_id, &entry.session_id);
 
         // Rescan on the next `@`: opening a chat is when the user is most
         // likely to have just created or renamed something.
@@ -1647,52 +1837,45 @@ impl Ui {
         // its `agent_settled { aborted: true }` lands ~7ms *after* the
         // command. Marked before sending so that tail is attributed to the
         // chat being left, not the one being opened.
-        session.begin_switch();
+        if resumed {
+            // The resumed child is already on this session — switching it
+            // would abort the very run that was preserved by detaching it.
+            self.host
+                .borrow_mut()
+                .send_sequence_queued(project_id, vec![ProjectCommand::GetSessionStats]);
+        } else {
+            session.begin_switch();
 
-        // Queued, not fire-and-forget: leaving a busy chat detaches its child
-        // and starts a replacement, and spawning is asynchronous (trust is
-        // resolved through a callback first). Measured, the switch was
-        // dropped 0.3ms before the new child registered — 33 times in one
-        // session — leaving the view on a chat the child was not on.
-        self.host.borrow_mut().send_sequence_queued(
-            project_id,
-            vec![
-                ProjectCommand::SwitchSession(entry.path.clone()),
-                ProjectCommand::GetSessionStats,
-            ],
-        );
+            // Queued, not fire-and-forget: leaving a busy chat detaches its
+            // child and starts a replacement, and spawning is asynchronous
+            // (trust is resolved through a callback first). Measured, the
+            // switch was dropped 0.3ms before the new child registered — 33
+            // times in one session — leaving the view on a chat the child was
+            // not on.
+            self.host.borrow_mut().send_sequence_queued(
+                project_id,
+                vec![
+                    ProjectCommand::SwitchSession(entry.path.clone()),
+                    ProjectCommand::GetSessionStats,
+                ],
+            );
+        }
 
         // Render from the file immediately; `switch_session` only confirms the
         // child followed us, and the file is the same data Pi just loaded.
         match std::fs::read_to_string(&entry.path) {
-            Ok(text) => {
-                let tree = pi_client::session::SessionTree::parse(&text);
-                if !tree.malformed.is_empty() {
-                    tracing::warn!(
-                        count = tree.malformed.len(),
-                        path = %entry.path.display(),
-                        "session file has records PiG could not decode"
-                    );
-                }
-                let leaf = tree.leaf_id().map(str::to_owned);
-                let messages: Vec<pi_client::rpc::Message> = match leaf {
-                    // Only the active branch is the conversation; abandoned
-                    // branches live in the file but are not the current chat.
-                    Some(leaf) => tree
-                        .path_to_root(&leaf)
-                        .into_iter()
-                        .filter_map(|e| e.message().cloned())
-                        .collect(),
-                    None => Vec::new(),
-                };
-                session.load(messages);
-            }
+            Ok(text) => session.load(messages_of(&text, &entry.path)),
             Err(e) => {
                 tracing::error!(error = %e, path = %entry.path.display(), "cannot read session");
                 self.window.present(&Presentation::Toast {
                     message: format!("Could not open chat: {e}"),
                 });
             }
+        }
+
+        // After the load, which clears run state: the run is still going.
+        if resumed {
+            session.resume_running();
         }
 
         self.window.set_content_title(&entry.title, &entry.subtitle);
@@ -3338,6 +3521,29 @@ const STALE_SWITCH: std::time::Duration = std::time::Duration::from_secs(10);
 
 const APP_ID: &str = "dev.radim91.PiG";
 
+/// The active branch of a session file, as messages.
+///
+/// Only the path to the leaf: abandoned branches live in the file but are not
+/// the current chat.
+fn messages_of(text: &str, path: &std::path::Path) -> Vec<pi_client::rpc::Message> {
+    let tree = pi_client::session::SessionTree::parse(text);
+    if !tree.malformed.is_empty() {
+        tracing::warn!(
+            count = tree.malformed.len(),
+            path = %path.display(),
+            "session file has records PiG could not decode"
+        );
+    }
+    match tree.leaf_id().map(str::to_owned) {
+        Some(leaf) => tree
+            .path_to_root(&leaf)
+            .into_iter()
+            .filter_map(|e| e.message().cloned())
+            .collect(),
+        None => Vec::new(),
+    }
+}
+
 fn main() -> glib::ExitCode {
     let paths = match Paths::from_env() {
         Ok(p) => p,
@@ -3548,6 +3754,7 @@ fn activate(
         runtime: Rc::new(runtime.clone()),
         pending_commands: Rc::new(RefCell::new(Default::default())),
         background: Rc::new(RefCell::new(Default::default())),
+        stale_chats: Rc::new(RefCell::new(Default::default())),
         recent: Rc::new(RefCell::new(Vec::new())),
     };
 

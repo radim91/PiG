@@ -115,6 +115,12 @@ impl ChatSession {
         self.view.apply(&self.conversation.borrow(), &change);
     }
 
+    /// Put the run state back after reloading a chat that is still working.
+    pub fn resume_running(&self) {
+        let change = self.conversation.borrow_mut().resume_running();
+        self.view.apply(&self.conversation.borrow(), &change);
+    }
+
     /// Mark the in-flight run as failed, with a visible reason.
     pub fn fail_run(&self, reason: &str) {
         let change = self.conversation.borrow_mut().fail_run(reason);

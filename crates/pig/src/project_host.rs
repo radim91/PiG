@@ -373,6 +373,24 @@ impl ProjectHost {
         true
     }
 
+    /// Move a detached child back onto its project's key.
+    ///
+    /// The reverse of [`Self::detach`], used when the user returns to a chat
+    /// that was left running: the child carrying the run becomes the
+    /// project's child again, so its events arrive under the project id and
+    /// are rendered by the ordinary path. The caller must stop whatever child
+    /// the project is holding first, or it would be dropped from the map
+    /// without being killed.
+    ///
+    /// Returns `false` when there is no child under `from_key`.
+    pub fn reattach(&mut self, from_key: &str, project_id: &str) -> bool {
+        debug_assert!(
+            !self.children.contains_key(project_id),
+            "reattach would orphan the project's current child"
+        );
+        self.detach(from_key, project_id)
+    }
+
     /// Register a freshly spawned child so commands can reach it.
     pub fn register_child(&mut self, project_id: &str, child: ChildHandle) {
         self.children.insert(project_id.to_string(), child.clone());
@@ -1175,6 +1193,34 @@ mod tests {
         assert!(host.is_connected("p1#s1"));
         assert!(host.send("p1#s1", ProjectCommand::Abort));
         assert!(!host.send("p1", ProjectCommand::Abort));
+    }
+
+    #[test]
+    fn a_detached_child_can_be_taken_back_by_its_project() {
+        // Returning to a chat left running: its child becomes the project's
+        // again, so its events arrive under the project id and are rendered.
+        let rt = RuntimeHandle::new().unwrap();
+        let (mut host, _rx) = ProjectHost::new(rt.clone(), SpawnConfig::new("/tmp"));
+        let (transport, _events) = rt.handle().block_on(async {
+            let mut cfg = SpawnConfig::new(std::env::temp_dir());
+            cfg.binary = "sh".into();
+            cfg.extra_args = vec!["-c".into(), "sleep 2".into()];
+            Transport::spawn(&cfg).await.expect("spawn stub")
+        });
+        host.register_child("p1", Arc::new(transport));
+        host.set_state("p1", ConnectionState::Ready);
+        assert!(host.detach("p1", "p1#s1"));
+
+        assert!(host.reattach("p1#s1", "p1"));
+        assert!(host.is_connected("p1"));
+        assert!(!host.is_connected("p1#s1"));
+        assert!(host.send("p1", ProjectCommand::Abort));
+        // Nothing is left behind under the detached key.
+        assert!(!host.send("p1#s1", ProjectCommand::Abort));
+
+        // A key carrying nothing cannot be reattached, and says so rather
+        // than leaving the project silently childless.
+        assert!(!host.reattach("p1#nope", "p2"));
     }
 
     #[test]
