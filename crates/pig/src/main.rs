@@ -283,6 +283,46 @@ impl Ui {
             }
             drop(bridge);
             ui.refresh_bridge_panel();
+            ui.watch_bridge_clients();
+        });
+    }
+
+    /// Repaint the bridge section when a device connects or disconnects.
+    ///
+    /// Polled rather than pushed: the registry lives on the runtime and the
+    /// panel on the GTK thread, and a channel per connection would be more
+    /// machinery than a list that changes a few times an hour deserves.
+    /// Three seconds is far below "did my phone connect?" patience and far
+    /// above anything that costs measurable work.
+    ///
+    /// Repaints only when the list actually changes: rebuilding the details
+    /// panel on a timer would fight the user scrolling it.
+    fn watch_bridge_clients(&self) {
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let mut previous = String::new();
+            loop {
+                glib::timeout_future(std::time::Duration::from_secs(3)).await;
+
+                let signature = {
+                    let bridge = ui.bridge.borrow();
+                    let Some(running) = bridge.running.as_ref() else {
+                        // The bridge was turned off; this watcher is done,
+                        // and a new one starts with the next bridge.
+                        return;
+                    };
+                    running
+                        .clients()
+                        .iter()
+                        .map(|c| c.id.clone())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                if signature != previous {
+                    previous = signature;
+                    ui.refresh_bridge_panel();
+                }
+            }
         });
     }
 
@@ -647,11 +687,19 @@ impl Ui {
     /// The bridge's section of the details panel, wired to its actions.
     fn bridge_section(&self) -> Option<gtk::Widget> {
         let state = self.bridge.borrow().ui.clone();
+        let clients = self
+            .bridge
+            .borrow()
+            .running
+            .as_ref()
+            .map(|b| b.clients())
+            .unwrap_or_default();
 
         let toggle_ui = self.clone();
         let expose_ui = self.clone();
         Some(ui::bridge_panel::section(
             &state,
+            &clients,
             move |on| {
                 let runtime = toggle_ui.runtime.clone();
                 toggle_ui.set_bridge_running(on, &runtime);
@@ -5900,6 +5948,84 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     // Legitimate when offline; the loopback checks above
                     // still cover the path that does not need a network.
                     eprintln!("SELFTEST: bridge no lan address");
+                }
+
+                // Who is watching, through the real server: the panel's
+                // count comes from live connections, so a stub would prove
+                // nothing about it.
+                {
+                    let before = ui
+                        .bridge
+                        .borrow()
+                        .running
+                        .as_ref()
+                        .map(|b| b.clients().len())
+                        .unwrap_or(0);
+                    let url = match &ui.bridge.borrow().ui {
+                        ui::bridge_panel::BridgeUi::On { port, .. } => {
+                            Some(format!("http://127.0.0.1:{port}/api/stream"))
+                        }
+                        _ => None,
+                    };
+                    let token = ui
+                        .bridge
+                        .borrow()
+                        .running
+                        .as_ref()
+                        .map(|b| b.token().to_string());
+                    if let (Some(url), Some(token)) = (url, token) {
+                        // A raw socket rather than an HTTP client: `pig`
+                        // has no HTTP dependency, and what is being tested
+                        // is that an *open connection* is counted.
+                        let port = url
+                            .rsplit_once(':')
+                            .and_then(|(_, rest)| rest.split('/').next())
+                            .and_then(|p| p.parse::<u16>().ok())
+                            .unwrap_or(0);
+                        let holder = std::thread::spawn(move || {
+                            use std::io::Write;
+                            let Ok(mut socket) = std::net::TcpStream::connect(("127.0.0.1", port))
+                            else {
+                                return;
+                            };
+                            let request = format!(
+                                "GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                                 Authorization: Bearer {token}\r\n\
+                                 User-Agent: Mozilla/5.0 (iPhone) Safari\r\n\r\n"
+                            );
+                            let _ = socket.write_all(request.as_bytes());
+                            let _ = socket.flush();
+                            std::thread::sleep(std::time::Duration::from_millis(1200));
+                        });
+                        for _ in 0..20 {
+                            tick().await;
+                        }
+                        let listed = ui
+                            .bridge
+                            .borrow()
+                            .running
+                            .as_ref()
+                            .map(|b| b.clients())
+                            .unwrap_or_default();
+                        eprintln!(
+                            "SELFTEST: bridge viewers before={before} during={} summary={:?} line={:?}",
+                            listed.len(),
+                            ui::bridge_panel::viewers_summary(&listed),
+                            listed.first().map(ui::bridge_panel::viewer_line),
+                        );
+                        let _ = holder.join();
+                        for _ in 0..10 {
+                            tick().await;
+                        }
+                        let after = ui
+                            .bridge
+                            .borrow()
+                            .running
+                            .as_ref()
+                            .map(|b| b.clients().len())
+                            .unwrap_or(0);
+                        eprintln!("SELFTEST: bridge viewers after={after}");
+                    }
                 }
 
                 ui.set_bridge_running(false, &runtime);

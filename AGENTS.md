@@ -870,6 +870,34 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   Ten wrong guesses lock out for a minute; a missing token is not counted, since a
   browser's first request legitimately has none.
 
+  **Who is connected is shown under the QR code** (`bridge/clients.rs`).
+  "Anyone on this network with the link can read this chat" only means
+  something if the user can also see whether anybody *is*: an exposed bridge
+  with nobody on it and one with a phone in the next room otherwise look
+  identical. The panel states the count — zero included — and one line per
+  viewer: a short handle, the device class, the address, and how long it has
+  been connected.
+
+  A viewer is one live `/api/stream` connection, registered by a guard moved
+  into the stream body, so it leaves the list exactly when hyper drops that
+  body — a phone that sleeps or loses Wi-Fi needs no timeout, and a timeout
+  would either forget a live viewer or keep a dead one.
+
+  The handle is the address's last octet plus a per-bridge counter, not a
+  fingerprint: it exists to name a row and to tell two phones (or the same
+  phone reconnecting) apart, and it deliberately does not survive a
+  reconnect. The device class comes from the User-Agent, which is
+  self-reported and attacker-controlled, so it is matched against a short
+  list and anything else is "Unknown device" rather than reaching the UI
+  verbatim. Order matters in that matching: an iPad says "Macintosh" and
+  every Android browser says "Linux".
+
+  Polled every three seconds and repainted only when the list changes: the
+  registry lives on the runtime and the panel on the GTK thread, a channel
+  per connection is more machinery than a list that changes a few times an
+  hour deserves, and rebuilding the details panel on a timer would fight the
+  user scrolling it.
+
   `local_address()` finds the LAN address by asking the OS which source address would
   reach an off-link one (RFC 5737 TEST-NET-1, UDP, no packet sent). This avoids an
   interface-enumeration dependency and picks the interface that actually carries

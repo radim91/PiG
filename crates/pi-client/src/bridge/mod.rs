@@ -6,6 +6,7 @@
 
 pub mod addr;
 pub mod auth;
+pub mod clients;
 pub mod feed;
 pub mod server;
 pub mod state;

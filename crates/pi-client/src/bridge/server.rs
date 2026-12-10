@@ -14,6 +14,7 @@
 
 use super::addr::Exposure;
 use super::auth::{self, Throttle, Token};
+use super::clients::{Client, Clients};
 use super::state::Mirror;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Bytes, Frame};
@@ -36,6 +37,7 @@ pub struct Bridge {
     pub addr: SocketAddr,
     pub exposure: Exposure,
     token: Token,
+    clients: Arc<Clients>,
     shutdown: tokio::sync::oneshot::Sender<()>,
     /// Resolves once the accept loop has dropped the listener.
     stopped: tokio::sync::oneshot::Receiver<()>,
@@ -45,6 +47,14 @@ impl Bridge {
     /// The token, for building the QR URL.
     pub fn token(&self) -> &str {
         self.token.expose()
+    }
+
+    /// Who is watching right now.
+    ///
+    /// "Anyone on this network with the link can read this chat" is only a
+    /// meaningful warning if the user can also see whether anybody is.
+    pub fn clients(&self) -> Vec<Client> {
+        self.clients.list()
     }
 
     /// Stop serving, and wait for the socket to be released.
@@ -64,6 +74,7 @@ struct Context {
     token: Token,
     throttle: Mutex<Throttle>,
     mirror: Arc<Mirror>,
+    clients: Arc<Clients>,
 }
 
 /// Start the bridge on `exposure`:`port`.
@@ -75,10 +86,12 @@ pub async fn start(exposure: Exposure, port: u16, mirror: Arc<Mirror>) -> std::i
     let listener = TcpListener::bind(exposure.bind_addr(port)).await?;
     let addr = listener.local_addr()?;
 
+    let clients = Arc::new(Clients::new());
     let context = Arc::new(Context {
         token: token.clone(),
         throttle: Mutex::new(Throttle::new()),
         mirror,
+        clients: Arc::clone(&clients),
     });
 
     let (shutdown, mut rx) = tokio::sync::oneshot::channel();
@@ -119,6 +132,7 @@ pub async fn start(exposure: Exposure, port: u16, mirror: Arc<Mirror>) -> std::i
         addr,
         exposure,
         token,
+        clients,
         shutdown,
         stopped,
     })
@@ -177,17 +191,37 @@ async fn route(
 
     match path.as_str() {
         "/api/state" => json(r#"{"ok":true}"#),
-        "/api/stream" => stream(context),
+        "/api/stream" => {
+            let user_agent = req
+                .headers()
+                .get(hyper::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            stream(context, peer, user_agent)
+        }
         _ => status(StatusCode::NOT_FOUND, "not found"),
     }
 }
 
 /// Server-sent events: the snapshot, then everything that follows.
-fn stream(context: Arc<Context>) -> Response<BoxBody> {
+fn stream(
+    context: Arc<Context>,
+    peer: SocketAddr,
+    user_agent: Option<String>,
+) -> Response<BoxBody> {
     let mut receiver = context.mirror.subscribe();
     let snapshot = context.mirror.snapshot();
 
+    // Registered for exactly as long as the stream body lives. Moved into
+    // the generator below rather than held here: hyper drops the body when
+    // the connection ends, however it ends, which is the only event that
+    // reliably means "this phone stopped watching". A list maintained by
+    // anything else would need a timeout, and a timeout either forgets a
+    // live viewer or keeps a dead one.
+    let registration = context.clients.register(peer.ip(), user_agent.as_deref());
+
     let events = async_stream::stream! {
+        let _registration = registration;
         // A comment frame first, before anything else can block. Measured:
         // with an empty mirror — a chat where nothing has happened yet —
         // hyper sends no response headers until the body produces its first
@@ -505,5 +539,53 @@ mod tests {
         assert_eq!(text.matches("\n\n").count(), 1, "{text:?}");
         // The newlines survive, escaped, so the phone renders them.
         assert!(payload.contains("\\n"), "{payload:?}");
+    }
+
+    #[tokio::test]
+    async fn a_connected_viewer_is_listed_while_its_stream_is_open() {
+        // What the panel reports has to come from the connection itself:
+        // the user is being told whether anybody is reading their chat.
+        let mirror = Arc::new(Mirror::new());
+        let bridge = start(Exposure::Loopback, 0, mirror).await.expect("bridge");
+        assert!(bridge.clients().is_empty(), "nobody has connected yet");
+
+        let url = format!("http://{}/api/stream", bridge.addr);
+        let token = bridge.token().to_string();
+        let client = reqwest::Client::new();
+        let response = client
+            .get(&url)
+            .bearer_auth(&token)
+            .header(reqwest::header::USER_AGENT, "Mozilla/5.0 (iPhone) Safari")
+            .send()
+            .await
+            .expect("stream opens");
+        assert!(response.status().is_success());
+
+        // The registration happens when the body starts; give the task a
+        // moment to be polled.
+        let mut listed = Vec::new();
+        for _ in 0..50 {
+            listed = bridge.clients();
+            if !listed.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(listed.len(), 1, "the open stream must be listed");
+        assert_eq!(listed[0].device, "iPhone · Safari");
+        assert!(listed[0].address.is_loopback());
+
+        drop(response);
+        for _ in 0..50 {
+            if bridge.clients().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            bridge.clients().is_empty(),
+            "a dropped connection must leave the list"
+        );
+        bridge.stop().await;
     }
 }
