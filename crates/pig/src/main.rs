@@ -5474,6 +5474,21 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 tick().await;
                 waited += 1;
             }
+
+            // What the round trip produced. Printed rather than assumed:
+            // the whole point of sending a real prompt is that the answer
+            // reaches the transcript, and "it did not hang" is not that.
+            let conversation = session.conversation.borrow();
+            let last = conversation.turns().last();
+            eprintln!(
+                "SELFTEST: reply settled={} turns={} text={:?}",
+                !session.is_running(),
+                conversation.turns().len(),
+                last.map(|t| {
+                    let text = t.text();
+                    text.chars().take(60).collect::<String>()
+                }),
+            );
         }
 
         // Report the new layout so it can be checked without a screenshot.
@@ -7171,7 +7186,10 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     let (x, w) = ui.window.details_panel_bounds();
                     x + w <= ui.window.window.width() as f32 + 1.0 && w > 0.0
                 },
-                position("Usage") == Some(0),
+                // Only meaningful when there is a Usage section at all: a
+                // chat with no usage yet has none, and "false" there would
+                // report a layout fault that is not one.
+                position("Usage").is_none_or(|p| p == 0),
                 position("Git").is_none_or(|git| git + 1 == sections.len()),
             );
         }

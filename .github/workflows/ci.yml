@@ -42,10 +42,9 @@ jobs:
       - name: Integration tests against a real pi (skipped without it)
         run: cargo test -p pi-client --test live_pi -- --test-threads=1
 
-      # The self-test drives the real widgets. It needs a display and a `pi`
-      # to connect to; without one it reports the failure rather than
-      # pretending to pass, so it is informational here and authoritative when
-      # run locally through `scripts/check.sh`.
-      - name: Self-test (informational)
-        continue-on-error: true
-        run: xvfb-run -a env PIG_SELFTEST=1 PIG_SELFTEST_FAST=1 cargo run --release -p pig
+      # The self-test drives the real widgets, which is where every chat bug
+      # reported so far has been. It used to be informational because CI has
+      # no `pi` to connect to; `scripts/fake-pi.py` stands in for one, and a
+      # throwaway HOME supplies the project and chats, so this is now a gate.
+      - name: Self-test (sandboxed, fake agent)
+        run: xvfb-run -a scripts/selftest-sandbox.sh PIG_SELFTEST_FAST=1

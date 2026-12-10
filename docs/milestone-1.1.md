@@ -1,9 +1,10 @@
 # Milestone 1.1
 
-Status: **1, 2, 3, 4 and 6 are done** (composer drafts, send-again, find in
-all chats, per-project rules, attachment thumbnails). 5, 7 and 8 are not
-started; 5 waits on a single-slot local server being available to verify
-against.
+Status: **everything except 5 is done** — composer drafts, send-again, find
+in all chats, per-project rules, attachment thumbnails, the self-test as a
+real CI gate, and a Flatpak variant of it. 5 waits on a single-slot local
+server being available to verify against: its whole point is behaviour that
+can only be shown with one.
 
 **Theme: nothing you typed or started gets lost, and you can find it again.**
 
@@ -84,7 +85,7 @@ answerable without removing it and doing it again.
 
 ## Worth doing, not user-facing
 
-### 7. Make the self-test a real CI gate
+### 7. Make the self-test a real CI gate — done
 
 It is `continue-on-error` in CI because there is no `pi` there. A small fake
 `pi --mode rpc` — handshake plus a canned transcript — would turn the whole
@@ -93,7 +94,7 @@ click-path into a gate rather than a courtesy.
 Every chat bug reported in the first month was in that path, and every one was
 found by a person running the self-test by hand.
 
-### 8. A Flatpak variant of the self-test
+### 8. A Flatpak variant of the self-test — done
 
 Both Flatpak-only bugs were invisible to every test we have:
 

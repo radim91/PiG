@@ -556,6 +556,32 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   takes minutes. `PIG_SELFTEST_FAST=1` skips that round trip: the layout and widget
   checks need none of it, and the run drops from ~5 minutes to under 10 seconds. Use
   the full run only when the transcript itself is what is being verified.
+- **The self-test runs twice**: once against the real `pi` and the real
+  configuration (`scripts/check.sh`'s last step, which is what catches
+  anything about *pi's* behaviour), and once sandboxed —
+  `scripts/selftest-sandbox.sh`, a throwaway HOME plus `scripts/fake-pi.py`
+  standing in for the agent. The sandboxed run needs no `pi`, no display
+  beyond `xvfb`, and touches nothing of the user's, so it is a CI **gate**
+  rather than the courtesy `continue-on-error` it used to be.
+
+  The fake is deliberately **not** a model of pi. Every "measured against pi
+  1.8.0" note in this document was taken against the real binary, and a fake
+  that encoded those measurements would turn them into assumptions that agree
+  with themselves forever. `live_pi` remains where pi's behaviour is checked;
+  the fake exists so the *GTK* side cannot regress unnoticed. It is reached
+  through `[defaults] pi_binary`, which is config-file-only by design and is
+  exactly what makes this possible without a test-only flag.
+
+  `scripts/selftest-flatpak.sh` runs the same thing **inside the installed
+  Flatpak** (`scripts/flatpak-install.sh --selftest`). Both Flatpak-only
+  faults found so far were invisible to every test outside the sandbox — a
+  `--filesystem=` flatpak rejects outright, and the environment not crossing
+  `flatpak-spawn` — so it asserts the two things that distinguish that
+  environment: the child is spawned through `flatpak-spawn --host`, and
+  `PIG_POLICY_FILE` reaches it as an `--env=` argument. It backs up and
+  restores the installed app's own configuration, since it runs against the
+  app the user also uses.
+
 - `scripts/check.sh` is the gate: `cargo fmt --check`, `cargo clippy -D warnings -A
   dead_code` (dead code is allowed because much of the codebase exists for the
   self-test and unit tests, which clippy does not count as uses), `cargo test

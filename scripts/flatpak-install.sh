@@ -49,6 +49,18 @@ seed "${XDG_CONFIG_HOME:-$HOME/.config}/pig/config.toml" "$app/config/pig/config
 seed "${XDG_DATA_HOME:-$HOME/.local/share}/pig/projects.toml" "$app/data/pig/projects.toml"
 seed "${XDG_STATE_HOME:-$HOME/.local/state}/pig/state.toml" "$app/.local/state/pig/state.toml"
 
+# The sandbox is a different environment, and the two Flatpak-only faults
+# found so far — a `--filesystem=` flatpak rejects outright, and the
+# environment not crossing `flatpak-spawn` — were invisible to every test
+# that runs outside it. `--selftest` runs the UI self-test *inside* the
+# installed app, against the fake agent, so that class of bug is caught by
+# a command rather than by a user.
+if [ "${1:-}" = "--selftest" ] || [ "${2:-}" = "--selftest" ]; then
+    echo
+    echo "running the self-test inside the sandbox"
+    exec "$(dirname "$0")/selftest-flatpak.sh"
+fi
+
 echo
 echo "installed: $(flatpak --user info dev.radim91.PiG 2>/dev/null | sed -n '2p;3p' | tr '\n' ' ')"
 echo "run with:  pig        (wrapper in ~/.local/bin)"

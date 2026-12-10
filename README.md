@@ -65,6 +65,13 @@ scripts/check.sh            # fmt, clippy, tests, live pi, self-test
 scripts/check.sh --full     # the same, with a real model round trip
 ```
 
+Without a real `pi`, a display of your own, or any of your configuration:
+
+```bash
+scripts/selftest-sandbox.sh PIG_SELFTEST_FAST=1   # throwaway HOME, fake agent
+scripts/flatpak-install.sh --selftest             # the same, inside the sandbox
+```
+
 Individually:
 
 ```bash

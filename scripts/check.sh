@@ -76,6 +76,17 @@ selftest() {
     return $status
 }
 
+# The same self-test against a throwaway HOME and a fake agent. This is the
+# one that can run anywhere — no real `pi`, no real chats — which is what
+# makes it a gate rather than a courtesy.
+sandboxed() {
+    local args=()
+    [ "$mode" = "--fast" ] && args=(PIG_SELFTEST_FAST=1)
+    scripts/selftest-sandbox.sh "${args[@]}" >/dev/null
+}
+
+step "self-test, sandboxed" sandboxed
+
 step "self-test ($mode)" selftest
 
 printf '\n'
