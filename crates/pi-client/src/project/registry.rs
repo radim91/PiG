@@ -53,6 +53,15 @@ pub struct Project {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_level: Option<String>,
+    /// Extra system-prompt rules for this project only.
+    ///
+    /// **Added to** `config.toml`'s global rules rather than replacing them:
+    /// measured against pi 1.8.0, repeating `--append-system-prompt` applies
+    /// every occurrence — asked with two rules, the reply obeyed both. So a
+    /// project says what is true of *this* repository without having to
+    /// restate everything true of all of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_rules: Option<String>,
     /// Absent inherits `config.toml`'s `[defaults] permission_policy`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_policy: Option<PermissionPolicy>,
@@ -90,6 +99,7 @@ impl Project {
             accent: None,
             model: None,
             thinking_level: None,
+            agent_rules: None,
             permission_policy: None,
             archived_chats: Vec::new(),
         }

@@ -264,6 +264,15 @@ pub struct ProjectState {
     /// they remember the words.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub chat_scroll: std::collections::BTreeMap<String, f64>,
+    /// Half-written messages, per chat.
+    ///
+    /// Switching chats is constant once background runs work, and an
+    /// unfinished message was the last thing PiG dropped without saying so.
+    /// Volatile and UI-owned, so it belongs here rather than in the
+    /// registry: it changes on every chat switch, like the scroll position
+    /// beside it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub drafts: std::collections::BTreeMap<String, String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -492,6 +501,7 @@ level = "info"
                 last_chat_id: Some("abc".into()),
                 sidebar_scroll: 12.5,
                 chat_scroll: Default::default(),
+                drafts: Default::default(),
             },
         );
         state.save(&path).unwrap();

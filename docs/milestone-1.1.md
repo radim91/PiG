@@ -1,6 +1,7 @@
 # Milestone 1.1
 
-Proposed, not committed. Nothing here is started.
+Status: **1, 2 and 4 are done** (composer drafts, send-again, per-project
+rules). 3, 5, 6, 7 and 8 are not started.
 
 **Theme: nothing you typed or started gets lost, and you can find it again.**
 
@@ -14,7 +15,7 @@ check is recorded with it, so a reader can tell "not built" from "not found".
 
 ## Worth doing, in the order a user meets them
 
-### 1. Composer drafts, per chat
+### 1. Composer drafts, per chat — done
 
 `rg draft crates/pig/src` → nothing. Type half a message, click another chat,
 it is gone. Chat switching is constant now that background runs work, so this
@@ -27,7 +28,7 @@ UI-owned state.
 This is the last place PiG silently drops user input, which is why it is first
 despite being small.
 
-### 2. Resend a failed message
+### 2. Resend a failed message — done
 
 `fail_run` writes the reason onto the turn in five call sites, which is right.
 But the text then exists only in the transcript, and the user retypes it.
@@ -50,7 +51,7 @@ the store.
 
 **The one I would put first if frequency alone decided.**
 
-### 4. Per-project agent rules
+### 4. Per-project agent rules — done
 
 `agent_rules` exists only in `config.toml`'s `[defaults]` — global. Rules that
 suit a Rust repository are wrong for a notes directory.

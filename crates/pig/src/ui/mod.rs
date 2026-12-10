@@ -11,6 +11,7 @@ pub mod chat_view;
 pub mod fork_dialog;
 pub mod mcp_dialog;
 pub mod permission_dialog;
+pub mod project_rules_dialog;
 pub mod provider_dialog;
 pub mod rename_dialog;
 pub mod settings_dialog;

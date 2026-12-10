@@ -477,6 +477,34 @@ input that they cannot reach. The local count is cleared on the click rather tha
 response, since the reply may never arrive if the child is already gone and a count that
 stays afterwards reads as the click having failed.
 
+### Composer drafts
+
+`state.toml` keeps an unfinished message per chat, saved when the chat is
+left — by opening another chat, by switching project, or by closing the
+window — and restored when it is opened again. Switching chats is constant
+once background runs work, and the half-written message was the last thing
+PiG dropped without saying so.
+
+Per chat, not per project: the sentence belongs to the conversation it was
+being written into, and chats in a project share one composer widget, so
+leaving one would otherwise carry its text into the next. Restoring always
+writes the entry, including the empty case, for the same reason — *not*
+writing leaves the previous chat's text in a chat that has no draft. An empty
+draft is removed rather than stored: an entry saying "nothing" is
+indistinguishable from one never written, and would grow the file by a line
+per chat ever opened.
+
+### Sending a failed message again
+
+`fail_run` writes the reason onto the turn; the turn now also offers **Send
+again**, which goes through the ordinary submit path so it is steered, queued
+or refused by exactly the same rules as text typed by hand. A second path
+would be a second set of rules to keep in step.
+
+Offered only on the *user's* turn and only when it carries text: an assistant
+turn that failed has no text of the user's to resend, and "retry" there would
+mean something else.
+
 ### Chat scroll position
 
 `state.toml` keeps it per chat, restored when the chat is opened. Deferred like the
@@ -1121,6 +1149,20 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   approval mode it starts in, and finish notifications — edited from the primary menu
   (`settings_dialog.rs`). Global, not per-project: these are what a project inherits
   when it overrides nothing.
+
+  **Project rules** (`project_rules_dialog.rs`, `agent_rules` in
+  `projects.toml`) are the same thing for one project, and are **added to**
+  the global rules rather than replacing them: measured against pi 1.8.0, two
+  `--append-system-prompt` flags both reach the model — asked with one rule
+  demanding "ALPHA" and another demanding "BETA", the reply contained both. So
+  a project states what is true of that repository without restating what is
+  true of all of them, and the dialog shows the global rules underneath so
+  "on top of the global rules" is something the reader can see rather than be
+  told.
+
+  Saved on close rather than per keystroke — it is prose being composed, and a
+  file write per letter is absurd — and re-read before writing, since anything
+  else may have touched the registry while the dialog was open.
 
   **Agent rules** are free text appended to every project's system prompt, passed as
   `--append-system-prompt`. Measured against pi 1.6.1 in RPC mode — asked a question in

@@ -173,6 +173,8 @@ pub struct ChatView {
     on_recall_queue: SharedCallback,
     /// Called when the user asks to continue a truncated reply.
     on_continue: std::cell::RefCell<Option<OnContinue>>,
+    /// Called when the user asks to send a failed message again.
+    on_retry: std::cell::RefCell<Option<OnRetry>>,
     search_bar: gtk::Box,
     search_entry: gtk::SearchEntry,
     search_count: gtk::Label,
@@ -661,6 +663,7 @@ impl ChatView {
             anchor: std::cell::Cell::new(None),
             trailing_note: std::cell::RefCell::new(None),
             on_continue: std::cell::RefCell::new(None),
+            on_retry: std::cell::RefCell::new(None),
             on_recall_queue: std::rc::Rc::new(std::cell::RefCell::new(None)),
             search_bar,
             search_entry,
@@ -898,6 +901,58 @@ impl ChatView {
     ///
     /// Lets the self-test assert that tool names, arguments and output
     /// actually reached the widget tree — the layer unit tests cannot see.
+    /// Labels of every button in the transcript, for the self-test.
+    pub fn transcript_buttons(&self) -> Vec<String> {
+        fn walk(w: &gtk::Widget, out: &mut Vec<String>) {
+            if let Some(button) = w.downcast_ref::<gtk::Button>() {
+                if let Some(label) = button.label() {
+                    out.push(label.to_string());
+                }
+            }
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                walk(&c, out);
+                child = c.next_sibling();
+            }
+        }
+        let mut out = Vec::new();
+        for row in self.rows.borrow().iter() {
+            walk(row, &mut out);
+        }
+        out
+    }
+
+    /// Press a transcript button by label, for the self-test.
+    pub fn click_transcript_button(&self, label: &str) -> bool {
+        fn find(w: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+            if let Some(button) = w.downcast_ref::<gtk::Button>() {
+                if button.label().is_some_and(|l| l == label) {
+                    return Some(button.clone());
+                }
+            }
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                if let Some(found) = find(&c, label) {
+                    return Some(found);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+        // The button is found first and the borrow dropped before clicking:
+        // the handler submits, which applies a change to the transcript and
+        // takes `rows` mutably. Holding the shared borrow across the click
+        // panics.
+        let found = self.rows.borrow().iter().find_map(|row| find(row, label));
+        match found {
+            Some(button) => {
+                button.emit_clicked();
+                true
+            }
+            None => false,
+        }
+    }
+
     pub fn rendered_text(&self) -> Vec<String> {
         let mut out = Vec::new();
         for widget in self.rows.borrow().iter() {
@@ -1097,6 +1152,11 @@ impl ChatView {
     pub fn submit_text(&self, text: &str) {
         self.entry.buffer().set_text(text);
         self.send_button.emit_clicked();
+    }
+
+    /// Connect the "Send again" action offered on a message that failed.
+    pub fn connect_retry<F: Fn(String) + 'static>(&self, f: F) {
+        self.on_retry.replace(Some(std::rc::Rc::new(f)));
     }
 
     /// Connect the "Continue" action offered on a truncated reply.
@@ -1375,7 +1435,11 @@ impl ChatView {
                 }
                 if let Some(turn) = conversation.turns().get(*idx) {
                     set_render_turn(*idx);
-                    let widget = turn_widget(turn, self.on_continue.borrow().as_ref());
+                    let widget = turn_widget(
+                        turn,
+                        self.on_continue.borrow().as_ref(),
+                        self.on_retry.borrow().as_ref(),
+                    );
                     self.list.append(&widget);
                     self.rows.borrow_mut().push(widget);
                 }
@@ -1858,7 +1922,11 @@ impl ChatView {
         // remaining transcript.
         for (offset, turn) in turns[first..end].iter().enumerate() {
             set_render_turn(first + offset);
-            let widget = turn_widget(turn, self.on_continue.borrow().as_ref());
+            let widget = turn_widget(
+                turn,
+                self.on_continue.borrow().as_ref(),
+                self.on_retry.borrow().as_ref(),
+            );
             self.list.append(&widget);
             rows.push(widget);
         }
@@ -1910,7 +1978,11 @@ impl ChatView {
             return;
         };
         set_render_turn(idx);
-        let new = turn_widget(turn, self.on_continue.borrow().as_ref());
+        let new = turn_widget(
+            turn,
+            self.on_continue.borrow().as_ref(),
+            self.on_retry.borrow().as_ref(),
+        );
         self.list.insert_child_after(&new, Some(&old));
         self.list.remove(&old);
 
@@ -2210,13 +2282,20 @@ fn refresh_strip(attachments: &Attachments, strip: &gtk::Box) {
 /// giving it the callback keeps it that way.
 pub type OnContinue = std::rc::Rc<dyn Fn()>;
 
+/// Called with the text of a message that failed to send.
+pub type OnRetry = std::rc::Rc<dyn Fn(String)>;
+
 /// A callback that can be set after the view is built.
 ///
 /// The controller has to exist when the widget does, but the handler needs
 /// the `Ui`, which does not exist yet at that point.
 pub type SharedCallback = std::rc::Rc<std::cell::RefCell<Option<OnContinue>>>;
 
-fn turn_widget(turn: &Turn, on_continue: Option<&OnContinue>) -> gtk::Widget {
+fn turn_widget(
+    turn: &Turn,
+    on_continue: Option<&OnContinue>,
+    on_retry: Option<&OnRetry>,
+) -> gtk::Widget {
     // Roomier than the 6px used elsewhere: consecutive code blocks, tool rows
     // and paragraphs are all boxed, and at 6px they read as one block.
     let container = gtk::Box::builder()
@@ -2245,35 +2324,6 @@ fn turn_widget(turn: &Turn, on_continue: Option<&OnContinue>) -> gtk::Widget {
         // answer — hiding it behind an expander would be hiding the thing
         // being read — whereas a pasted file is input the model needs and
         // the reader does not.
-        // A reply cut off at the output limit is the one case where the obvious
-        // next step is to carry on, and asking the reader to type "continue"
-        // themselves is asking them to work out what happened.
-        if turn.truncated && turn.role == Role::Assistant {
-            if let Some(handler) = on_continue {
-                let banner = gtk::Box::builder()
-                    .orientation(gtk::Orientation::Horizontal)
-                    .spacing(8)
-                    .build();
-                banner.append(
-                    &gtk::Label::builder()
-                        .label("Reply stopped at the output limit.")
-                        .xalign(0.0)
-                        .wrap(true)
-                        .css_classes(["dim-label", "caption"])
-                        .hexpand(true)
-                        .build(),
-                );
-                let button = gtk::Button::builder()
-                    .label("Continue")
-                    .css_classes(["flat"])
-                    .build();
-                let handler = handler.clone();
-                button.connect_clicked(move |_| handler());
-                banner.append(&button);
-                container.append(&banner);
-            }
-        }
-
         if turn.role == Role::User {
             if let Block::Text(text) = block {
                 if let Some(folded) = crate::long_text::fold(text) {
@@ -2293,13 +2343,38 @@ fn turn_widget(turn: &Turn, on_continue: Option<&OnContinue>) -> gtk::Widget {
     }
 
     if let Some(error) = &turn.error {
-        let banner = gtk::Label::builder()
-            .label(error)
-            .xalign(0.0)
-            .wrap(true)
-            .css_classes(["error", "caption"])
+        let row = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
             .build();
-        container.append(&banner);
+        row.append(
+            &gtk::Label::builder()
+                .label(error)
+                .xalign(0.0)
+                .wrap(true)
+                .hexpand(true)
+                .css_classes(["error", "caption"])
+                .build(),
+        );
+        // A message that never reached the agent is still on screen, and
+        // retyping it is the user paying for a failure that was not theirs.
+        // Offered only on the user's own turn: an assistant turn that failed
+        // has no text of the user's to send again, and "retry" there would
+        // mean something else.
+        let text = turn.text();
+        if turn.role == Role::User && !text.trim().is_empty() {
+            if let Some(handler) = on_retry {
+                let button = gtk::Button::builder()
+                    .label("Send again")
+                    .valign(gtk::Align::Center)
+                    .css_classes(["flat"])
+                    .build();
+                let handler = handler.clone();
+                button.connect_clicked(move |_| handler(text.clone()));
+                row.append(&button);
+            }
+        }
+        container.append(&row);
     }
 
     // A reply cut off at the output limit is the one case where the obvious

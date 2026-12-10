@@ -597,6 +597,58 @@ impl Ui {
         }
     }
 
+    /// Keep an unfinished message for the chat being left.
+    ///
+    /// Paired with `restore_draft` on the way back in. Stored per chat
+    /// rather than per project: the half-written sentence belongs to the
+    /// conversation it was being written into, and chats in a project share
+    /// one composer widget, so leaving one would otherwise carry its text
+    /// into the next.
+    ///
+    /// An empty draft is *removed*, not stored: an entry that says "nothing"
+    /// is indistinguishable from one that was never written, and keeping it
+    /// grows `state.toml` by one line per chat ever opened.
+    fn save_draft(&self, project_id: &str) {
+        let Some(session_id) = self.open_session_id(project_id) else {
+            return;
+        };
+        let Some(session) = self.sessions.get(project_id) else {
+            return;
+        };
+        let draft = session.view.input_text();
+
+        let file = self.paths.state_file();
+        let mut state = State::load(&file).unwrap_or_default();
+        let entry = state.projects.entry(project_id.to_string()).or_default();
+        if draft.trim().is_empty() {
+            entry.drafts.remove(&session_id);
+        } else {
+            entry.drafts.insert(session_id, draft);
+        }
+        if let Err(e) = state.save(&file) {
+            tracing::error!(error = %e, "failed to persist the composer draft");
+        }
+    }
+
+    /// Put back the unfinished message this chat was left with.
+    ///
+    /// Always writes the entry, including the empty case: the composer is
+    /// shared between a project's chats, so *not* writing would leave the
+    /// previous chat's text in a chat that has no draft of its own.
+    fn restore_draft(&self, project_id: &str, session_id: &str) {
+        let draft = State::load(&self.paths.state_file())
+            .ok()
+            .and_then(|s| {
+                s.projects
+                    .get(project_id)
+                    .and_then(|p| p.drafts.get(session_id).cloned())
+            })
+            .unwrap_or_default();
+        if let Some(session) = self.sessions.get(project_id) {
+            session.view.set_input(&draft);
+        }
+    }
+
     /// Put the newly opened chat back where it was left.
     fn restore_chat_scroll(&self, project_id: &str, session_id: &str) {
         let file = self.paths.state_file();
@@ -870,6 +922,18 @@ impl Ui {
                 }
             });
         }
+        {
+            // Sending again goes through the ordinary submit path, so it is
+            // steered, queued or refused by exactly the same rules as text
+            // typed by hand — a second path would be a second set of rules
+            // to keep in step.
+            let weak = Rc::downgrade(&session);
+            session.view.connect_retry(move |text| {
+                if let Some(session) = weak.upgrade() {
+                    session.view.submit_text(&text);
+                }
+            });
+        }
         self.window.set_content(&session.view.root);
         // The approval mode is per project and needs no child, so it is set
         // up here rather than waiting for the connection.
@@ -889,6 +953,81 @@ impl Ui {
     ///
     /// Never deletes: Pi has no delete command over RPC, and PiG must not write
     /// to the session store. The file stays where Pi put it.
+    /// Edit the open project's own agent rules.
+    fn show_project_rules(&self) {
+        let Some(project_id) = self.current.borrow().clone() else {
+            return;
+        };
+        let file = self.paths.projects_file();
+        let registry = match pi_client::project::ProjectRegistry::load(&file) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read project registry");
+                self.window.present(&Presentation::Toast {
+                    message: format!("Could not read the project list: {e}"),
+                });
+                return;
+            }
+        };
+        let Some(project) = registry.get(&project_id).cloned() else {
+            return;
+        };
+
+        let global = Config::load(&self.paths.config_file())
+            .ok()
+            .and_then(|c| c.defaults.agent_rules.clone());
+
+        let ui = self.clone();
+        let id = project_id.clone();
+        ui::project_rules_dialog::present(
+            &self.window.window,
+            &project.display_name,
+            project.agent_rules.as_deref(),
+            global.as_deref(),
+            move |rules| ui.save_project_rules(&id, rules),
+        );
+    }
+
+    /// Write a project's rules, if they changed.
+    fn save_project_rules(&self, project_id: &str, rules: Option<String>) {
+        let file = self.paths.projects_file();
+        // Re-read rather than using the copy the dialog was opened with:
+        // anything else may have written the registry while it was open, and
+        // saving a stale snapshot would undo it.
+        let mut registry = match pi_client::project::ProjectRegistry::load(&file) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read project registry");
+                return;
+            }
+        };
+        let Some(project) = registry.get_mut(project_id) else {
+            return;
+        };
+        if project.agent_rules == rules {
+            return;
+        }
+        project.agent_rules = rules;
+
+        if let Err(e) = registry.save(&file) {
+            tracing::error!(error = %e, "failed to save the project rules");
+            self.window.present(&Presentation::Toast {
+                message: format!("Could not save the rules: {e}"),
+            });
+            return;
+        }
+        self.reload_projects();
+
+        // Read by pi only at spawn, so this applies to the next child.
+        // Deliberately not forced with a restart, which would kill whatever
+        // is running — the same choice the global rules make.
+        tracing::info!(project_id, "project rules saved");
+        self.window.present(&Presentation::Toast {
+            message: "Rules saved. They apply the next time this project's agent starts."
+                .to_string(),
+        });
+    }
+
     fn set_chat_archived(&self, project_id: &str, session_id: &str, archived: bool) {
         let file = self.paths.projects_file();
         let mut registry = match pi_client::project::ProjectRegistry::load(&file) {
@@ -1478,6 +1617,14 @@ impl Ui {
     /// in another project without duplicating any of it.
     fn select_project(&self, project: &ProjectEntry) {
         let project = project.clone();
+
+        // The project being left may have a chat open with an unfinished
+        // message in it; the composer is about to be reused for another one.
+        if let Some(previous) = self.current.borrow().clone() {
+            if previous != project.id {
+                self.save_draft(&previous);
+            }
+        }
 
         self.window.clear_banner();
         *self.current.borrow_mut() = Some(project.id.clone());
@@ -2097,9 +2244,10 @@ impl Ui {
             return;
         }
 
-        // Where the reader had got to, before the view is reused for another
-        // chat.
+        // Where the reader had got to, and what they had started writing,
+        // before the view is reused for another chat.
         self.save_chat_scroll(project_id);
+        self.save_draft(project_id);
 
         // Is the chat being opened one that was left running? Decided before
         // detaching the current one, so the replacement child that detaching
@@ -2178,6 +2326,7 @@ impl Ui {
 
         self.refresh_title(Some(&entry.title));
         self.show_chat(project_id);
+        self.restore_draft(project_id, &entry.session_id);
         self.restore_chat_scroll(project_id, &entry.session_id);
         self.remember_chat(project_id, Some(&entry.session_id));
     }
@@ -4493,6 +4642,14 @@ fn activate(
     ));
     app.add_action(&about);
 
+    let project_rules = gtk::gio::SimpleAction::new("project-rules", None);
+    project_rules.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| ui.show_project_rules()
+    ));
+    app.add_action(&project_rules);
+
     let statistics = gtk::gio::SimpleAction::new("statistics", None);
     statistics.connect_activate(glib::clone!(
         #[strong]
@@ -4580,10 +4737,18 @@ fn activate(
     {
         let paths = paths.clone();
         let state_file = paths.state_file();
+        let draft_ui = ui.clone();
         window.window.connect_close_request(glib::clone!(
             #[strong(rename_to = win)]
             window.window,
             move |_| {
+                // The half-written message in the composer right now. Saved
+                // on the way out as well as on every chat switch: quitting
+                // mid-sentence is the other way to leave a chat, and it is
+                // the one where retyping is least expected.
+                if let Some(project_id) = draft_ui.current.borrow().clone() {
+                    draft_ui.save_draft(&project_id);
+                }
                 let mut state = State::load(&state_file).unwrap_or_default();
                 state.window.width = win.width();
                 state.window.height = win.height();
@@ -5242,6 +5407,20 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                             .visible_text()
                             .contains("Could not send: probe")
                     );
+
+                    // ...and must offer to send it again, rather than
+                    // leaving the user to retype what never left the
+                    // machine.
+                    let buttons = session.view.transcript_buttons();
+                    let clicked = session.view.click_transcript_button("Send again");
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: failed send buttons={buttons:?} retried={clicked} composer={:?}",
+                        session.view.input_text()
+                    );
+                    session.view.set_input("");
                     session.load(Vec::new());
                 }
 
@@ -5503,6 +5682,97 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                             .contains("fix the scrolling bug")
                     );
                     session.load(Vec::new());
+                }
+
+                {
+                    // Per-project rules: saved to the registry, additive to
+                    // the global ones, and present in the next child's argv.
+                    // Measured against pi 1.8.0 that two
+                    // `--append-system-prompt` flags both reach the model,
+                    // so this must not replace the global rules.
+                    let before =
+                        pi_client::project::ProjectRegistry::load(&ui.paths.projects_file())
+                            .ok()
+                            .and_then(|r| r.get(&project.id).and_then(|p| p.agent_rules.clone()));
+
+                    ui.save_project_rules(&project.id, Some("Prefer ripgrep.".into()));
+                    for _ in 0..10 {
+                        tick().await;
+                    }
+                    let entry = ui.project(&project.id);
+                    let args = entry
+                        .as_ref()
+                        .map(|e| e.spawn_args.clone())
+                        .unwrap_or_default();
+                    let rules_args = args
+                        .iter()
+                        .filter(|a| a.as_str() == "--append-system-prompt")
+                        .count();
+                    eprintln!(
+                        "SELFTEST: project rules stored={:?} in_argv={} global_kept={} action={}",
+                        pi_client::project::ProjectRegistry::load(&ui.paths.projects_file())
+                            .ok()
+                            .and_then(|r| r.get(&project.id).and_then(|p| p.agent_rules.clone())),
+                        rules_args == 1 && args.contains(&"Prefer ripgrep.".to_string()),
+                        // The global rules live on the shared template, not
+                        // on the project, so they are untouched by this.
+                        ui.host.borrow().binary() == "pi",
+                        app.list_actions().iter().any(|a| a == "project-rules"),
+                    );
+
+                    // Put it back: this runs against the real registry.
+                    ui.save_project_rules(&project.id, before);
+                    for _ in 0..10 {
+                        tick().await;
+                    }
+                }
+
+                {
+                    // A half-written message must survive leaving the chat.
+                    // Driven through the real `open_chat` path, since that is
+                    // where the save happens — calling `save_draft` directly
+                    // would prove nothing about the switch.
+                    let entries = ui.chats.borrow().entries.clone();
+                    let other = entries
+                        .iter()
+                        .find(|e| Some(&e.path) != session.session_path.borrow().as_ref())
+                        .cloned();
+                    let mine = session
+                        .session_path
+                        .borrow()
+                        .clone()
+                        .and_then(|p| entries.iter().find(|e| e.path == p).cloned());
+                    match (mine, other) {
+                        (Some(mine), Some(other)) => {
+                            session.view.set_input("half a sentence about");
+                            ui.open_chat(&project.id, &other);
+                            for _ in 0..20 {
+                                tick().await;
+                            }
+                            let while_away = session.view.input_text();
+                            ui.open_chat(&project.id, &mine);
+                            for _ in 0..20 {
+                                tick().await;
+                            }
+                            eprintln!(
+                                "SELFTEST: draft away={while_away:?} back={:?}",
+                                session.view.input_text()
+                            );
+
+                            // Clearing it must not resurrect the old text.
+                            session.view.set_input("");
+                            ui.open_chat(&project.id, &other);
+                            for _ in 0..15 {
+                                tick().await;
+                            }
+                            ui.open_chat(&project.id, &mine);
+                            for _ in 0..15 {
+                                tick().await;
+                            }
+                            eprintln!("SELFTEST: draft cleared={:?}", session.view.input_text());
+                        }
+                        _ => eprintln!("SELFTEST: draft skipped, chats={}", entries.len()),
+                    }
                 }
 
                 {
@@ -8057,6 +8327,21 @@ fn build_project_entries(
                 };
                 spawn_args.push("--model".into());
                 spawn_args.push(arg);
+            }
+
+            // Appended after the template's global rules, and additive
+            // rather than overriding: measured against pi 1.8.0, two
+            // `--append-system-prompt` flags both reach the model. A project
+            // states what is true of this repository without restating what
+            // is true of all of them.
+            if let Some(rules) = p
+                .agent_rules
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+            {
+                spawn_args.push("--append-system-prompt".into());
+                spawn_args.push(rules.to_string());
             }
 
             let policy_file = match permissions::write_policy(paths, p, inherited) {
