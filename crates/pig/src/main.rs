@@ -5206,6 +5206,27 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             capture(&ui, &dir.join("02-details.png"));
             ui.window.details_button.set_active(false);
 
+            // The composer with things staged: a thumbnail for an image and
+            // a described block for a paste, which is what the chips exist
+            // to make distinguishable.
+            if let Some(session) = ui.sessions.get(&project.id) {
+                let icon = std::path::Path::new("data/icons/256x256/dev.radim91.PiG.png");
+                if icon.exists() {
+                    session.view.attach_paths(&[icon.to_path_buf()]);
+                }
+                session.view.paste_text(&"log line\n".repeat(300));
+                session.view.set_input("what is wrong in this screenshot?");
+                for _ in 0..25 {
+                    tick().await;
+                }
+                capture(&ui, &dir.join("06-composer.png"));
+                session.view.set_input("");
+                session.view.take_attachments();
+                for _ in 0..10 {
+                    tick().await;
+                }
+            }
+
             // Transcript search.
             if let Some(session) = ui.sessions.get(&project.id) {
                 session.view.open_search();
@@ -6053,6 +6074,29 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                             eprintln!("SELFTEST: draft cleared={:?}", session.view.input_text());
                         }
                         _ => eprintln!("SELFTEST: draft skipped, chats={}", entries.len()),
+                    }
+                }
+
+                {
+                    // A staged image shows a thumbnail, not a filename: a
+                    // pasted screenshot is always called `pasted-image.png`,
+                    // so the name answers nothing about which one it is.
+                    let icon = std::path::Path::new("data/icons/256x256/dev.radim91.PiG.png");
+                    if icon.exists() {
+                        session.view.attach_paths(&[icon.to_path_buf()]);
+                        for _ in 0..10 {
+                            tick().await;
+                        }
+                        eprintln!(
+                            "SELFTEST: attachment thumbnails staged={} drawn={} px={}",
+                            session.view.attachment_count(),
+                            session.view.attachment_thumbnails(),
+                            ui::chat_view::THUMBNAIL_PX,
+                        );
+                        session.view.take_attachments();
+                        for _ in 0..5 {
+                            tick().await;
+                        }
                     }
                 }
 

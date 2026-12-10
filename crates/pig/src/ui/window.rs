@@ -1254,6 +1254,15 @@ pub fn install_accent_styles(display: &gtk::gdk::Display) {
          }\n",
     );
 
+    // A staged image's thumbnail. Rounded and clipped so it reads as part
+    // of the chip rather than a picture dropped on top of one.
+    css.push_str(
+        ".pig-thumbnail { \
+           border-radius: 6px; \
+           overflow: hidden; \
+         }\n",
+    );
+
     let provider = gtk::CssProvider::new();
     provider.load_from_string(&css);
     gtk::style_context_add_provider_for_display(

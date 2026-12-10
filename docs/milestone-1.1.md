@@ -1,7 +1,9 @@
 # Milestone 1.1
 
-Status: **1, 2, 3 and 4 are done** (composer drafts, send-again, find in all
-chats, per-project rules). 5, 6, 7 and 8 are not started.
+Status: **1, 2, 3, 4 and 6 are done** (composer drafts, send-again, find in
+all chats, per-project rules, attachment thumbnails). 5, 7 and 8 are not
+started; 5 waits on a single-slot local server being available to verify
+against.
 
 **Theme: nothing you typed or started gets lost, and you can find it again.**
 
@@ -74,7 +76,7 @@ Open question before building: where the waiting run lives, and what the UI
 says while it waits — "queued behind another project" has to be visibly
 different from "running", or it looks like the stall this was meant to avoid.
 
-### 6. Attachment chips that show what they are
+### 6. Attachment chips that show what they are — done
 
 The paste chip says `Pasted text · N chars, N lines`; an image chip still says
 `pasted-image.png`. A thumbnail makes "did I attach the right screenshot?"

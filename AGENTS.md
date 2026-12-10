@@ -1141,6 +1141,23 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   read only the part it needs with its own tools rather than having megabytes pasted into
   context.
 
+  **A staged image shows a thumbnail, not a filename.** A pasted screenshot
+  is always called `pasted-image.png`, so the name answers nothing about
+  which one it is, and "did I attach the right picture?" was otherwise only
+  answerable by removing it and doing it again. Drawn from the base64 payload
+  already in the attachment rather than a second raw copy, which would double
+  the memory of every screenshot for a 32px preview.
+
+  A `GtkImage` with a `pixel-size`, **not** a `GtkPicture` with a size
+  request: a request is a minimum and a picture's natural size is the image's
+  own, so a 256px icon made the chip 256px tall and pushed the transcript off
+  the window — the same mistake the composer's height cap was built from.
+
+  The chip's label ellipsizes in the **middle** for a filename, where the
+  extension is half the identity, and at the **end** for a paste, where the
+  label is a sentence: measured, "Pasted text · 2…hars, 300 lines" hid
+  exactly the number it exists to show.
+
   A **text-only model silently accepts images and ignores them** — no error anywhere in
   the stream (10 of 28 models on a test machine declare `input: ["text"]`). PiG therefore
   checks the model's declared `input` itself and, when images are unsupported, names them

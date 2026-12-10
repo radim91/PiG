@@ -104,6 +104,12 @@ fn stops_following(previous: f64, current: f64) -> bool {
     previous - current > UNFOLLOW_THRESHOLD
 }
 
+/// Side of an attachment thumbnail, in pixels.
+///
+/// Big enough to recognise a screenshot by its shape and colour, small
+/// enough that three attachments do not push the composer off the window.
+pub const THUMBNAIL_PX: i32 = 32;
+
 /// How far from the bottom the transcript must be before the jump-to-bottom
 /// button appears, in pixels.
 ///
@@ -867,6 +873,29 @@ impl ChatView {
         } else {
             self.entry.buffer().insert_at_cursor(text);
         }
+    }
+
+    /// How many staged chips drew a real thumbnail, for the self-test.
+    pub fn attachment_thumbnails(&self) -> usize {
+        fn count(w: &gtk::Widget) -> usize {
+            let mut found = usize::from(
+                w.downcast_ref::<gtk::Image>()
+                    .is_some_and(|i| i.paintable().is_some()),
+            );
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                found += count(&c);
+                child = c.next_sibling();
+            }
+            found
+        }
+        let mut total = 0;
+        let mut child = self.attachments_box.first_child();
+        while let Some(c) = child {
+            total += count(&c);
+            child = c.next_sibling();
+        }
+        total
     }
 
     /// What the staged attachment chips say, for the self-test.
@@ -2221,16 +2250,46 @@ fn refresh_strip(attachments: &Attachments, strip: &gtk::Box) {
             .css_classes(["card"])
             .build();
 
-        let icon = if attachment.is_image() {
-            "image-x-generic-symbolic"
-        } else if attachment.is_pasted() {
-            "edit-paste-symbolic"
-        } else {
-            "text-x-generic-symbolic"
+        // A thumbnail for an image, an icon for everything else. "Did I
+        // attach the right screenshot?" is otherwise only answerable by
+        // removing it and doing it again — the filename of a pasted image is
+        // always `pasted-image.png`, so it answers nothing.
+        let preview: gtk::Widget = match attachment
+            .image_bytes()
+            .and_then(|bytes| gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok())
+        {
+            Some(texture) => {
+                // `GtkImage` with a pixel size, not `GtkPicture` with a size
+                // request: a request is a *minimum*, and a picture's natural
+                // size is the image's own — measured, a 256px icon made the
+                // chip 256px tall and pushed the transcript off the window.
+                // The same mistake the composer's height cap was built from.
+                let image = gtk::Image::from_paintable(Some(&texture));
+                image.set_pixel_size(THUMBNAIL_PX);
+                image.set_margin_start(6);
+                image.set_margin_top(2);
+                image.set_margin_bottom(2);
+                // Rounded, so it reads as part of the chip rather than as a
+                // picture dropped on top of it.
+                image.add_css_class("pig-thumbnail");
+                image.upcast()
+            }
+            None => {
+                let icon = if attachment.is_image() {
+                    // An image whose bytes will not decode is still an
+                    // image, and saying so is better than calling it text.
+                    "image-missing-symbolic"
+                } else if attachment.is_pasted() {
+                    "edit-paste-symbolic"
+                } else {
+                    "text-x-generic-symbolic"
+                };
+                let image = gtk::Image::from_icon_name(icon);
+                image.set_margin_start(6);
+                image.upcast()
+            }
         };
-        let image = gtk::Image::from_icon_name(icon);
-        image.set_margin_start(6);
-        chip.append(&image);
+        chip.append(&preview);
 
         // A pasted block has no filename to show, so the chip says what it
         // is made of instead — otherwise "pasted-1" tells the user nothing
@@ -2249,8 +2308,17 @@ fn refresh_strip(attachments: &Attachments, strip: &gtk::Box) {
         chip.append(
             &gtk::Label::builder()
                 .label(glib::markup_escape_text(&label))
-                .ellipsize(gtk::pango::EllipsizeMode::Middle)
-                .max_width_chars(24)
+                // Middle for a filename, where the extension is half the
+                // identity; end for a paste, where the label is a sentence
+                // and the middle is the part that says how big it is —
+                // measured, "Pasted text · 2…hars, 300 lines" hid exactly
+                // the number it exists to show.
+                .ellipsize(if attachment.is_pasted() {
+                    gtk::pango::EllipsizeMode::End
+                } else {
+                    gtk::pango::EllipsizeMode::Middle
+                })
+                .max_width_chars(if attachment.is_pasted() { 32 } else { 24 })
                 .tooltip_text(tooltip)
                 .build(),
         );

@@ -187,6 +187,14 @@ impl Attachment {
             .unwrap_or(0)
     }
 
+    /// The image's bytes, for drawing a thumbnail.
+    pub fn image_bytes(&self) -> Option<Vec<u8>> {
+        if !self.is_image() {
+            return None;
+        }
+        base64_decode(self.data.as_deref()?)
+    }
+
     pub fn is_pasted(&self) -> bool {
         matches!(self.kind, AttachmentKind::Pasted)
     }
@@ -422,6 +430,54 @@ fn language_hint(path: &Path) -> String {
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default()
+}
+
+/// Decode what [`base64_encode`] produced.
+///
+/// Exists so the staged image can be drawn as a thumbnail: the bytes are
+/// already in the attachment, and keeping a second raw copy beside the
+/// base64 one would double the memory of every pasted screenshot for the
+/// sake of a 32px preview.
+///
+/// Returns `None` on anything that is not standard base64 — the only
+/// producer is `base64_encode`, so a failure means the attachment is
+/// corrupt, and drawing nothing is better than drawing garbage.
+pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => u32::from(c - b'A'),
+            b'a'..=b'z' => u32::from(c - b'a') + 26,
+            b'0'..=b'9' => u32::from(c - b'0') + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    }
+
+    let bytes = text.as_bytes();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks(4) {
+        let padding = chunk.iter().filter(|c| **c == b'=').count();
+        if padding > 2 {
+            return None;
+        }
+        let mut n = 0u32;
+        for (i, c) in chunk.iter().enumerate() {
+            let v = if *c == b'=' { 0 } else { value(*c)? };
+            n |= v << (18 - 6 * i);
+        }
+        out.push((n >> 16) as u8);
+        if padding < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if padding < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Standard base64, no line breaks.
@@ -802,5 +858,47 @@ mod tests {
             "{}",
             composed.message
         );
+    }
+
+    #[test]
+    fn base64_round_trips_including_both_padding_lengths() {
+        // The thumbnail is drawn from the decoded payload, so a decoder that
+        // disagrees with the encoder shows a broken image for an attachment
+        // the model receives perfectly well.
+        for case in [
+            b"".to_vec(),
+            b"f".to_vec(),
+            b"fo".to_vec(),
+            b"foo".to_vec(),
+            b"foob".to_vec(),
+            (0u8..=255).collect::<Vec<u8>>(),
+        ] {
+            let encoded = base64_encode(&case);
+            assert_eq!(base64_decode(&encoded).as_deref(), Some(case.as_slice()));
+        }
+    }
+
+    #[test]
+    fn corrupt_base64_decodes_to_nothing_rather_than_garbage() {
+        assert_eq!(base64_decode("not base64!"), None);
+        assert_eq!(base64_decode("Zg="), None, "length must be a multiple of 4");
+        assert_eq!(
+            base64_decode("Z==="),
+            None,
+            "three pad characters is not valid"
+        );
+    }
+
+    #[test]
+    fn only_an_image_yields_bytes_for_a_thumbnail() {
+        let png = b"\x89PNG\r\n\x1a\n and then some";
+        let image = Attachment::from_image_bytes("a.png", "image/png", png).unwrap();
+        assert_eq!(image.image_bytes().as_deref(), Some(png.as_slice()));
+
+        // Text has no payload to draw, and asking for one must not produce
+        // an empty image that renders as a broken icon.
+        assert!(Attachment::from_pasted_text(1, "hello")
+            .image_bytes()
+            .is_none());
     }
 }
