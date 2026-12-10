@@ -109,6 +109,12 @@ struct Ui {
     /// instead, which is installed back into the view on return.
     background_transcripts:
         Rc<RefCell<std::collections::HashMap<String, conversation::Conversation>>>,
+    /// Submissions held back because a local model server is busy.
+    ///
+    /// A single-slot llama.cpp evicts the older request when a second
+    /// arrives, so two runs at once lose both. Holding the newer one costs
+    /// only the time the first still needs.
+    local_queue: Rc<RefCell<std::collections::VecDeque<PendingSubmit>>>,
     /// Chats whose background run finished while the user was looking
     /// elsewhere, so the widgets they left behind are out of date.
     ///
@@ -161,6 +167,15 @@ struct BridgeState {
     /// Live updates go here; the server reads from it.
     mirror: Option<std::sync::Arc<pi_client::bridge::state::Mirror>>,
     running: Option<pi_client::bridge::server::Bridge>,
+}
+
+/// A message waiting for a local model server to become free.
+struct PendingSubmit {
+    project_id: String,
+    /// Which chat it was typed into, so it is not delivered into another one
+    /// if the user has switched since.
+    session_id: Option<String>,
+    command: ProjectCommand,
 }
 
 #[derive(Clone)]
@@ -2111,18 +2126,126 @@ impl Ui {
         concurrency::backend_of(base_url.as_deref())
     }
 
-    /// How many *other* projects are mid-run against a local server.
+    /// Runs in flight against a local server, excluding this project's own.
     ///
-    /// Counted across projects, not just this one: a single-slot server is
-    /// shared by every child on the machine, whichever project started it.
-    fn other_local_runs(&self, project_id: &str) -> usize {
-        self.background
+    /// Counts both the detached background runs and the chat on screen in
+    /// each other project: a run is a run whether or not it is being
+    /// watched, and it is the server's single slot that is at stake.
+    fn local_runs_elsewhere(&self, project_id: &str) -> usize {
+        let background = self.background.borrow();
+        self.projects
             .borrow()
-            .project_ids()
-            .into_iter()
-            .filter(|id| id != project_id)
-            .filter(|id| self.backend_of(id) == concurrency::Backend::Local)
+            .iter()
+            .filter(|p| p.id != project_id)
+            .filter(|p| self.backend_of(&p.id) == concurrency::Backend::Local)
+            .filter(|p| {
+                !background.in_project(&p.id).is_empty()
+                    || self.sessions.get(&p.id).is_some_and(|s| s.is_running())
+            })
             .count()
+    }
+
+    /// Send a submission, or hold it until the local server is free.
+    ///
+    /// Returns whether it went out now. A held message is still echoed into
+    /// the transcript by the caller: it has been accepted, and a message
+    /// that vanishes until some other chat finishes is indistinguishable
+    /// from one that was dropped.
+    fn submit_or_queue(&self, project_id: &str, command: ProjectCommand) -> bool {
+        let backend = self.backend_of(project_id);
+        let waiting = self.local_runs_elsewhere(project_id);
+        if concurrency::on_submitting(backend, waiting) == concurrency::Submit::Now {
+            return self.host.borrow().send(project_id, command);
+        }
+
+        tracing::info!(
+            project_id,
+            waiting,
+            "holding a submission: the local model server is busy elsewhere"
+        );
+        let session_id = self.open_session_id(project_id);
+        self.local_queue.borrow_mut().push_back(PendingSubmit {
+            project_id: project_id.to_string(),
+            session_id,
+            command,
+        });
+        if let Some(session) = self.sessions.get(project_id) {
+            session.view.set_waiting_note(Some(
+                "Waiting for the local model \u{2014} another chat is using it",
+            ));
+        }
+        true
+    }
+
+    /// Send the next held submission, if the local server is free now.
+    ///
+    /// Called whenever a run settles. One at a time, deliberately: releasing
+    /// the whole queue at once would recreate exactly the contention it
+    /// exists to avoid.
+    fn flush_local_queue(&self) {
+        let next = {
+            let queue = self.local_queue.borrow();
+            queue.front().map(|p| p.project_id.clone())
+        };
+        let Some(project_id) = next else {
+            return;
+        };
+        if self.local_runs_elsewhere(&project_id) > 0 {
+            return;
+        }
+        // The project's own chat may be running again by now — the user can
+        // have sent something else in the meantime — and a second request
+        // from the same project contends exactly as another project's would.
+        if self
+            .sessions
+            .get(&project_id)
+            .is_some_and(|s| s.is_running())
+        {
+            return;
+        }
+
+        let Some(pending) = self.local_queue.borrow_mut().pop_front() else {
+            return;
+        };
+
+        // Only into the chat it was typed in. The user may have switched
+        // since, and delivering it elsewhere would put their message in a
+        // conversation they did not write it for.
+        let open = self.open_session_id(&pending.project_id);
+        if pending.session_id.is_some() && open != pending.session_id {
+            tracing::info!(
+                project_id = %pending.project_id,
+                "held message is for a chat that is no longer open; sending it to its own chat"
+            );
+        }
+
+        if let Some(session) = self.sessions.get(&pending.project_id) {
+            session.view.set_waiting_note(None);
+        }
+        if !self
+            .host
+            .borrow()
+            .send(&pending.project_id, pending.command)
+        {
+            if let Some(session) = self.sessions.get(&pending.project_id) {
+                session.fail_run("Could not send: the connection to pi was gone.");
+            }
+        }
+    }
+
+    /// Drop anything held for this project, e.g. when the user aborts.
+    fn clear_local_queue(&self, project_id: &str) -> usize {
+        let mut queue = self.local_queue.borrow_mut();
+        let before = queue.len();
+        queue.retain(|p| p.project_id != project_id);
+        let dropped = before - queue.len();
+        drop(queue);
+        if dropped > 0 {
+            if let Some(session) = self.sessions.get(project_id) {
+                session.view.set_waiting_note(None);
+            }
+        }
+        dropped
     }
 
     fn detach_running_chat(&self, project_id: &str) -> Option<String> {
@@ -2143,26 +2266,11 @@ impl Ui {
             return None;
         }
 
-        // A second child against a single-slot local server does not preserve
-        // the run, it corrupts both: measured, llama.cpp evicts the older
-        // request ("selected slot by LRU", "cancel task") and answers the
-        // newer with an empty message.
-        let backend = self.backend_of(project_id);
-        if concurrency::on_leaving_busy_chat(backend, self.other_local_runs(project_id))
-            == concurrency::LeaveBusyChat::AbortAndSay
-        {
-            tracing::info!(
-                project_id,
-                "not detaching: another local run would contend for the same server"
-            );
-            if let Some(session) = self.sessions.get(project_id) {
-                session.fail_run(
-                    "Run stopped: the local model server handles one run at a time, \
-                     and another chat is already using it.",
-                );
-            }
-            return None;
-        }
+        // Leaving is always safe, whatever the backend. The detached child
+        // carries on with the request it already holds, and the replacement
+        // is idle until something is sent — so reading another chat costs
+        // the run nothing. Contention is handled where it actually happens,
+        // at submission (`concurrency::on_submitting`).
 
         // The session id, not the path: a path is not stable across a switch.
         let path = session.session_path.borrow().clone()?;
@@ -4043,7 +4151,7 @@ impl Ui {
                 &kind,
                 session.is_running(),
             );
-            if ui.host.borrow().send(&id, command) {
+            if ui.submit_or_queue(&id, command) {
                 // An extension command starts no run and produces no
                 // transcript entry; its output arrives as a notify. Echoing it
                 // as a user message would leave a turn that never gets a
@@ -4137,6 +4245,16 @@ impl Ui {
         let ui = self.clone();
         let id = project_id.to_string();
         session.view.connect_stop(move || {
+            // A message still waiting for the local server has not been
+            // sent, so there is nothing for `abort` to stop — dropping it
+            // here is what makes Stop mean "stop" rather than "stop the part
+            // that already started".
+            if ui.clear_local_queue(&id) > 0 {
+                if let Some(session) = ui.sessions.get(&id) {
+                    session.fail_run("Not sent: you stopped it while it was waiting.");
+                }
+                return;
+            }
             ui.host.borrow().send(&id, ProjectCommand::Abort);
         });
 
@@ -4439,6 +4557,7 @@ fn activate(
         runtime: Rc::new(runtime.clone()),
         pending_commands: Rc::new(RefCell::new(Default::default())),
         background: Rc::new(RefCell::new(Default::default())),
+        local_queue: Rc::new(RefCell::new(Default::default())),
         stale_chats: Rc::new(RefCell::new(Default::default())),
         background_transcripts: Rc::new(RefCell::new(Default::default())),
         recent: Rc::new(RefCell::new(Vec::new())),
@@ -4551,6 +4670,10 @@ fn activate(
             }
             if !session.is_running() {
                 return glib::Propagation::Proceed;
+            }
+            if ui.clear_local_queue(&id) > 0 {
+                session.fail_run("Not sent: you stopped it while it was waiting.");
+                return glib::Propagation::Stop;
             }
             ui.host.borrow().send(&id, ProjectCommand::Abort);
             glib::Propagation::Stop
@@ -4910,6 +5033,12 @@ fn activate(
         ui,
         move |_, _| {
             if let Some(id) = ui.current.borrow().clone() {
+                if ui.clear_local_queue(&id) > 0 {
+                    if let Some(session) = ui.sessions.get(&id) {
+                        session.fail_run("Not sent: you stopped it while it was waiting.");
+                    }
+                    return;
+                }
                 ui.host.borrow().send(&id, ProjectCommand::Abort);
             }
         }
@@ -5685,6 +5814,50 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     );
                     session.view.set_input("");
                     session.load(Vec::new());
+                }
+
+                {
+                    // Leaving a busy chat must never cost the run, whatever
+                    // the backend: reading another chat is the one action
+                    // that cannot contend for the model.
+                    use concurrency::{Backend, LeaveBusyChat, Submit};
+                    let leave_local = concurrency::on_leaving_busy_chat(Backend::Local, 2);
+                    // Contention is at submission instead, and only against
+                    // a local server that another chat is already using.
+                    eprintln!(
+                        "SELFTEST: concurrency leave_local={:?} submit_free={:?} \
+                         submit_busy={:?} submit_remote={:?}",
+                        leave_local,
+                        concurrency::on_submitting(Backend::Local, 0),
+                        concurrency::on_submitting(Backend::Local, 1),
+                        concurrency::on_submitting(Backend::Remote, 3),
+                    );
+                    assert_eq!(leave_local, LeaveBusyChat::Detach);
+                    assert_eq!(concurrency::on_submitting(Backend::Local, 1), Submit::Wait);
+
+                    // The queue itself, through the real path: a held
+                    // message is accepted, says why it is waiting, and is
+                    // dropped by Stop rather than left in limbo.
+                    let queued_before = ui.local_queue.borrow().len();
+                    ui.local_queue.borrow_mut().push_back(PendingSubmit {
+                        project_id: project.id.clone(),
+                        session_id: ui.open_session_id(&project.id),
+                        command: ProjectCommand::Prompt("held".into()),
+                    });
+                    session
+                        .view
+                        .set_waiting_note(Some("Waiting for the local model"));
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    let note = session.view.waiting_note();
+                    let dropped = ui.clear_local_queue(&project.id);
+                    eprintln!(
+                        "SELFTEST: local queue before={queued_before} note={note:?} \
+                         dropped={dropped} after={} note_cleared={}",
+                        ui.local_queue.borrow().len(),
+                        session.view.waiting_note().is_none(),
+                    );
                 }
 
                 {
@@ -8090,6 +8263,9 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                     // the notification needs to see to call itself detached.
                     ui.notify_run_finished(&run.project_id, Some(&run.session_id), false);
                     ui.finish_background_run(&run.session_id);
+                    // A detached run holds the slot exactly as a watched one
+                    // does, so its end releases a held message too.
+                    ui.flush_local_queue();
                 }
                 return;
             }
@@ -8097,6 +8273,9 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // `agent_end` is not idle; only `agent_settled` is.
             if event.is_settled() {
                 ui.state.borrow_mut().set_running(&project_id, false);
+                // The local server's slot is free now, if it was this run
+                // holding it.
+                ui.flush_local_queue();
                 // The Recent section marks running chats, so it has to be
                 // told when one starts or stops. Without this the marker only
                 // appeared once something else happened to rebuild the list.

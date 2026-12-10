@@ -75,22 +75,49 @@ pub fn backend_of(base_url: Option<&str>) -> Backend {
 pub enum LeaveBusyChat {
     /// Hand the child over and start a replacement; the run continues.
     Detach,
-    /// Let the switch abort the run rather than start a competing child.
-    ///
-    /// Chosen when a second child would contend for the same single-slot
-    /// local server: detaching would not preserve the run, it would corrupt
-    /// *both* — the detached one gets evicted and the new one inherits a
-    /// server that is still busy.
-    AbortAndSay,
 }
 
 /// Decide how to leave a chat that is still working.
-pub fn on_leaving_busy_chat(backend: Backend, other_local_runs: usize) -> LeaveBusyChat {
+///
+/// **Always detach, whatever the backend.** Leaving a chat is reading, and
+/// reading costs the model nothing: the detached child carries on with the
+/// request it already has, and the replacement is idle until the user sends
+/// something. The earlier rule aborted the run when the model was a
+/// single-slot local server, which punished the one action that creates no
+/// contention at all — "I only wanted to read the other chat".
+///
+/// Contention happens at *submission*, not at the switch, so that is where
+/// it is now handled: see [`on_submitting`].
+pub fn on_leaving_busy_chat(_backend: Backend, _other_local_runs: usize) -> LeaveBusyChat {
+    LeaveBusyChat::Detach
+}
+
+/// What to do with a message the user has just submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Submit {
+    /// Send it to the child now.
+    Now,
+    /// Hold it until the local server is free.
+    ///
+    /// A second concurrent request to a single-slot llama.cpp evicts the
+    /// first — measured: `selected slot by LRU`, then `cancel task`, and the
+    /// newer request answers with an empty message. Waiting costs the user
+    /// the time the first run still needs; sending costs them both runs.
+    Wait,
+}
+
+/// Decide whether a submission can go out now.
+///
+/// `local_runs_elsewhere` counts runs in flight against a local server that
+/// belong to *other* chats — the chat being submitted into cannot contend
+/// with itself, because a message sent during its own run is steering, which
+/// pi serializes onto the same request.
+pub fn on_submitting(backend: Backend, local_runs_elsewhere: usize) -> Submit {
     match backend {
-        Backend::Remote => LeaveBusyChat::Detach,
-        // One local run is the one being left; a second would contend.
-        Backend::Local if other_local_runs == 0 => LeaveBusyChat::Detach,
-        Backend::Local => LeaveBusyChat::AbortAndSay,
+        // Concurrency is the provider's problem.
+        Backend::Remote => Submit::Now,
+        Backend::Local if local_runs_elsewhere == 0 => Submit::Now,
+        Backend::Local => Submit::Wait,
     }
 }
 
@@ -126,6 +153,34 @@ mod tests {
     }
 
     #[test]
+    fn leaving_a_chat_never_costs_the_run() {
+        // Reading another chat creates no contention: the detached child
+        // carries on with the request it already has, and the replacement is
+        // idle until something is sent. Aborting here punished the one
+        // action that cannot clash.
+        for backend in [Backend::Remote, Backend::Local] {
+            for others in [0, 1, 5] {
+                assert_eq!(
+                    on_leaving_busy_chat(backend, others),
+                    LeaveBusyChat::Detach,
+                    "{backend:?} with {others} other runs"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_submission_waits_only_for_a_busy_local_server() {
+        // Remote: the provider handles concurrency.
+        assert_eq!(on_submitting(Backend::Remote, 3), Submit::Now);
+        // Local and free.
+        assert_eq!(on_submitting(Backend::Local, 0), Submit::Now);
+        // Local and busy elsewhere: waiting costs the time the first run
+        // still needs, sending costs both runs.
+        assert_eq!(on_submitting(Backend::Local, 1), Submit::Wait);
+    }
+
+    #[test]
     fn a_remote_model_always_detaches() {
         // Concurrency is the provider's problem, and several runs at once is
         // the whole point of background chats.
@@ -141,21 +196,6 @@ mod tests {
         assert_eq!(
             on_leaving_busy_chat(Backend::Local, 0),
             LeaveBusyChat::Detach
-        );
-    }
-
-    #[test]
-    fn a_second_local_run_is_refused_rather_than_detached() {
-        // Measured: a single-slot llama.cpp server evicts the older request
-        // and answers the newer with an empty message, so detaching would
-        // corrupt both runs instead of preserving one.
-        assert_eq!(
-            on_leaving_busy_chat(Backend::Local, 1),
-            LeaveBusyChat::AbortAndSay
-        );
-        assert_eq!(
-            on_leaving_busy_chat(Backend::Local, 5),
-            LeaveBusyChat::AbortAndSay
         );
     }
 

@@ -87,15 +87,6 @@ impl BackgroundRuns {
         ids
     }
 
-    /// Host keys of every detached child, for shutting them all down.
-    /// Projects that currently have a detached run.
-    pub fn project_ids(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.runs.values().map(|r| r.project_id.clone()).collect();
-        ids.sort();
-        ids.dedup();
-        ids
-    }
-
     /// Drop every run belonging to a project, returning their host keys.
     pub fn clear_project(&mut self, project_id: &str) -> Vec<String> {
         let ids: Vec<String> = self
@@ -119,17 +110,6 @@ impl BackgroundRuns {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn project_ids_are_unique_and_sorted() {
-        // Used to count how many projects hold a local run; a project with
-        // two detached chats must not count twice.
-        let mut runs = BackgroundRuns::default();
-        runs.insert("p2", "s1", "k1");
-        runs.insert("p1", "s2", "k2");
-        runs.insert("p1", "s3", "k3");
-        assert_eq!(runs.project_ids(), vec!["p1", "p2"]);
-    }
 
     #[test]
     fn a_detached_key_is_stable_and_cannot_collide_with_a_project() {

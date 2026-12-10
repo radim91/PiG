@@ -152,6 +152,12 @@ pub struct ChatView {
     /// The label inside `permission_button`; the button itself holds a box.
     permission_label: gtk::Label,
     status: gtk::Label,
+    /// Why this chat is not sending yet, when it is holding a message.
+    ///
+    /// Takes precedence over "Working…": the two look the same to a user
+    /// otherwise, and "waiting for a server another chat is using" is the
+    /// one of them that explains why nothing is happening.
+    waiting_note: std::cell::RefCell<Option<String>>,
     /// Runs in other chats of the same project.
     background_status: gtk::Label,
     /// Shown while a run is in flight, including before it produces output.
@@ -657,6 +663,7 @@ impl ChatView {
             permission_button,
             permission_label,
             status,
+            waiting_note: std::cell::RefCell::new(None),
             background_status,
             busy_spinner,
             command_popover,
@@ -2049,6 +2056,14 @@ impl ChatView {
         self.send_button
             .set_tooltip_text(Some(if running { "Steer" } else { "Send" }));
 
+        // A held message outranks both: it is the only one of the three
+        // that says *why* nothing is happening.
+        if let Some(note) = self.waiting_note.borrow().clone() {
+            self.status.set_text(&note);
+            self.status.set_visible(true);
+            return;
+        }
+
         let queued = conversation.queued();
         if queued.is_empty() {
             // A prompt that has been sent but produced nothing yet looks
@@ -2069,6 +2084,23 @@ impl ChatView {
             ));
             self.status.set_visible(true);
         }
+    }
+
+    /// Explain that this chat is holding a message, or stop explaining.
+    pub fn set_waiting_note(&self, note: Option<&str>) {
+        *self.waiting_note.borrow_mut() = note.map(str::to_owned);
+        match note {
+            Some(text) => {
+                self.status.set_text(text);
+                self.status.set_visible(true);
+            }
+            None => self.status.set_visible(false),
+        }
+    }
+
+    /// What the composer is saying about a held message, for the self-test.
+    pub fn waiting_note(&self) -> Option<String> {
+        self.waiting_note.borrow().clone()
     }
 
     /// Say how many other chats in this project are still working.

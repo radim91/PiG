@@ -110,17 +110,33 @@ PiG talks to Pi over **RPC mode**, not the TypeScript SDK (the SDK is in-process
 
     Consequence, accepted: several concurrent runs mean several `pi` processes.
 
-    **Not safe against a single-slot local server** (`concurrency.rs`). Measured
-    against llama.cpp with `total_slots: 1`: a second concurrent request evicts the
-    first — its log says `selected slot by LRU` then `cancel task` — and the newer one
-    answers with `finish_reason: length` and an **empty** message. Verified directly
-    with two concurrent completions. From PiG's side the evicted run produces nothing
-    and settles, which is indistinguishable from an abort.
+    **Leaving a chat never costs the run, whatever the backend.** The detached
+    child carries on with the request it already holds, and the replacement is idle
+    until something is sent — so reading another chat creates no contention at all.
+    An earlier rule aborted the run when the model was a single-slot local server,
+    which punished exactly the action that cannot clash: *"I only wanted to read the
+    other chat."*
 
-    So a project whose provider `baseUrl` points at a local host (loopback, `.local`,
-    RFC1918) only detaches while no *other* project holds a local run; beyond that the
-    switch ends the run and says why. Classification is by host, not by provider name:
-    `llamacpp-qwen4` is a convention, `127.0.0.1` is a fact.
+    **The contention is real, but it happens at submission** (`concurrency.rs`).
+    Measured against llama.cpp with `total_slots: 1`: a second concurrent request
+    evicts the first — its log says `selected slot by LRU` then `cancel task` — and
+    the newer one answers with `finish_reason: length` and an **empty** message.
+    Verified directly with two concurrent completions. From PiG's side the evicted
+    run produces nothing and settles, which is indistinguishable from an abort.
+
+    So a submission against a **local** model while another chat holds a local run is
+    **held, not sent** (`submit_or_queue`): waiting costs the user the time the first
+    run still needs, sending costs them both runs. The held message is echoed into
+    the transcript immediately — a message that vanishes until some other chat
+    finishes is indistinguishable from one that was dropped — and the composer says
+    why it is waiting rather than showing the ordinary "Working…", which would
+    explain nothing.
+
+    Released one at a time when a run settles, watched or detached: letting the whole
+    queue go at once would recreate the contention it exists to avoid. Stop drops a
+    held message rather than aborting a run that never started, and says so on the
+    turn. Classification is by host, not by provider name: `llamacpp-qwen4` is a
+    convention, `127.0.0.1` is a fact.
   - On unexpected child exit, do not auto-restart. Mark the project's connection as dead
     with a reason, surface it as a user-visible, actionable error (per Conventions below),
     and offer an explicit reconnect action that respawns on demand.

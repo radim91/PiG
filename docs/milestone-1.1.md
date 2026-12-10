@@ -1,6 +1,11 @@
 # Milestone 1.1
 
-Status: **everything except 5 is done** — composer drafts, send-again, find
+Status: **everything is done**, 5 included — it turned out to be reachable
+without a local server after all, because the fix was to stop treating
+*leaving a chat* as contention at all. The queue behaviour against a real
+single-slot server is still worth confirming when one is available.
+
+Previously: **everything except 5 is done** — composer drafts, send-again, find
 in all chats, per-project rules, attachment thumbnails, the self-test as a
 real CI gate, and a Flatpak variant of it. 5 waits on a single-slot local
 server being available to verify against: its whole point is behaviour that
@@ -63,7 +68,7 @@ suit a Rust repository are wrong for a notes directory.
 permission policy; this is the same shape, inherited the same way, and reaches
 pi through the same `--append-system-prompt` at spawn.
 
-### 5. Queue instead of abort against a single-slot local server
+### 5. Queue instead of abort against a single-slot local server — done
 
 `concurrency.rs` currently ends the second run and says why. That was the
 honest minimum once llama.cpp was measured evicting the older request
