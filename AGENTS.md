@@ -433,12 +433,31 @@ looked for, and at the top it pushed the statistics off the first screenful. The
 self-test asserts both ends of that, since the order is otherwise a side effect of
 construction order in `set_details`.
 
-Hidden by **visibility**, not by the revealer's `reveal-child` alone. Measured: a
-collapsed revealer still occupied 309px, because its child carries a `width_request`
-and the revealer honours it while hidden — so the closed panel showed as an empty
-sidebar strip that the toggle appeared not to affect. The separator lives inside the
-same box, for the same reason: left outside it stayed on screen as a sliver of that
-strip.
+**It overlays the transcript rather than taking width from it**
+(`AdwOverlaySplitView`, `collapsed` pinned on so the sidebar is always an overlay
+rather than a pane). As a sibling it took ~309px, so opening it re-wrapped every
+built row — and the reveal is animated, so that layout pass ran once per frame of
+the transition, on the UI thread, while a local model was streaming deltas into the
+same thread. That is what "toggling the sidebar lags in a long session" was. An
+overlay leaves the chat's width alone, so there is nothing to re-wrap; the self-test
+asserts the transcript's width is identical with the panel open and that the panel
+lands inside the window rather than off its edge.
+
+The panel is explicitly opaque (`background`): it now sits *over* the conversation,
+and a translucent one is unreadable against exactly the text it covers.
+
+The earlier arrangement is kept here because its reasoning still applies to anything
+that replaces this: a `GtkRevealer` whose child carries a `width_request` still
+occupies that width while collapsed, so hiding it needs `visible`, not
+`reveal-child` alone.
+
+**Self-test note:** animations never finish in the self-test. The window is driven
+by the test's own task rather than by a compositor presenting frames, so the frame
+clock is throttled and an `AdwAnimation` stalls part-way — the panel reported
+`show-sidebar = true` while still parked entirely off the right edge, and a
+screenshot caught it hanging half out of the window. `gtk-enable-animations` is
+turned off at the start of the run so every state the self-test looks at is the
+settled one.
 
 ### Why pi died is shown, not just that it did
 

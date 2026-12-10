@@ -278,43 +278,41 @@ impl MainWindow {
             .vexpand(true)
             .width_request(280)
             .child(&details_content)
+            // Opaque, explicitly: it now sits *over* the transcript, and a
+            // panel that lets the conversation show through is unreadable
+            // against exactly the text it covers.
+            .css_classes(["background"])
             .build();
 
-        let details_revealer = gtk::Revealer::builder()
-            .transition_type(gtk::RevealerTransitionType::SlideLeft)
-            .reveal_child(false)
-            .child(&details_scroller)
+        // The panel **overlays** the transcript rather than taking width from
+        // it. As a sibling it stole ~309px, so opening it re-wrapped every
+        // built row — and because the reveal is animated, that whole layout
+        // pass ran once per frame of the transition, on the UI thread, while
+        // a local model was streaming deltas into the same thread. An overlay
+        // leaves the chat's width alone, so there is nothing to re-wrap.
+        //
+        // `collapsed` is pinned on: in `AdwOverlaySplitView` that is what
+        // makes the sidebar an overlay instead of a pane, and here it is a
+        // property of the design rather than of the window's width.
+        let details_split = adw::OverlaySplitView::builder()
+            .sidebar_position(gtk::PackType::End)
+            .collapsed(true)
+            .show_sidebar(false)
+            .sidebar_width_fraction(0.33)
+            .max_sidebar_width(360.0)
+            .content(&toasts)
+            .sidebar(&details_scroller)
             .build();
 
-        // The separator belongs to the panel, so it goes in the same box and
-        // is hidden with it. Left outside, it stayed on screen as a sliver
-        // that read as an empty sidebar with no way to toggle it away.
-        let details_side = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        details_side.append(&gtk::Separator::new(gtk::Orientation::Vertical));
-        details_side.append(&details_revealer);
-        details_side.set_visible(false);
-
-        // `visible`, not the revealer's `reveal-child`: measured, a hidden
-        // revealer still occupied 309px, because its child carries a width
-        // request and the revealer honours it while collapsed. Binding
-        // visibility is what actually gives the space back.
         details_button
-            .bind_property("active", &details_side, "visible")
+            .bind_property("active", &details_split, "show-sidebar")
             .bidirectional()
             .sync_create()
             .build();
-        details_button
-            .bind_property("active", &details_revealer, "reveal-child")
-            .bidirectional()
-            .sync_create()
-            .build();
 
-        let content_split = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         toasts.set_hexpand(true);
-        content_split.append(&toasts);
-        content_split.append(&details_side);
 
-        let content_toolbar = adw::ToolbarView::builder().content(&content_split).build();
+        let content_toolbar = adw::ToolbarView::builder().content(&details_split).build();
         content_toolbar.add_top_bar(&content_header);
 
         let content_page = adw::NavigationPage::builder()
@@ -364,6 +362,26 @@ impl MainWindow {
             on_thinking_toggled: std::rc::Rc::new(std::cell::RefCell::new(None)),
             on_mcp_toggled: std::rc::Rc::new(std::cell::RefCell::new(None)),
             details_button,
+        }
+    }
+
+    /// Allocated width of the details panel, for the self-test.
+    pub fn details_panel_width(&self) -> i32 {
+        self.details_content
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|p| p.width())
+            .unwrap_or(0)
+    }
+
+    /// Where the panel sits in the window, for the self-test: `(x, width)`.
+    pub fn details_panel_bounds(&self) -> (f32, f32) {
+        let Some(panel) = self.details_content.parent().and_then(|p| p.parent()) else {
+            return (0.0, 0.0);
+        };
+        match panel.compute_bounds(&self.window) {
+            Some(r) => (r.x(), r.width()),
+            None => (0.0, 0.0),
         }
     }
 

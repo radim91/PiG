@@ -4629,6 +4629,17 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
         // twenty minutes, which made the self-test unusable as a quick check.
         let tick = || glib::timeout_future(std::time::Duration::from_millis(40));
 
+        // Animations do not finish here. The window is driven by this task
+        // rather than by a compositor presenting frames, so the frame clock
+        // is throttled and an `AdwAnimation` stalls part-way: the details
+        // panel reported `show-sidebar = true` while still parked entirely
+        // off the right edge, and a screenshot caught it hanging half out of
+        // the window. Turning them off makes every state the self-test looks
+        // at the settled one.
+        if let Some(settings) = gtk::Settings::default() {
+            settings.set_gtk_enable_animations(false);
+        }
+
         // Exercise add + remove, which only ever worked across a restart.
         if let Ok(dir) = std::env::var("PIG_SELFTEST_ADD_PROJECT") {
             let before = ui.projects.borrow().len();
@@ -4747,7 +4758,9 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             // The details panel, which is where usage and the phone bridge
             // live.
             ui.window.details_button.set_active(true);
-            for _ in 0..25 {
+            // The panel slides in over the transcript now, so the capture has
+            // to outlast the transition or it catches it half-open.
+            for _ in 0..40 {
                 tick().await;
             }
             capture(&ui, &dir.join("02-details.png"));
@@ -4824,6 +4837,32 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     "SELFTEST: bigchat bytes={bytes} open={built:?} turns={} rows={}",
                     session.conversation.borrow().turns().len(),
                     session.view.rendered_rows(),
+                );
+
+                // Toggling the details panel with a long transcript built:
+                // the chat area changes width, so every rendered row re-wraps
+                // — and the reveal is animated, so it does that once per
+                // frame for the length of the transition.
+                // What the panel toggle costs with a long transcript built.
+                // Measured as the *width the transcript is laid out at*: an
+                // overlay must leave it alone, and a pane must not. A timing
+                // here would measure the self-test's own main-loop pumping
+                // rather than the frame clock, so the invariant is checked
+                // instead of the clock.
+                let width_before = session.view.transcript_width();
+                ui.window.details_button.set_active(true);
+                for _ in 0..30 {
+                    tick().await;
+                }
+                let width_open = session.view.transcript_width();
+                ui.window.details_button.set_active(false);
+                for _ in 0..20 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: details overlay before={width_before} open={width_open} \
+                     unchanged={}",
+                    width_before == width_open
                 );
 
                 // Switching away and back again, which is the repeated cost.
@@ -6349,8 +6388,13 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 );
             }
             ui.window.details_button.set_active(true);
-            for _ in 0..10 {
+            // Frames, not just timeouts: the panel slides in, and an
+            // offscreen window's frame clock only advances when something
+            // forces a render.
+            for _ in 0..25 {
                 tick().await;
+                while glib::MainContext::default().iteration(false) {}
+                let _ = ui.window.window.upcast_ref::<gtk::Widget>().width();
             }
             // The order is a side effect of construction order in
             // `set_details`, so it is asserted rather than assumed: usage is
@@ -6360,8 +6404,18 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             let sections = ui.window.details_section_titles();
             let position = |name: &str| sections.iter().position(|s| s == name);
             eprintln!(
-                "SELFTEST: details revealed={} sections={sections:?} usage_first={} git_last={}",
+                "SELFTEST: details revealed={} width={} window={} bounds={:?} inside_window={} sections={sections:?} usage_first={} git_last={}",
                 ui.window.details_button.is_active(),
+                ui.window.details_panel_width(),
+                ui.window.window.width(),
+                ui.window.details_panel_bounds(),
+                {
+                    // The panel overlays the chat, so the thing that can go
+                    // wrong is it sitting off the edge rather than over the
+                    // transcript.
+                    let (x, w) = ui.window.details_panel_bounds();
+                    x + w <= ui.window.window.width() as f32 + 1.0 && w > 0.0
+                },
                 position("Usage") == Some(0),
                 position("Git").is_none_or(|git| git + 1 == sections.len()),
             );

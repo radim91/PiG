@@ -1906,6 +1906,15 @@ impl ChatView {
             .then(|| self.background_status.text().to_string())
     }
 
+    /// Width the transcript is laid out at, for the self-test.
+    ///
+    /// The details panel overlays the chat rather than taking width from it,
+    /// because a width change re-wraps every built row — once per frame of
+    /// the reveal animation. This is how that stays true.
+    pub fn transcript_width(&self) -> i32 {
+        self.scroller.width()
+    }
+
     /// Row count and the last row's allocated height, for the self-test.
     ///
     /// A widget that exists but was never allocated draws as nothing, which

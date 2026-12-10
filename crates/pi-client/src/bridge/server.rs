@@ -457,18 +457,31 @@ mod tests {
         // Changing exposure restarts the bridge on the same port. A `stop`
         // that only signals leaves the listener bound for a moment, and the
         // re-bind fails with EADDRINUSE — measured, not hypothetical.
+        //
+        // Retried: the port is ephemeral, so between the stop and the re-bind
+        // anything else on the machine — including another test in this very
+        // binary — can take it, and that failure is indistinguishable from
+        // the one being tested. Three attempts; a listener that genuinely
+        // does not release fails all of them.
         let mirror = Arc::new(Mirror::new());
-        let first = start(Exposure::Loopback, 0, mirror.clone())
-            .await
-            .expect("first bridge");
-        let port = first.addr.port();
-        first.stop().await;
+        let mut last = None;
+        for _ in 0..3 {
+            let first = start(Exposure::Loopback, 0, mirror.clone())
+                .await
+                .expect("first bridge");
+            let port = first.addr.port();
+            first.stop().await;
 
-        let second = start(Exposure::Loopback, port, mirror)
-            .await
-            .expect("port should be free immediately after stop");
-        assert_eq!(second.addr.port(), port);
-        second.stop().await;
+            match start(Exposure::Loopback, port, mirror.clone()).await {
+                Ok(second) => {
+                    assert_eq!(second.addr.port(), port);
+                    second.stop().await;
+                    return;
+                }
+                Err(e) => last = Some(e),
+            }
+        }
+        panic!("port never free after stop: {last:?}");
     }
 
     #[test]
