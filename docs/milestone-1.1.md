@@ -1,7 +1,7 @@
 # Milestone 1.1
 
-Status: **1, 2 and 4 are done** (composer drafts, send-again, per-project
-rules). 3, 5, 6, 7 and 8 are not started.
+Status: **1, 2, 3 and 4 are done** (composer drafts, send-again, find in all
+chats, per-project rules). 5, 6, 7 and 8 are not started.
 
 **Theme: nothing you typed or started gets lost, and you can find it again.**
 
@@ -38,7 +38,7 @@ and a call to the ordinary submit path, so it is steered or queued by the same
 rules as anything typed. The dead-child case is the common one, and it is
 exactly when retyping is most annoying.
 
-### 3. Search across chats, not only within one
+### 3. Search across chats, not only within one — done
 
 `search.rs` works over one `Conversation`. "Which chat was it where I fixed
 the Pango offsets?" is unanswerable today except by opening chats one at a

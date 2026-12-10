@@ -250,6 +250,7 @@ impl MainWindow {
         menu.append(Some("MCP Servers…"), Some("app.mcp-servers"));
         menu.append(Some("Model Providers…"), Some("app.model-providers"));
         menu.append(Some("Usage Statistics…"), Some("app.statistics"));
+        menu.append(Some("Find in All Chats…"), Some("app.find-all"));
         menu.append(Some("Project Rules…"), Some("app.project-rules"));
         menu.append(Some("Settings…"), Some("app.settings"));
         menu.append(Some("About PiG"), Some("app.about"));

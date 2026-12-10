@@ -326,6 +326,213 @@ impl Ui {
         });
     }
 
+    /// Ask what to look for, then search every chat.
+    ///
+    /// A prompt rather than a live-as-you-type field: each keystroke would
+    /// re-read every file in the store, and the question is asked with a
+    /// phrase already in mind.
+    fn ask_find_in_all_chats(&self) {
+        let dialog = adw::AlertDialog::builder()
+            .heading("Find in All Chats")
+            .body("Search the text of every chat, in every project.")
+            .build();
+        let entry = gtk::Entry::builder()
+            .placeholder_text("Phrase to find")
+            .activates_default(true)
+            .build();
+        // Whatever is in the transcript's search bar, if anything: having
+        // just failed to find it here is the usual reason for widening.
+        if let Some(session) = self
+            .current
+            .borrow()
+            .clone()
+            .and_then(|id| self.sessions.get(&id))
+        {
+            let text = session.view.search_text();
+            if !text.is_empty() {
+                entry.set_text(&text);
+            }
+        }
+        dialog.set_extra_child(Some(&entry));
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("find", "Find");
+        dialog.set_default_response(Some("find"));
+        dialog.set_response_appearance("find", adw::ResponseAppearance::Suggested);
+
+        let ui = self.clone();
+        let text = entry.clone();
+        dialog.connect_response(None, move |dialog, response| {
+            if response == "find" {
+                ui.find_in_all_chats(&text.text());
+            }
+            dialog.close();
+        });
+        dialog.present(Some(&self.window.window));
+        entry.grab_focus();
+    }
+
+    /// Search every chat on disk for a phrase.
+    ///
+    /// Reads the session files rather than asking running children: most
+    /// chats have no child and never will, and the question being answered —
+    /// *which chat was it?* — is about the store, not about what is open.
+    fn find_in_all_chats(&self, query: &str) {
+        use pi_client::session::find;
+
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let needle = query.to_lowercase();
+        let root = self.sessions_root.as_ref().clone();
+        let ui = self.clone();
+        let runtime = self.runtime.clone();
+
+        glib::spawn_future_local(async move {
+            // Off the UI thread, like the usage statistics: this touches
+            // every file in the store, and a directory that has grown for a
+            // year is the case worth not blocking on.
+            let report = runtime
+                .spawn(async move {
+                    let mut report = find::FindReport::default();
+                    let Ok(projects) = std::fs::read_dir(&root) else {
+                        return report;
+                    };
+                    for project in projects.flatten() {
+                        let Ok(files) = std::fs::read_dir(project.path()) else {
+                            continue;
+                        };
+                        for file in files.flatten() {
+                            let path = file.path();
+                            if path.extension().is_none_or(|e| e != "jsonl") {
+                                continue;
+                            }
+                            report.searched += 1;
+                            let Ok(text) = std::fs::read_to_string(&path) else {
+                                report.unreadable += 1;
+                                continue;
+                            };
+                            match find::search_session(&text, &needle, FIND_HITS_PER_CHAT) {
+                                Ok((hits, total)) if total > 0 => {
+                                    report.chats.push(find::ChatMatches { path, hits, total })
+                                }
+                                Ok(_) => {}
+                                Err(_) => report.unreadable += 1,
+                            }
+                        }
+                    }
+                    // Most matches first: "which chat was it?" is usually
+                    // answered by the chat that talks about it most.
+                    report.chats.sort_by_key(|c| std::cmp::Reverse(c.total));
+                    report
+                })
+                .await;
+
+            let Ok(report) = report else {
+                tracing::error!("search task failed");
+                ui.window.present(&Presentation::Toast {
+                    message: "Could not search the chats".into(),
+                });
+                return;
+            };
+            tracing::info!(
+                query,
+                chats = report.chats.len(),
+                hits = report.total_hits(),
+                searched = report.searched,
+                unreadable = report.unreadable,
+                "searched all chats"
+            );
+
+            let titles = ui.clone();
+            let opener = ui.clone();
+            ui::find_dialog::present(
+                &ui.window.window,
+                &query,
+                &report,
+                move |path| titles.chat_title_for(path),
+                move |opened| opener.open_search_hit(opened),
+            );
+        });
+    }
+
+    /// Name a session file as the sidebar would.
+    ///
+    /// Falls back to the file name: a chat outside the registered projects
+    /// still matched, and a row with no title reads as a broken result.
+    fn chat_title_for(&self, path: &std::path::Path) -> String {
+        if let Some(entry) = self.chats.borrow().entries.iter().find(|e| e.path == path) {
+            return entry.title.clone();
+        }
+        for project in self.projects.borrow().iter() {
+            let archived = self.archived_ids(&project.id);
+            let Ok(list) = chat_list::ChatList::scan_with_cache(
+                &mut self.chat_cache.borrow_mut(),
+                &self.sessions_root,
+                &project.path,
+                &archived,
+            ) else {
+                continue;
+            };
+            if let Some(entry) = list
+                .entries
+                .iter()
+                .chain(list.archived.iter())
+                .find(|e| e.path == path)
+            {
+                return format!("{} \u{b7} {}", project.name, entry.title);
+            }
+        }
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string())
+    }
+
+    /// Open the chat a search result points at, and look for the phrase in it.
+    ///
+    /// The transcript's own search is what moves the view: it already anchors
+    /// the window on a hit, highlights every match and survives the fact that
+    /// only `VISIBLE_TURNS` are built. Re-running it here means one
+    /// implementation of "go to that word", not two that can disagree.
+    fn open_search_hit(&self, opened: ui::find_dialog::Opened) {
+        let found = self.projects.borrow().iter().find_map(|project| {
+            let archived = self.archived_ids(&project.id);
+            let list = chat_list::ChatList::scan_with_cache(
+                &mut self.chat_cache.borrow_mut(),
+                &self.sessions_root,
+                &project.path,
+                &archived,
+            )
+            .ok()?;
+            let entry = list
+                .entries
+                .iter()
+                .chain(list.archived.iter())
+                .find(|e| e.path == opened.path)?
+                .clone();
+            Some((project.clone(), entry))
+        });
+
+        let Some((project, entry)) = found else {
+            tracing::warn!(path = %opened.path.display(), "search hit is in no registered project");
+            self.window.present(&Presentation::Toast {
+                message: "That chat is no longer in any registered project".into(),
+            });
+            return;
+        };
+
+        if !self.is_current(&project.id) {
+            self.select_project(&project);
+        }
+        self.open_chat(&project.id, &entry);
+        self.show_chat(&project.id);
+
+        if let Some(session) = self.sessions.get(&project.id) {
+            session.view.open_search();
+            session.view.set_search_text(&opened.query);
+        }
+    }
+
     /// Aggregate usage across every session on disk and show it.
     fn show_statistics(&self) {
         use pi_client::session::stats;
@@ -3964,6 +4171,13 @@ const FILE_COMPLETIONS: usize = 12;
 /// Generous: the marker only has to outlive the abort that `switch_session`
 /// causes (measured at 7ms), and releasing it early would let that abort back
 /// into the chat being opened.
+/// How many matches to keep per chat in a cross-chat search.
+///
+/// A chat that mentions a word forty times is one answer, not forty: the
+/// list is for choosing a chat, and the transcript's own search takes over
+/// once it is open. The total is still counted, so the row can say "5 of 40".
+const FIND_HITS_PER_CHAT: usize = 5;
+
 const STALE_SWITCH: std::time::Duration = std::time::Duration::from_secs(10);
 
 const APP_ID: &str = "dev.radim91.PiG";
@@ -4641,6 +4855,19 @@ fn activate(
         }
     ));
     app.add_action(&about);
+
+    // Searching every chat is a different question from searching this one
+    // ("which chat was it?"), so it gets its own action rather than a mode
+    // on the transcript's search bar, where it would be a toggle nobody
+    // finds.
+    let find_all = gtk::gio::SimpleAction::new("find-all", None);
+    find_all.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| ui.ask_find_in_all_chats()
+    ));
+    app.add_action(&find_all);
+    app.set_accels_for_action("app.find-all", &["<primary><shift>f"]);
 
     let project_rules = gtk::gio::SimpleAction::new("project-rules", None);
     project_rules.connect_activate(glib::clone!(
@@ -5685,6 +5912,60 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 }
 
                 {
+                    // Cross-chat search against the real session store:
+                    // the question is "which chat was it?", so the search
+                    // has to read files the UI has never opened.
+                    use pi_client::session::find;
+                    let root = ui.sessions_root.as_ref().clone();
+                    let needle = "pango".to_string();
+                    let started = std::time::Instant::now();
+                    let mut report = find::FindReport::default();
+                    for project in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                        for file in std::fs::read_dir(project.path())
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                        {
+                            let path = file.path();
+                            if path.extension().is_none_or(|e| e != "jsonl") {
+                                continue;
+                            }
+                            report.searched += 1;
+                            let Ok(text) = std::fs::read_to_string(&path) else {
+                                report.unreadable += 1;
+                                continue;
+                            };
+                            match find::search_session(&text, &needle, FIND_HITS_PER_CHAT) {
+                                Ok((hits, total)) if total > 0 => {
+                                    report.chats.push(find::ChatMatches { path, hits, total })
+                                }
+                                Ok(_) => {}
+                                Err(_) => report.unreadable += 1,
+                            }
+                        }
+                    }
+                    let capped = report
+                        .chats
+                        .iter()
+                        .all(|c| c.hits.len() <= FIND_HITS_PER_CHAT);
+                    let snippets_match = report
+                        .chats
+                        .iter()
+                        .flat_map(|c| c.hits.iter())
+                        .all(|h| h.snippet.to_lowercase().contains(&needle));
+                    eprintln!(
+                        "SELFTEST: find-all searched={} took={:?} chats={} hits={} capped={capped} \
+                         snippets_ok={snippets_match} unreadable={} headline={:?}",
+                        report.searched,
+                        started.elapsed(),
+                        report.chats.len(),
+                        report.total_hits(),
+                        report.unreadable,
+                        ui::find_dialog::headline(&needle, &report),
+                    );
+                }
+
+                {
                     // Per-project rules: saved to the registry, additive to
                     // the global ones, and present in the next child's argv.
                     // Measured against pi 1.8.0 that two
@@ -6072,6 +6353,7 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     let listed = [
                         "app.new-chat",
                         "app.find",
+                        "app.find-all",
                         "app.find-next",
                         "app.statistics",
                         "app.settings",
@@ -8409,6 +8691,7 @@ fn present_shortcuts(parent: &impl IsA<gtk::Widget>) {
     for (keys, what) in [
         ("Ctrl+N", "New chat"),
         ("Ctrl+F", "Search this chat"),
+        ("Ctrl+Shift+F", "Find in all chats"),
         ("Ctrl+G", "Next match"),
         ("Ctrl+U", "Usage statistics"),
         ("Ctrl+,", "Settings"),

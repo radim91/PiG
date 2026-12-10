@@ -1344,6 +1344,37 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   kill a run the user was not looking at, and Escape also belongs to the search bar and
   the completion popover.
 
+- **Find in all chats** (`pi-client`'s `session/find.rs`, `ui/find_dialog.rs`,
+  `Ctrl+Shift+F`). Ctrl+F answers "where in this chat"; this answers the
+  question before it — *which chat was it?* — which was otherwise unanswerable
+  except by opening chats one at a time.
+
+  Read from the session files, not from running children: most chats have no
+  child and never will. Measured on the real store: 103 files in 175ms, which
+  is why it runs on the runtime and not on the UI thread.
+
+  **Only text blocks are searched.** Matching inside a tool call's arguments
+  would return every chat where an agent happened to pass the word as a
+  parameter — machinery, not conversation.
+
+  Five hits are kept per chat but all of them are counted, so a row says "5 of
+  112": the list is for choosing a chat, and the transcript's own search takes
+  over once it is open. Opening a result re-runs *that* search rather than
+  scrolling to an index, so "go to that word" has one implementation — the one
+  that already anchors the window, highlights every match and copes with only
+  `VISIBLE_TURNS` being built.
+
+  A file that cannot be read or decodes to nothing is counted as unreadable
+  and reported: "no results" and "I could not look" are different answers, and
+  only one of them means the text is not there. The snippet is the matching
+  *line*, centred on the match — cut from the start of a long line it usually
+  does not contain the word that made it a result.
+
+  A prompt rather than a live-as-you-type field: each keystroke would re-read
+  every file in the store. It opens pre-filled with whatever is in the
+  transcript's search bar, since having just failed to find something there is
+  the usual reason for widening.
+
 - **Sidebar filtering** (`sidebar_filter.rs`). A search entry over the projects and
   chats already listed. Rows are **hidden, not removed**: row indices are how callbacks
   map a click back to its project or chat, and a filtered list would shift every index

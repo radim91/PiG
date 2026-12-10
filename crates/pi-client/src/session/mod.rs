@@ -6,6 +6,7 @@
 
 pub mod discovery;
 pub mod entry;
+pub mod find;
 pub mod stats;
 
 pub use discovery::{
