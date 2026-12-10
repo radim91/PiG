@@ -1320,6 +1320,13 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   whose `stopReason` is `Length` offers "Continue", which submits through the ordinary
   submit path so it is steered or queued by the same rules as anything typed.
 
+### Next milestone
+
+`docs/milestone-1.1.md` holds the proposed 1.1 list, with the check that
+established each gap is real ("`rg draft` → nothing") recorded beside it, so a
+reader can tell "not built" from "not found". Proposed, not committed, and
+nothing in it is started.
+
 ### Considered, not yet built
 
 Gaps noticed while building the rest, ordered by how often a user meets them rather
