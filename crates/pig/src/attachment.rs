@@ -40,6 +40,11 @@ pub enum AttachmentKind {
     Image { mime_type: String },
     /// Inlined into the message as a fenced code block.
     Text,
+    /// Text pasted into the composer rather than read from a file.
+    ///
+    /// Inlined like [`AttachmentKind::Text`], but it has no path to name, so
+    /// it must not be described to the model as a file that exists on disk.
+    Pasted,
     /// Mentioned by path only: too large, or not decodable as text.
     Reference { reason: ReferenceReason },
 }
@@ -146,6 +151,61 @@ impl Attachment {
         }
     }
 
+    /// Stage pasted text as an attachment instead of composer content.
+    ///
+    /// A wall of text in the entry is unreadable and uneditable: the message
+    /// being written scrolls out of sight above it, and there is no way to
+    /// see what else is in there without scrolling a one-line input. Staged
+    /// as a chip it is out of the way, visibly present, and removable — and
+    /// it reaches the model exactly as it would have done inline.
+    pub fn from_pasted_text(index: usize, text: &str) -> Self {
+        Self {
+            // Numbered rather than named: two pastes in one message are
+            // ordinary, and the model is told which is which.
+            path: PathBuf::from(format!("pasted-{index}")),
+            size: text.len() as u64,
+            kind: AttachmentKind::Pasted,
+            contents: Some(text.to_string()),
+            data: None,
+        }
+    }
+
+    /// Characters in a pasted attachment, for the chip's label.
+    pub fn text_length(&self) -> usize {
+        self.contents
+            .as_deref()
+            .map(str::chars)
+            .map(Iterator::count)
+            .unwrap_or(0)
+    }
+
+    /// Lines in a pasted attachment, for the chip's label.
+    pub fn text_lines(&self) -> usize {
+        self.contents
+            .as_deref()
+            .map(|t| t.lines().count())
+            .unwrap_or(0)
+    }
+
+    pub fn is_pasted(&self) -> bool {
+        matches!(self.kind, AttachmentKind::Pasted)
+    }
+
+    /// The opening of a pasted block, for the chip's tooltip.
+    ///
+    /// Hovering is the only way to tell two pastes apart once they are no
+    /// longer in the entry, so the chip has to be able to show what is in
+    /// one. Cut on a character boundary, since this text is arbitrary.
+    pub fn preview(&self, chars: usize) -> String {
+        let text = self.contents.as_deref().unwrap_or_default();
+        let head: String = text.chars().take(chars).collect();
+        if text.chars().count() > chars {
+            format!("{head}\u{2026}")
+        } else {
+            head
+        }
+    }
+
     /// Build an image attachment from raw bytes, e.g. a clipboard paste that
     /// never touched the filesystem.
     pub fn from_image_bytes(
@@ -210,6 +270,17 @@ impl Attachment {
                     contents.trim_end()
                 ))
             }
+            AttachmentKind::Pasted => {
+                let contents = self.contents.as_deref().unwrap_or_default();
+                let fence = fence_for(contents);
+                // "Pasted text", not "attached file": there is no such file,
+                // and an agent told otherwise will try to read it.
+                Some(format!(
+                    "Pasted text ({}):\n\n{fence}\n{}\n{fence}",
+                    self.path.display(),
+                    contents.trim_end()
+                ))
+            }
             AttachmentKind::Reference { reason } => {
                 let why = match reason {
                     ReferenceReason::TooLarge => {
@@ -223,6 +294,19 @@ impl Attachment {
                 ))
             }
         }
+    }
+}
+
+/// What a staged paste's chip says.
+///
+/// Characters and lines rather than bytes: that is what the user is deciding
+/// about ("is this the log or the stack trace?"), and it is the same pair the
+/// transcript's fold summary uses.
+pub fn pasted_label(chars: usize, lines: usize) -> String {
+    if lines > 1 {
+        format!("Pasted text \u{b7} {chars} chars, {lines} lines")
+    } else {
+        format!("Pasted text \u{b7} {chars} chars")
     }
 }
 
@@ -644,6 +728,79 @@ mod tests {
         assert_eq!(
             Attachment::load(&unknown).unwrap().kind,
             AttachmentKind::Text
+        );
+    }
+
+    #[test]
+    fn a_pasted_block_is_inlined_but_not_called_a_file() {
+        // An agent told a file exists will try to read it, and there is no
+        // such path: this text never touched the filesystem.
+        let a = Attachment::from_pasted_text(1, "line one\nline two");
+        let text = a.as_message_text().expect("pasted text is inlined");
+        assert!(text.starts_with("Pasted text (pasted-1)"), "{text}");
+        assert!(!text.contains("Attached file"), "{text}");
+        assert!(text.contains("line one\nline two"), "{text}");
+        // It travels as text, never in the images array.
+        assert!(a.as_image().is_none());
+        assert!(!a.is_image());
+    }
+
+    #[test]
+    fn a_fence_inside_a_paste_does_not_end_the_block() {
+        // Pasting markdown that already contains a fence is the common case
+        // — it is usually output from something else.
+        let a = Attachment::from_pasted_text(1, "```\ncode\n```");
+        let text = a.as_message_text().unwrap();
+        assert!(
+            text.contains("````"),
+            "fence must outlast the content: {text}"
+        );
+    }
+
+    #[test]
+    fn the_chip_counts_characters_not_bytes() {
+        // Czech and emoji must not inflate the count the user reads.
+        let a = Attachment::from_pasted_text(1, "příliš žluťoučký\nkůň");
+        assert_eq!(a.text_length(), 20);
+        assert_eq!(a.text_lines(), 2);
+        assert_eq!(pasted_label(20, 2), "Pasted text · 20 chars, 2 lines");
+        assert_eq!(pasted_label(20, 1), "Pasted text · 20 chars");
+    }
+
+    #[test]
+    fn the_preview_cuts_on_characters_and_says_it_was_cut() {
+        let a = Attachment::from_pasted_text(1, &"ř".repeat(50));
+        let preview = a.preview(10);
+        assert_eq!(
+            preview.chars().count(),
+            11,
+            "ten characters plus the ellipsis"
+        );
+        assert!(preview.ends_with('\u{2026}'));
+        // Nothing to cut: no ellipsis claiming there is more.
+        assert_eq!(
+            Attachment::from_pasted_text(1, "short").preview(10),
+            "short"
+        );
+    }
+
+    #[test]
+    fn a_staged_paste_reaches_the_message_body() {
+        // The whole point: staging it in the composer must not change what
+        // the model receives compared with having typed it inline.
+        let paste = Attachment::from_pasted_text(1, "ERROR: boom\n  at main");
+        let (composed, dropped) = compose("why does this happen?", &[paste], true);
+        assert!(dropped.is_empty());
+        assert!(composed.images.is_empty());
+        assert!(
+            composed.message.starts_with("why does this happen?"),
+            "{}",
+            composed.message
+        );
+        assert!(
+            composed.message.contains("ERROR: boom"),
+            "{}",
+            composed.message
         );
     }
 }

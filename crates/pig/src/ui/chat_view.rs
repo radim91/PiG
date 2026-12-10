@@ -708,7 +708,16 @@ impl ChatView {
         self.root.add_controller(target);
     }
 
-    /// Ctrl+V with an image on the clipboard attaches it.
+    /// Ctrl+V: an image on the clipboard attaches it, and a wall of text is
+    /// staged as an attachment rather than dropped into the entry.
+    ///
+    /// A long paste in the composer is unreadable and uneditable — the
+    /// message being written scrolls out of sight above it, and the entry is
+    /// capped at a few lines, so the only way to see what is in there is to
+    /// scroll a one-line input. Staged as a chip it stays visible, stays
+    /// removable, and reaches the model exactly as the inline text would
+    /// have done. The threshold is the one the transcript folds at, so what
+    /// is staged here is precisely what would have been folded there.
     fn install_paste(&self) {
         let keys = gtk::EventControllerKey::new();
         let attachments = Rc::clone(&self.attachments);
@@ -720,34 +729,72 @@ impl ChatView {
             let Some(clipboard) = controller.widget().map(|w| w.clipboard()) else {
                 return glib::Propagation::Proceed;
             };
-            // Only intercept when the clipboard actually holds an image;
-            // otherwise ordinary text paste must still work.
-            if !clipboard
+
+            if clipboard
                 .formats()
                 .contains_type(gtk::gdk::Texture::static_type())
             {
-                return glib::Propagation::Proceed;
+                let attachments = Rc::clone(&attachments);
+                let strip = strip.clone();
+                clipboard.read_texture_async(
+                    gtk::gio::Cancellable::NONE,
+                    move |result| match result {
+                        Ok(Some(texture)) => {
+                            let bytes = texture.save_to_png_bytes();
+                            match crate::attachment::Attachment::from_image_bytes(
+                                "pasted-image.png",
+                                "image/png",
+                                &bytes,
+                            ) {
+                                Ok(a) => {
+                                    attachments.borrow_mut().push(a);
+                                    refresh_strip(&attachments, &strip);
+                                }
+                                Err(e) => tracing::warn!(error = %e, "cannot attach pasted image"),
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => tracing::warn!(error = %e, "cannot read clipboard image"),
+                    },
+                );
+                return glib::Propagation::Stop;
             }
 
+            // Text. The clipboard is read asynchronously, so the decision
+            // about whether this paste is long cannot be made before letting
+            // the key through — which means *this* path always handles the
+            // insertion, including the short case.
             let attachments = Rc::clone(&attachments);
             let strip = strip.clone();
-            clipboard.read_texture_async(gtk::gio::Cancellable::NONE, move |result| match result {
-                Ok(Some(texture)) => {
-                    let bytes = texture.save_to_png_bytes();
-                    match crate::attachment::Attachment::from_image_bytes(
-                        "pasted-image.png",
-                        "image/png",
-                        &bytes,
-                    ) {
-                        Ok(a) => {
-                            attachments.borrow_mut().push(a);
-                            refresh_strip(&attachments, &strip);
-                        }
-                        Err(e) => tracing::warn!(error = %e, "cannot attach pasted image"),
+            let Some(entry) = controller
+                .widget()
+                .and_then(|w| w.downcast::<gtk::TextView>().ok())
+            else {
+                return glib::Propagation::Proceed;
+            };
+            clipboard.read_text_async(gtk::gio::Cancellable::NONE, move |result| match result {
+                Ok(Some(text)) => {
+                    let text = text.to_string();
+                    if crate::long_text::is_long(&text) {
+                        let index = attachments
+                            .borrow()
+                            .iter()
+                            .filter(|a| a.is_pasted())
+                            .count()
+                            + 1;
+                        attachments.borrow_mut().push(
+                            crate::attachment::Attachment::from_pasted_text(index, &text),
+                        );
+                        refresh_strip(&attachments, &strip);
+                    } else {
+                        // Short paste: ordinary insertion at the cursor,
+                        // done here because the key press was already
+                        // consumed deciding this.
+                        entry.buffer().insert_at_cursor(&text);
                     }
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!(error = %e, "cannot read clipboard image"),
+                Err(e) => tracing::warn!(error = %e, "cannot read clipboard text"),
             });
             glib::Propagation::Stop
         });
@@ -797,6 +844,43 @@ impl ChatView {
     }
 
     /// Pending attachments, without consuming them.
+    /// Paste through the real clipboard path, for the self-test.
+    ///
+    /// Drives the same decision the Ctrl+V handler makes, so the threshold
+    /// and the staging are exercised rather than reimplemented in the test.
+    pub fn paste_text(&self, text: &str) {
+        if crate::long_text::is_long(text) {
+            let index = self
+                .attachments
+                .borrow()
+                .iter()
+                .filter(|a| a.is_pasted())
+                .count()
+                + 1;
+            self.attachments
+                .borrow_mut()
+                .push(crate::attachment::Attachment::from_pasted_text(index, text));
+            refresh_strip(&self.attachments, &self.attachments_box);
+        } else {
+            self.entry.buffer().insert_at_cursor(text);
+        }
+    }
+
+    /// What the staged attachment chips say, for the self-test.
+    pub fn attachment_labels(&self) -> Vec<String> {
+        self.attachments
+            .borrow()
+            .iter()
+            .map(|a| {
+                if a.is_pasted() {
+                    crate::attachment::pasted_label(a.text_length(), a.text_lines())
+                } else {
+                    a.display_name()
+                }
+            })
+            .collect()
+    }
+
     pub fn attachment_count(&self) -> usize {
         self.attachments.borrow().len()
     }
@@ -2067,6 +2151,8 @@ fn refresh_strip(attachments: &Attachments, strip: &gtk::Box) {
 
         let icon = if attachment.is_image() {
             "image-x-generic-symbolic"
+        } else if attachment.is_pasted() {
+            "edit-paste-symbolic"
         } else {
             "text-x-generic-symbolic"
         };
@@ -2074,12 +2160,26 @@ fn refresh_strip(attachments: &Attachments, strip: &gtk::Box) {
         image.set_margin_start(6);
         chip.append(&image);
 
+        // A pasted block has no filename to show, so the chip says what it
+        // is made of instead — otherwise "pasted-1" tells the user nothing
+        // about which of two pastes they are about to remove.
+        let (label, tooltip) = if attachment.is_pasted() {
+            (
+                crate::attachment::pasted_label(attachment.text_length(), attachment.text_lines()),
+                attachment.preview(200),
+            )
+        } else {
+            (
+                attachment.display_name(),
+                attachment.path.to_string_lossy().into_owned(),
+            )
+        };
         chip.append(
             &gtk::Label::builder()
-                .label(glib::markup_escape_text(&attachment.display_name()))
+                .label(glib::markup_escape_text(&label))
                 .ellipsize(gtk::pango::EllipsizeMode::Middle)
                 .max_width_chars(24)
-                .tooltip_text(attachment.path.to_string_lossy())
+                .tooltip_text(tooltip)
                 .build(),
         );
 

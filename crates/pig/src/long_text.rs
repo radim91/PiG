@@ -36,16 +36,25 @@ pub struct Folded {
     pub full: String,
 }
 
+/// Whether `text` is long enough to be handled as a block rather than as
+/// ordinary text.
+///
+/// One rule, two uses: the transcript folds at it, and the composer stages a
+/// paste as an attachment at it. Keeping them equal means what is staged in
+/// the composer is exactly what would have been folded in the transcript.
+pub fn is_long(text: &str) -> bool {
+    text.chars().count() > MAX_INLINE_CHARS || text.lines().count() > MAX_INLINE_LINES
+}
+
 /// Fold `text` if it is too long to show in a transcript.
 ///
 /// `None` means show it as it is.
 pub fn fold(text: &str) -> Option<Folded> {
-    let chars = text.chars().count();
-    let lines = text.lines().count();
-
-    if chars <= MAX_INLINE_CHARS && lines <= MAX_INLINE_LINES {
+    if !is_long(text) {
         return None;
     }
+    let chars = text.chars().count();
+    let lines = text.lines().count();
 
     let preview: String = text.chars().take(PREVIEW_CHARS).collect();
     // Cut at a line boundary when there is one in reach: half a line of a
@@ -237,5 +246,23 @@ mod tests {
     fn human_bytes_switches_unit_at_a_megabyte() {
         assert_eq!(human_bytes(2048), "2 KB");
         assert_eq!(human_bytes(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn the_composer_and_the_transcript_agree_on_what_is_long() {
+        // The composer stages a paste as an attachment at exactly the point
+        // the transcript would have folded it; two thresholds that drift
+        // would stage text that then renders in full, or the reverse.
+        let short = "a".repeat(MAX_INLINE_CHARS);
+        assert!(!is_long(&short));
+        assert!(fold(&short).is_none());
+
+        let long = "a".repeat(MAX_INLINE_CHARS + 1);
+        assert!(is_long(&long));
+        assert!(fold(&long).is_some());
+
+        let many_lines = "x\n".repeat(MAX_INLINE_LINES + 1);
+        assert!(is_long(&many_lines));
+        assert!(fold(&many_lines).is_some());
     }
 }

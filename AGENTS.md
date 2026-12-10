@@ -1034,6 +1034,30 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   is now `max_content_height` on a scroller around the text view, with
   `propagate_natural_height` so a single line is still one line tall.
 
+  **A long paste is staged as an attachment, not typed into the composer**
+  (`Attachment::from_pasted_text`). Dropping a file's worth of text into the
+  entry buries the message being written: the entry is capped at a few lines,
+  so the only way to see what is in there is to scroll a one-line input, and
+  the sentence the paste was meant to accompany scrolls out of sight. Staged
+  as a chip it stays visible, stays removable, and reaches the model exactly
+  as the inline text would have — `compose` puts it in the message body, and a
+  test asserts that.
+
+  The threshold is `long_text::is_long`, the same one the transcript folds at,
+  so what is staged in the composer is precisely what would have been folded
+  in the transcript. A short paste is still ordinary text at the cursor.
+
+  The chip says `Pasted text · N chars, N lines` rather than a filename,
+  because there is no file: two pastes in one message are ordinary, and
+  `pasted-1` alone does not say which one is about to be removed. The tooltip
+  carries the opening of the text for the same reason. Counted in characters,
+  not bytes, like everything else the user reads here.
+
+  It is described to the model as *pasted text*, never as an attached file:
+  an agent told a file exists will try to read it, and the path does not
+  exist. The fence is grown to outlast any backticks in the content, since
+  pasted markdown usually contains some.
+
   **A pasted wall of text is folded in the transcript** (`long_text.rs`). A user
   message is echoed verbatim, so pasting a file buried the conversation under it. Over
   1200 characters *or* 20 lines, the turn shows an opening, a summary of what was left

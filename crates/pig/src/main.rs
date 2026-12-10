@@ -5458,6 +5458,39 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 }
 
                 {
+                    // A long paste is staged as an attachment rather than
+                    // dumped into the entry, where it buries the message
+                    // being written and cannot be read back.
+                    session.view.set_input("here is the log: ");
+                    let before = session.view.attachment_count();
+                    session.view.paste_text(&"log line\n".repeat(500));
+                    for _ in 0..10 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: paste staged attachments={}->{} entry={:?} labels={:?} height={}",
+                        before,
+                        session.view.attachment_count(),
+                        session.view.input_text(),
+                        session.view.attachment_labels(),
+                        session.view.entry_height(),
+                    );
+
+                    // A short paste is still ordinary text.
+                    session.view.paste_text("and this bit");
+                    for _ in 0..5 {
+                        tick().await;
+                    }
+                    eprintln!(
+                        "SELFTEST: paste short entry={:?} attachments={}",
+                        session.view.input_text(),
+                        session.view.attachment_count(),
+                    );
+                    session.view.set_input("");
+                    session.view.take_attachments();
+                }
+
+                {
                     // The composer must not grow past its cap, however the
                     // text is shaped.
                     for (name, text) in [
