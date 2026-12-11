@@ -16,6 +16,7 @@
 //! unrelated extension notification cannot be mistaken for command output
 //! indefinitely.
 
+use pi_client::rpc::NotifyType;
 use std::collections::HashMap;
 
 /// Where a notification should be shown.
@@ -24,10 +25,27 @@ pub enum NotifyRoute {
     /// Output of a command the user invoked: render it in the transcript,
     /// attributed to that command.
     CommandOutput { command: String, message: String },
-    /// An unsolicited notification: transient, so a toast.
+    /// An unsolicited **error**: a toast, because something went wrong that
+    /// the user did not cause and cannot otherwise see.
+    ///
+    /// The one exception to the rule below. An extension reporting a failure
+    /// on its own account is the case "never a silent swallow" is written
+    /// for; an extension narrating its progress is not.
     Toast { message: String },
-    /// The answer to a command PiG issued for itself. Already consumed by
-    /// whatever asked for it, so showing it would be noise.
+    /// Nobody asked for this: log it, show nothing.
+    ///
+    /// Covers both the answer to a command PiG issued for itself and an
+    /// extension talking on its own account. Measured on a real machine:
+    /// `remote-pi` is auto-discovered into **every** child PiG spawns — one
+    /// per project, plus one per detached background run — and each one
+    /// announces joining a mesh, connecting to a relay, and every pairing
+    /// state change afterwards. That is a stream of popups about something
+    /// the user did not do, from projects they are not looking at.
+    ///
+    /// An extension with something a user must act on has dialogs
+    /// (`confirm`/`select`), which PiG does render and which block the agent
+    /// until answered. `notify` is the channel for chatter, so chatter is
+    /// what it is treated as.
     Silent,
 }
 
@@ -44,8 +62,6 @@ enum Pending {
 #[derive(Debug, Default)]
 pub struct PendingCommands {
     pending: HashMap<String, Pending>,
-    /// Until when a starting child's unprompted notifications are swallowed.
-    startup_silence: HashMap<String, std::time::Instant>,
 }
 
 impl PendingCommands {
@@ -72,19 +88,6 @@ impl PendingCommands {
             .insert(project_id.to_string(), Pending::Internal);
     }
 
-    /// Silence every notification this project emits until something claims
-    /// one, used while a child is starting.
-    ///
-    /// A fresh child announces its MCP servers unprompted *and* answers the
-    /// `/mcp` PiG sends once it is ready, so a single one-shot marker leaves
-    /// the other as a toast. Neither was asked for.
-    pub fn silence_startup(&mut self, project_id: &str, until: std::time::Instant) {
-        if matches!(self.pending.get(project_id), Some(Pending::User(_))) {
-            return;
-        }
-        self.startup_silence.insert(project_id.to_string(), until);
-    }
-
     /// Route a notification, consuming any pending expectation.
     ///
     /// Deliberately **not** time-bounded. An earlier version expired the
@@ -99,17 +102,11 @@ impl PendingCommands {
     /// by a command the user typed, there is at most one per project, it is
     /// consumed by the first notification, and it is cleared when the child
     /// dies.
-    pub fn route(&mut self, project_id: &str, message: &str) -> NotifyRoute {
-        self.route_at(project_id, message, std::time::Instant::now())
-    }
-
-    /// As [`Self::route`], with an explicit clock so the startup window is
-    /// testable.
-    pub fn route_at(
+    pub fn route(
         &mut self,
         project_id: &str,
         message: &str,
-        now: std::time::Instant,
+        severity: Option<NotifyType>,
     ) -> NotifyRoute {
         match self.pending.remove(project_id) {
             Some(Pending::User(command)) => {
@@ -118,24 +115,17 @@ impl PendingCommands {
                     message: message.to_string(),
                 }
             }
+            // PiG asked for this and has already used it.
             Some(Pending::Internal) => return NotifyRoute::Silent,
             None => {}
         }
 
-        // Still coming up: a child announces its servers on its own, and
-        // answers PiG's own `/mcp` moments later. Both are consequences of
-        // connecting, not of anything the user did.
-        match self.startup_silence.get(project_id) {
-            Some(until) if now < *until => NotifyRoute::Silent,
-            Some(_) => {
-                self.startup_silence.remove(project_id);
-                NotifyRoute::Toast {
-                    message: message.to_string(),
-                }
-            }
-            None => NotifyRoute::Toast {
+        // Nobody asked. Chatter is dropped; a failure is not.
+        match severity {
+            Some(NotifyType::Error) => NotifyRoute::Toast {
                 message: message.to_string(),
             },
+            _ => NotifyRoute::Silent,
         }
     }
 
@@ -160,7 +150,7 @@ mod tests {
         let mut p = PendingCommands::default();
         p.expect("p1", "/mcp");
         assert_eq!(
-            p.route("p1", "everything: connected"),
+            p.route("p1", "everything: connected", None),
             NotifyRoute::CommandOutput {
                 command: "/mcp".into(),
                 message: "everything: connected".into()
@@ -169,12 +159,26 @@ mod tests {
     }
 
     #[test]
-    fn an_unsolicited_notify_is_a_toast() {
+    fn an_unsolicited_notify_is_shown_nowhere() {
+        // Measured on a real machine: `remote-pi` is discovered into every
+        // child PiG spawns, and each announces a mesh, a relay connection and
+        // every pairing change after it. None of that was asked for, and it
+        // arrives from projects the user is not looking at.
         let mut p = PendingCommands::default();
         assert_eq!(
-            p.route("p1", "something happened"),
+            p.route("p1", "[remote-pi] joined mesh", None),
+            NotifyRoute::Silent
+        );
+        assert_eq!(
+            p.route("p1", "[remote-pi] relay connected", Some(NotifyType::Info)),
+            NotifyRoute::Silent
+        );
+        // A failure is the exception: nobody caused it and nothing else
+        // would show it.
+        assert_eq!(
+            p.route("p1", "relay unreachable", Some(NotifyType::Error)),
             NotifyRoute::Toast {
-                message: "something happened".into()
+                message: "relay unreachable".into()
             }
         );
     }
@@ -186,23 +190,20 @@ mod tests {
         let mut p = PendingCommands::default();
         p.expect("p1", "/mcp");
         assert!(matches!(
-            p.route("p1", "first"),
+            p.route("p1", "first", None),
             NotifyRoute::CommandOutput { .. }
         ));
-        assert!(matches!(p.route("p1", "second"), NotifyRoute::Toast { .. }));
+        assert_eq!(p.route("p1", "second", None), NotifyRoute::Silent);
     }
 
     #[test]
     fn expectations_do_not_cross_projects() {
         let mut p = PendingCommands::default();
         p.expect("p1", "/mcp");
-        assert!(matches!(
-            p.route("p2", "other project"),
-            NotifyRoute::Toast { .. }
-        ));
+        assert_eq!(p.route("p2", "other project", None), NotifyRoute::Silent);
         // p1's expectation survives another project's notification.
         assert!(matches!(
-            p.route("p1", "mine"),
+            p.route("p1", "mine", None),
             NotifyRoute::CommandOutput { .. }
         ));
     }
@@ -215,7 +216,7 @@ mod tests {
         let mut p = PendingCommands::default();
         p.expect("p1", "/mcp");
         assert!(matches!(
-            p.route("p1", "very late"),
+            p.route("p1", "very late", None),
             NotifyRoute::CommandOutput { .. }
         ));
     }
@@ -227,7 +228,7 @@ mod tests {
         // notifications nobody asked for.
         let mut p = PendingCommands::default();
         p.expect_internal("p1");
-        assert_eq!(p.route("p1", "gimp: disabled"), NotifyRoute::Silent);
+        assert_eq!(p.route("p1", "gimp: disabled", None), NotifyRoute::Silent);
     }
 
     #[test]
@@ -236,8 +237,8 @@ mod tests {
         // notification must still reach the user.
         let mut p = PendingCommands::default();
         p.expect_internal("p1");
-        assert_eq!(p.route("p1", "first"), NotifyRoute::Silent);
-        assert!(matches!(p.route("p1", "second"), NotifyRoute::Toast { .. }));
+        assert_eq!(p.route("p1", "first", None), NotifyRoute::Silent);
+        assert_eq!(p.route("p1", "second", None), NotifyRoute::Silent);
     }
 
     #[test]
@@ -248,42 +249,7 @@ mod tests {
         p.expect_internal("p1");
         p.expect("p1", "/mcp");
         assert!(matches!(
-            p.route("p1", "gimp: disabled"),
-            NotifyRoute::CommandOutput { .. }
-        ));
-    }
-
-    #[test]
-    fn a_starting_child_is_silent_for_a_while() {
-        use std::time::{Duration, Instant};
-        let mut p = PendingCommands::default();
-        let now = Instant::now();
-        p.silence_startup("p1", now + Duration::from_secs(20));
-
-        // Both of a restart's notifications are swallowed, not just one.
-        assert_eq!(p.route_at("p1", "servers", now), NotifyRoute::Silent);
-        assert_eq!(
-            p.route_at("p1", "servers again", now + Duration::from_secs(1)),
-            NotifyRoute::Silent
-        );
-
-        // Later, an unsolicited notification still reaches the user.
-        assert!(matches!(
-            p.route_at("p1", "something else", now + Duration::from_secs(60)),
-            NotifyRoute::Toast { .. }
-        ));
-    }
-
-    #[test]
-    fn startup_silence_never_swallows_a_users_answer() {
-        use std::time::{Duration, Instant};
-        let mut p = PendingCommands::default();
-        let now = Instant::now();
-        p.silence_startup("p1", now + Duration::from_secs(20));
-        p.expect("p1", "/mcp");
-
-        assert!(matches!(
-            p.route_at("p1", "gimp: disabled", now),
+            p.route("p1", "gimp: disabled", None),
             NotifyRoute::CommandOutput { .. }
         ));
     }
@@ -294,7 +260,7 @@ mod tests {
         p.expect("p1", "/mcp");
         p.expect_internal("p1");
         assert!(matches!(
-            p.route("p1", "gimp: disabled"),
+            p.route("p1", "gimp: disabled", None),
             NotifyRoute::CommandOutput { .. }
         ));
     }
@@ -306,11 +272,12 @@ mod tests {
         let mut p = PendingCommands::default();
         p.expect_internal("p1");
         p.clear_user("p1");
-        assert_eq!(p.route("p1", "x"), NotifyRoute::Silent);
+        assert_eq!(p.route("p1", "x", None), NotifyRoute::Silent);
 
         let mut p = PendingCommands::default();
         p.expect("p1", "/mcp");
         p.clear_user("p1");
-        assert!(matches!(p.route("p1", "x"), NotifyRoute::Toast { .. }));
+        // Cleared, so nothing claims it, so nothing is shown.
+        assert_eq!(p.route("p1", "x", None), NotifyRoute::Silent);
     }
 }

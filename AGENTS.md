@@ -1089,12 +1089,29 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   discards real answers. Parsing `/mcp`'s text into the MCP panel must not consume the
   notification: a command the user typed is owed a visible answer.
 
-  The converse also holds: a notification nobody asked for must not become a toast.
-  PiG sends `/mcp` on every connect, and a freshly spawned child announces its servers
-  unprompted as well, so with the MCP toggle restarting children that was a stream of
-  notifications. Replies to PiG's own commands are marked internal, and a starting
-  child's unprompted output is swallowed for a short window after every spawn — but
-  neither ever displaces a command the *user* typed.
+  The converse also holds, and more strongly than it first appeared: **a
+  notification nobody asked for is logged, not shown**. PiG sends `/mcp` on every
+  connect; a freshly spawned child announces its servers unprompted; and any
+  extension pi discovers talks over the same channel. Measured on a real machine:
+  `remote-pi` is auto-discovered into **every** child PiG spawns — one per project,
+  plus one per detached background run — and each announces joining a mesh,
+  connecting to a public relay, and every pairing change afterwards. A window that
+  silenced only a starting child left all of that as a stream of popups about
+  something the user did not do, from projects they were not looking at.
+
+  So routing is by *who asked*, not by *when it arrived*: a command the user typed
+  claims the next notification, a command PiG issued for itself is consumed silently,
+  and anything else is logged and left there. The one exception is `notifyType:
+  "error"`, which still toasts — an extension reporting a failure is the case "never
+  a silent swallow" exists for, while an extension narrating its progress is not. An
+  extension that needs the user to *act* has `confirm`/`select`, which PiG renders as
+  dialogs and which block the agent until answered.
+
+  Note for anyone tempted to fix this by not loading discovered extensions: measured
+  against pi 1.8.0, `--no-extensions` also disables the **built-in** ones. With it,
+  `/mcp` is no longer handled at all — it starts a run and the literal text goes to
+  the model — so the MCP panel and PiG's slash-command routing go with it. It is not
+  a usable way to quieten one noisy package.
 
   Typing `/` offers completions from the registry (substring, case-insensitive, so
   multi-word names are reachable). A name matching nothing shows an explicit "no

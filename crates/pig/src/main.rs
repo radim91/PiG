@@ -2829,14 +2829,6 @@ impl Ui {
 
     /// Spawn a project's child, resolving project trust first.
     fn start_project(&self, project: &ProjectEntry) {
-        // A starting child announces its MCP servers unprompted, and answers
-        // the `/mcp` PiG sends once it is ready. Both are consequences of
-        // connecting rather than anything the user asked for, so they are
-        // swallowed for a short window after every spawn.
-        self.pending_commands
-            .borrow_mut()
-            .silence_startup(&project.id, std::time::Instant::now() + MCP_STARTUP_SILENCE);
-
         let ui = self.clone();
         let project = project.clone();
         self.resolve_trust(&project.clone(), move |decision| {
@@ -4270,13 +4262,6 @@ impl Ui {
         session.view.connect_attach(&self.window.window);
     }
 }
-
-/// How long a freshly spawned child's unprompted notifications are swallowed.
-///
-/// Long enough to cover the handshake and PiG's own follow-up `/mcp`, short
-/// enough that a genuinely unsolicited notification minutes later still
-/// reaches the user.
-const MCP_STARTUP_SILENCE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// How many `@` completions the popover offers at once.
 ///
@@ -5814,6 +5799,34 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                     );
                     session.view.set_input("");
                     session.load(Vec::new());
+                }
+
+                {
+                    // Extensions discovered into every child — `remote-pi`
+                    // on this machine — narrate themselves over `notify`.
+                    // None of it was asked for, and it arrives from projects
+                    // nobody is looking at, so none of it may become a toast.
+                    // A failure still must.
+                    use pi_client::rpc::NotifyType;
+                    let mut routes = command_output::PendingCommands::default();
+                    let chatter = routes.route(
+                        &project.id,
+                        "[remote-pi] Joined local mesh as \"x\" (leader)",
+                        Some(NotifyType::Info),
+                    );
+                    let failure = routes.route(
+                        &project.id,
+                        "[remote-pi] relay unreachable",
+                        Some(NotifyType::Error),
+                    );
+                    routes.expect(&project.id, "/mcp");
+                    let asked = routes.route(&project.id, "server: connected", None);
+                    eprintln!(
+                        "SELFTEST: notify chatter={:?} failure_is_toast={} asked_is_output={}",
+                        chatter,
+                        matches!(failure, command_output::NotifyRoute::Toast { .. }),
+                        matches!(asked, command_output::NotifyRoute::CommandOutput { .. }),
+                    );
                 }
 
                 {
@@ -8694,10 +8707,14 @@ fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiReq
                 }
             }
 
-            // Output of a command the user invoked belongs in the transcript,
-            // where it persists next to the command; an unsolicited
-            // notification is transient and stays a toast.
-            let route = ui.pending_commands.borrow_mut().route(project_id, message);
+            // Output of a command the user invoked belongs in the
+            // transcript, where it persists next to the command. Anything
+            // nobody asked for is logged and left there — except a failure,
+            // which nothing else would show.
+            let route = ui
+                .pending_commands
+                .borrow_mut()
+                .route(project_id, message, *notify_type);
             match route {
                 command_output::NotifyRoute::CommandOutput { command, message } => {
                     tracing::debug!(project_id, command, "rendering command output");
@@ -8713,7 +8730,10 @@ fn handle_extension_ui(project_id: &str, request: pi_client::rpc::ExtensionUiReq
                     ui.window.present(&Presentation::Toast { message });
                 }
                 command_output::NotifyRoute::Silent => {
-                    tracing::debug!(project_id, "notification consumed internally");
+                    // Logged above, shown nowhere. Nobody asked for it, and
+                    // an extension with something that needs acting on has
+                    // dialogs, which PiG does render.
+                    tracing::debug!(project_id, "unsolicited notification; not shown");
                 }
             }
         } else {
