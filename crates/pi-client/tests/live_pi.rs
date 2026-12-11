@@ -273,13 +273,26 @@ async fn prompt_runs_until_agent_settled() {
 
         let mut agent_ends = 0;
         let mut settled = false;
-        while let Ok(Some(event)) =
-            tokio::time::timeout(Duration::from_secs(90), events.recv()).await
+        // Counted so an unreachable provider can be told from a broken run
+        // lifecycle. This test uses the machine's *configured* model, which
+        // on a developer's laptop is often a local server that is simply not
+        // running — measured here as pi retrying with backoff until the wait
+        // expired, and the suite reporting a failure that said nothing about
+        // the lifecycle it exists to check.
+        let mut retries = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        while let Ok(Ok(Some(event))) = tokio::time::timeout_at(
+            deadline,
+            tokio::time::timeout(Duration::from_secs(90), events.recv()),
+        )
+        .await
         {
             match event {
                 TransportEvent::Event(e) => {
-                    if e.type_name() == "agent_end" {
-                        agent_ends += 1;
+                    match e.type_name() {
+                        "agent_end" => agent_ends += 1,
+                        "auto_retry_start" => retries += 1,
+                        _ => {}
                     }
                     if e.is_settled() {
                         settled = true;
@@ -289,6 +302,17 @@ async fn prompt_runs_until_agent_settled() {
                 TransportEvent::Exited { .. } => break,
                 _ => {}
             }
+        }
+
+        if !settled && retries > 0 {
+            // Skipped, loudly, like the missing-`pi` case: nothing about the
+            // protocol was demonstrated, and saying so is better than either
+            // a red suite or a quiet pass.
+            eprintln!(
+                "skipping: the configured model never answered ({retries} retries); \
+                 the run lifecycle could not be exercised"
+            );
+            return transport;
         }
 
         assert!(settled, "run must reach agent_settled");

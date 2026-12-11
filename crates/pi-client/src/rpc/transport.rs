@@ -802,7 +802,19 @@ mod tests {
         while let Some(ev) = rx.recv().await {
             match ev {
                 TransportEvent::Stderr(line) => stderr_lines.push(line),
-                TransportEvent::Exited { .. } => break,
+                // `Exited` can overtake a stderr line that is already
+                // queued: they come from two readers, and under a loaded
+                // machine the exit wins. Drain what is left rather than
+                // asserting on a race — measured as an intermittent failure
+                // of this test under `cargo test --workspace`.
+                TransportEvent::Exited { .. } => {
+                    while let Ok(ev) = rx.try_recv() {
+                        if let TransportEvent::Stderr(line) = ev {
+                            stderr_lines.push(line);
+                        }
+                    }
+                    break;
+                }
                 _ => {}
             }
         }

@@ -449,6 +449,9 @@ impl MainWindow {
         &self,
         usage: Option<&crate::usage::UsageSummary>,
         mcp: &[pi_client::project::McpServer],
+        // Whether a project is open at all, so an empty list can say which
+        // kind of empty it is.
+        has_project: bool,
         bridge: Option<gtk::Widget>,
     ) {
         while let Some(child) = self.details_content.first_child() {
@@ -496,7 +499,7 @@ impl MainWindow {
             ),
         }
 
-        if !mcp.is_empty() {
+        {
             let list = gtk::ListBox::builder()
                 .selection_mode(gtk::SelectionMode::None)
                 .css_classes(["boxed-list"])
@@ -504,7 +507,13 @@ impl MainWindow {
             for server in mcp {
                 let row = adw::ActionRow::builder()
                     .title(glib::markup_escape_text(&server.name))
-                    .subtitle(glib::markup_escape_text(&server.state.label()))
+                    // The configured flag leads, the live state only adds
+                    // what the flag does not say: "Disabled" beside a switch
+                    // could mean "you turned this off" or "this is broken",
+                    // and the two need different actions.
+                    .subtitle(glib::markup_escape_text(
+                        &server.state.describe(server.config.is_enabled()),
+                    ))
                     .build();
 
                 // Toggling is the thing people come here to do, so it sits in
@@ -533,16 +542,45 @@ impl MainWindow {
                 row.add_suffix(&toggle);
                 list.append(&row);
             }
+            // The section is shown even when the list is empty. Hiding it
+            // made "no servers configured", "no project open" and "the panel
+            // has stopped working" look identical — which is how a panel that
+            // was working got reported as missing.
+            let body: gtk::Widget = if mcp.is_empty() {
+                let empty = gtk::ListBox::builder()
+                    .selection_mode(gtk::SelectionMode::None)
+                    .css_classes(["boxed-list"])
+                    .build();
+                empty.append(
+                    &adw::ActionRow::builder()
+                        .title(if has_project {
+                            "No MCP servers configured"
+                        } else {
+                            "Open a project to see its MCP servers"
+                        })
+                        .subtitle(if has_project {
+                            "Add them to ~/.pi/agent/mcp.json or the project's .pi/mcp.json"
+                        } else {
+                            "Servers are listed per project, including its own .pi/mcp.json"
+                        })
+                        .build(),
+                );
+                empty.upcast()
+            } else {
+                list.upcast()
+            };
             self.details_content
-                .append(&details_section("MCP Servers", list.upcast()));
+                .append(&details_section("MCP Servers", body));
 
-            self.details_content.append(
-                &gtk::Button::builder()
-                    .label("Manage servers\u{2026}")
-                    .action_name("app.mcp-servers")
-                    .css_classes(["flat"])
-                    .build(),
-            );
+            if !mcp.is_empty() {
+                self.details_content.append(
+                    &gtk::Button::builder()
+                        .label("Manage servers\u{2026}")
+                        .action_name("app.mcp-servers")
+                        .css_classes(["flat"])
+                        .build(),
+                );
+            }
         }
 
         // Reasoning blocks dominate a transcript and most of the time are not

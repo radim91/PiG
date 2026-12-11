@@ -98,6 +98,45 @@ pub enum ServerState {
 }
 
 impl ServerState {
+    /// What the row should say, given whether `mcp.json` enables the server.
+    ///
+    /// `label` alone answers only half the question. A server switched off in
+    /// `mcp.json` is never started, so pi reports it as `disabled` — and a
+    /// server that is on but broken, or on and not yet contacted, can print
+    /// words that read much the same. All three then showed as "Disabled"
+    /// beside a switch, which is exactly the state a user cannot tell apart
+    /// from "on but not working": reported by one, answered only by reading
+    /// the log.
+    ///
+    /// So the *configured* flag leads, since it is the thing the switch
+    /// controls and the thing the user can change, and the live state is
+    /// added only when it says something the flag does not.
+    pub fn describe(&self, enabled: bool) -> String {
+        if !enabled {
+            // Deliberately names the file: this is a decision someone made,
+            // possibly from the Pi terminal, and the row should say where it
+            // is written rather than only that it happened.
+            return "Off in mcp.json \u{2014} not started".to_string();
+        }
+        match self {
+            ServerState::Connected { .. } => self.label(),
+            ServerState::Disabled => {
+                // On in the file, off in the running child: the flag is read
+                // at startup, so this is the gap before a restart.
+                "On \u{2014} not in this session yet".to_string()
+            }
+            // The reason, not just the fact: "Failed" alone sends the reader
+            // to a log to learn what every other part of this panel could
+            // have told them.
+            ServerState::Failed { error } if !error.trim().is_empty() => {
+                format!("Failed \u{2014} {}", error.trim())
+            }
+            ServerState::Failed { .. } => "Failed".to_string(),
+            ServerState::NeedsAuth => "On \u{2014} sign-in required".to_string(),
+            ServerState::Unknown => "On \u{2014} state unknown".to_string(),
+        }
+    }
+
     pub fn label(&self) -> String {
         match self {
             ServerState::Connected { tools } => {
@@ -636,6 +675,58 @@ broken: failed (codemode)
         assert_eq!(
             project_config_path(Path::new("/home/u/proj")),
             PathBuf::from("/home/u/proj/.pi/mcp.json")
+        );
+    }
+
+    #[test]
+    fn a_server_switched_off_says_so_rather_than_looking_broken() {
+        // The reported confusion: three rows reading "Disabled" beside three
+        // switches, with no way to tell "I turned this off" from "this is
+        // not working" without reading a log.
+        let off = ServerState::Disabled.describe(false);
+        assert!(off.contains("mcp.json"), "{off}");
+        assert!(off.contains("Off"), "{off}");
+        // Even a server pi has said nothing about is described by its flag:
+        // the flag is what the switch controls.
+        assert_eq!(ServerState::Unknown.describe(false), off);
+    }
+
+    #[test]
+    fn an_enabled_server_is_never_called_off() {
+        for state in [
+            ServerState::Connected { tools: 3 },
+            ServerState::Unknown,
+            ServerState::NeedsAuth,
+            ServerState::Disabled,
+        ] {
+            let text = state.describe(true);
+            assert!(!text.contains("Off in mcp.json"), "{state:?} -> {text}");
+        }
+        assert_eq!(
+            ServerState::Connected { tools: 3 }.describe(true),
+            "Connected \u{b7} 3 tools"
+        );
+        // On in the file, not in the running child: the flag is read at
+        // startup, so this is the gap before a restart.
+        assert!(ServerState::Disabled
+            .describe(true)
+            .contains("not in this session"));
+    }
+
+    #[test]
+    fn a_failure_carries_its_reason() {
+        // "Failed" alone sends the reader to a log for something this row
+        // already knows.
+        let text = ServerState::Failed {
+            error: "spawn npx ENOENT".into(),
+        }
+        .describe(true);
+        assert!(text.contains("spawn npx ENOENT"), "{text}");
+
+        // An empty reason must not render a dangling dash.
+        assert_eq!(
+            ServerState::Failed { error: "  ".into() }.describe(true),
+            "Failed"
         );
     }
 }

@@ -1342,6 +1342,21 @@ would otherwise leave the view somewhere the stored value no longer reaches.
     The toggle lives in the details sidebar next to each server, not behind "Manage
     servers…": it is what that panel is opened for.
 
+    **The row says the configured flag first, the live state second**
+    (`ServerState::describe`). `label()` alone answers half the question: a server
+    switched off in `mcp.json` is never started, so pi reports it as `disabled`, and
+    a server that is on but broken can read much the same. All three then showed as
+    "Disabled" beside a switch — reported as *"I cannot see the MCP servers"*, when
+    in fact all three were listed and all three had been switched off from this very
+    panel, which only the log could tell. So a disabled server reads `Off in
+    mcp.json — not started`, one enabled but absent from the running child reads
+    `On — not in this session yet` (the flag is read at startup), and a failure
+    carries its reason rather than the word "Failed" and a trip to the log.
+
+    **The section is shown even when the list is empty.** Hiding it made "no servers
+    configured", "no project open" and "the panel has stopped working" identical on
+    screen; the empty row now says which, and names the file to add them to.
+
     Two consequences. The flag is read at **startup**, so PiG restarts the project's
     child after writing it — automatically, with the switch and the connection
     indicator showing the outcome, so no toast repeats what is already on screen. And `mcp.json` is the one

@@ -1864,7 +1864,7 @@ impl Ui {
             session.view.hide_model_controls();
         }
         *self.usage.borrow_mut() = None;
-        self.window.set_details(None, &[], None);
+        self.window.set_details(None, &[], false, None);
 
         // The chat list comes from the session store and needs no child,
         // so it renders before the connection is up.
@@ -2713,7 +2713,7 @@ impl Ui {
                     session.view.hide_model_controls();
                 }
                 *self.usage.borrow_mut() = None;
-                self.window.set_details(None, &[], None);
+                self.window.set_details(None, &[], false, None);
                 self.window.clear_banner();
             }
         }
@@ -3520,7 +3520,7 @@ impl Ui {
         let servers = self.mcp_servers(project_id);
         let bridge = self.bridge_section();
         self.window
-            .set_details(self.usage.borrow().as_ref(), &servers, bridge);
+            .set_details(self.usage.borrow().as_ref(), &servers, true, bridge);
     }
 
     /// Configured MCP servers with whatever live state is known.
@@ -7450,11 +7450,33 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             waited += 1;
         }
         {
-            let status = ui.mcp_status.borrow();
-            eprintln!("SELFTEST: mcp servers known = {}", status.len());
-            for (name, state) in status.iter() {
-                eprintln!("SELFTEST:   mcp {name}: {}", state.label());
+            // Taken as a count, not a borrow held across the awaits below.
+            let known = ui.mcp_status.borrow().len();
+            eprintln!("SELFTEST: mcp servers known = {known}");
+
+            // What the rows actually say: the configured flag has to lead,
+            // or a server the user switched off reads the same as one that
+            // is broken.
+            for server in ui.mcp_servers(&project.id) {
+                eprintln!(
+                    "SELFTEST:   mcp {}: {}",
+                    server.name,
+                    server.state.describe(server.config.is_enabled())
+                );
             }
+
+            // An empty list still renders a section: hiding it made "none
+            // configured", "no project open" and "the panel broke" look
+            // identical, which is how a working panel got reported missing.
+            ui.window.set_details(None, &[], false, None);
+            for _ in 0..5 {
+                tick().await;
+            }
+            eprintln!(
+                "SELFTEST: mcp empty sections={:?}",
+                ui.window.details_section_titles()
+            );
+            ui.refresh_details(&project.id);
         }
 
         // Usage lands asynchronously after the run settles.
