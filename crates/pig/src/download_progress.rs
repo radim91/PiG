@@ -250,7 +250,49 @@ fn detail_for(line: &str, number_start: usize, percent_at: usize) -> Option<Stri
     if trailer.is_empty() || trailer.len() > 24 {
         return None;
     }
-    Some(trailer.to_string())
+    Some(label_wget_trailer(trailer).unwrap_or_else(|| trailer.to_string()))
+}
+
+/// Name the two numbers `wget` prints after its percentage.
+///
+/// It writes a transfer **rate** and then an ETA — `97,1M 7m19s` — with no
+/// unit on either. Shown verbatim the first reads as the amount downloaded,
+/// which is how a 140 MB download came to display `116M` beside a bar at
+/// three quarters. Worse, the figure is wget's *instantaneous* rate, so under
+/// a rate limit it swings between bursts and looks like nonsense.
+///
+/// Labelling it does not make the number steadier, but it does stop it being
+/// read as something it is not.
+fn label_wget_trailer(trailer: &str) -> Option<String> {
+    let (rate, eta) = trailer.split_once(char::is_whitespace)?;
+    let rate = rate.trim();
+    let eta = eta.trim();
+    if !is_rate(rate) || !is_duration(eta) {
+        return None;
+    }
+    Some(format!("{rate}B/s \u{b7} {eta} left"))
+}
+
+/// A number with an optional SI suffix, as `wget` writes a transfer rate.
+///
+/// Both `.` and `,` count as the decimal separator: the rate is localized,
+/// and a Czech shell prints `97,1M`.
+fn is_rate(field: &str) -> bool {
+    let digits = field.trim_end_matches(['K', 'M', 'G', 'T', 'k', 'm', 'g']);
+    !digits.is_empty()
+        && digits.chars().any(|c| c.is_ascii_digit())
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+}
+
+/// A duration as `wget` writes an ETA: `36s`, `7m19s`, `1h2m`.
+fn is_duration(field: &str) -> bool {
+    !field.is_empty()
+        && field.chars().any(|c| c.is_ascii_digit())
+        && field
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 's' | 'm' | 'h' | 'd'))
 }
 
 /// The phase name git puts before the percentage, e.g. `Receiving objects`.
@@ -282,11 +324,30 @@ fn git_phase(before: &str) -> Option<String> {
 /// Measured against a real `curl -o file url`. Recognised by its shape rather
 /// than by a header, which has usually scrolled out of the tail: twelve
 /// columns, three percentages, and three clock fields.
+///
+/// **The rows do not arrive one per line.** `curl` redraws its meter with a
+/// carriage return, and by the time the output reaches PiG those are spaces —
+/// measured on a real 133 MB transfer, every reading of the whole download
+/// was a single line of hundreds of fields. So the twelve columns are found
+/// by sliding a window back from the end rather than by taking the line
+/// whole, which matched nothing and was why curl showed no bar at all.
 fn parse_curl_meter(line: &str) -> Option<DownloadProgress> {
+    const COLUMNS: usize = 12;
     let fields: Vec<&str> = line.split_whitespace().collect();
-    if fields.len() != 12 {
+    if fields.len() < COLUMNS {
         return None;
     }
+    // Newest reading first: the last complete window is the current one. The
+    // very last may be a partial row, either because the transfer is still
+    // writing it or because the tail was cut mid-record, so keep stepping
+    // back until one validates.
+    (0..=fields.len() - COLUMNS)
+        .rev()
+        .find_map(|start| curl_meter_row(&fields[start..start + COLUMNS]))
+}
+
+/// One candidate row of `curl`'s meter, or `None` if it is not one.
+fn curl_meter_row(fields: &[&str]) -> Option<DownloadProgress> {
     // Columns 0, 2 and 4 are percentages; nothing else has that shape.
     for index in [0, 2, 4] {
         match fields[index].parse::<u32>() {
@@ -340,10 +401,44 @@ mod tests {
     fn reads_wget() {
         let progress = parse("     0K .......... ..........  0%  139K 36s\n    50K ....").unwrap();
         assert_eq!(progress.percent, 0.0);
-        assert_eq!(progress.detail.as_deref(), Some("139K 36s"));
+        assert_eq!(progress.detail.as_deref(), Some("139KB/s \u{b7} 36s left"));
 
         let progress = parse(".......... ....  1%  138K 36s\n   100K ....").unwrap();
         assert_eq!(progress.percent, 1.0);
+    }
+
+    /// wget's two trailing numbers are a **rate** and an ETA, neither
+    /// carrying a unit. Verbatim, `116M` reads as the amount downloaded —
+    /// reported from a real run as "strange MB figures" beside a bar at three
+    /// quarters of a 140 MB file.
+    #[test]
+    fn wget_rate_is_named_as_a_rate() {
+        let progress = parse("103500K ....... 75%  116M 16s").unwrap();
+        assert_eq!(progress.percent, 75.0);
+        assert_eq!(progress.detail.as_deref(), Some("116MB/s \u{b7} 16s left"));
+    }
+
+    /// The rate is localized: a Czech shell prints a comma, and wget writes
+    /// longer ETAs as `7m19s`.
+    #[test]
+    fn a_localized_rate_and_a_long_eta_are_named_too() {
+        let progress = parse("  3350K ....... 2% 97,1M 7m19s").unwrap();
+        assert_eq!(
+            progress.detail.as_deref(),
+            Some("97,1MB/s \u{b7} 7m19s left")
+        );
+    }
+
+    /// Anything that is not a rate and an ETA is left exactly as printed,
+    /// rather than labelled as something it might not be.
+    #[test]
+    fn a_trailer_that_is_not_a_rate_is_left_alone() {
+        let progress = parse("Receiving objects:  45% (450/1000)").unwrap();
+        assert_eq!(progress.detail.as_deref(), Some("Receiving objects"));
+
+        assert_eq!(label_wget_trailer("(450/1000)"), None);
+        assert_eq!(label_wget_trailer("139K"), None);
+        assert_eq!(label_wget_trailer("abc def"), None);
     }
 
     /// The localized case: a Czech locale prints `Délka: 5,0M`, so nothing
@@ -373,6 +468,41 @@ mod tests {
             progress.detail.as_deref(),
             Some("160.0k of 5.00M \u{b7} 0:00:33 left")
         );
+    }
+
+    /// What a real `curl -o file url` actually delivers: it redraws with a
+    /// carriage return, so by the time the output reaches PiG every reading
+    /// of the whole transfer is one line. Measured on a 133 MB download, and
+    /// the reason curl showed no bar at all — the rows were never one per
+    /// line, so a whole-line field count matched nothing.
+    #[test]
+    fn reads_curl_rows_flattened_onto_one_line() {
+        // Joined exactly as it arrived: each row padded apart, no newline.
+        let line = [
+            "  0      0   0      0   0      0      0      0                              0",
+            "  1 133.5M   1  2.02M   0      0  1.80M      0   01:14   00:01   01:13  1.95M",
+            "  3 133.5M   3  4.04M   0      0  1.89M      0   01:10   00:02   01:08  1.97M",
+        ]
+        .concat();
+
+        let progress = parse(&line).unwrap();
+        assert_eq!(progress.percent, 3.0, "the newest reading, not the first");
+        assert_eq!(
+            progress.detail.as_deref(),
+            Some("4.04M of 133.5M \u{b7} 01:08 left")
+        );
+    }
+
+    /// The tail is cut at a fixed size, so the last window is often a partial
+    /// row. Stepping back must find the last complete one.
+    #[test]
+    fn a_partial_trailing_row_falls_back_to_the_last_complete_one() {
+        let line = [
+            "  3 133.5M   3  4.04M   0      0  1.89M      0   01:10   00:02   01:08  1.97M",
+            "  5 133.5M   5  6.06M   0      0",
+        ]
+        .concat();
+        assert_eq!(parse(&line).unwrap().percent, 3.0);
     }
 
     /// At the start of a transfer curl has no estimate yet.

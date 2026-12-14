@@ -2779,6 +2779,12 @@ fn download_progress_widget(progress: &crate::download_progress::DownloadProgres
         .orientation(gtk::Orientation::Vertical)
         .spacing(2)
         .valign(gtk::Align::Center)
+        // The row is activated by clicking it, and a suffix sits inside that
+        // clickable area. Without this the bar ate the press and the tool
+        // call could not be expanded while it was downloading — exactly the
+        // moment someone wants to look at what is running. The bar reports
+        // state and is not a control, so it should never take input.
+        .can_target(false)
         .build();
 
     let bar = gtk::ProgressBar::builder()

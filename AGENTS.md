@@ -782,7 +782,7 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   |---|---|
   | `wget` | `..  0%  139K 36s` |
   | `curl --progress-bar` | `####      1.6%` |
-  | `curl` (default meter) | `  3  5.00M   3 160.0k …` — twelve columns, **no `%` sign** |
+  | `curl` (default meter) | `  3  5.00M   3 160.0k …` — twelve columns, **no `%` sign**, and **not one row per line** |
   | `git --progress` | `Receiving objects:  45% (450/1000)` |
   | `tqdm` (Hugging Face, `pip`) | `model.safetensors:  34%\|███▍  \| 1.71G/5.00G […]` |
 
@@ -814,6 +814,29 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   `TQDM_POSITION=-1`. So the bar appears for the library and not for the command,
   and that is upstream's behaviour rather than something PiG can detect.
 
+  **A format's rows do not necessarily arrive one per line.** `curl` redraws its
+  meter with a carriage return, and those are spaces by the time the output
+  reaches PiG — measured on a real 133 MB transfer, every reading of the whole
+  download was a *single* line of hundreds of fields, while `wget`'s log of the
+  same download contained no carriage return at all and broke cleanly into lines.
+  So the twelve columns are found by sliding a window back from the end of the
+  line, newest first, rather than by matching the line whole. Taking the line
+  whole is why curl showed no bar at all while wget worked.
+
+  **wget's two trailing numbers are a rate and an ETA, and neither carries a
+  unit.** Shown verbatim, `116M` reads as the amount downloaded — reported from a
+  real run as strange MB figures beside a bar at three quarters of a 140 MB file.
+  It is also wget's *instantaneous* rate, so under a rate limit it swings between
+  bursts. Labelling it `116MB/s · 16s left` does not steady the number, but it
+  stops it being read as something it is not. A trailer that is not a rate and an
+  ETA — git's `(450/1000)`, say — is left exactly as printed rather than labelled
+  as something it might not be.
+
+  **The bar must not take input** (`can_target(false)`). A row suffix sits inside
+  the area that activates the expander, so the bar swallowed the press and a tool
+  call could not be opened *while it was downloading* — exactly when someone wants
+  to see what is running. The bar reports state and is not a control.
+
   **A reading that rounds to the percent already shown reports no change.** The
   updates arrive at about 8 Hz — 346 of them in one measured 39s transfer — and every
   reported change rebuilds the turn's widgets on the UI thread. Repainting for a
@@ -829,6 +852,13 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   `git clone` without `--progress` (git is silent when stderr is not a terminal), and
   `hf download` (above). Measured in each case. PiG cannot tell any of them from a
   fast command, and does not try. `cargo` is the same case: it downloads silently.
+
+  **A pipe is the same case, and it is the easy one to trip over.** `wget … | tail`
+  holds the whole stream until the command exits, so pi emits no partial output and
+  no bar can appear — for *any* format. This wasted a round of manual testing here:
+  the demo commands were piped through `tail` to keep the transcript short, which
+  silently disabled the very thing being demonstrated. When checking this by hand,
+  run the downloader unpiped.
 
   **Switching a chat aborts the run, and the abort arrives late.** Measured against
   pi 1.6.1: both `switch_session` and `new_session` end work in progress, and the

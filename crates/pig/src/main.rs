@@ -7694,7 +7694,7 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             let shown = session.view.visible_text();
             eprintln!(
                 "SELFTEST: download_progress label_shown={}",
-                shown.contains("50%") && shown.contains("139K 18s")
+                shown.contains("50%") && shown.contains("139KB/s \u{b7} 18s left")
             );
             if let Some(path) = std::env::var_os("PIG_SELFTEST_SHOT") {
                 // The details panel overlays the transcript, and the bar is a
