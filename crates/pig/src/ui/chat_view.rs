@@ -1537,6 +1537,29 @@ impl ChatView {
         self.busy_spinner.is_visible()
     }
 
+    /// Every download bar's fraction, in row order, for the self-test.
+    ///
+    /// Read off the real widgets rather than off the model: the model being
+    /// right is already covered by unit tests, while a bar that never
+    /// reaches the row is exactly the fault they cannot see.
+    pub fn download_fractions(&self) -> Vec<f64> {
+        fn walk(w: &gtk::Widget, out: &mut Vec<f64>) {
+            if let Some(bar) = w.downcast_ref::<gtk::ProgressBar>() {
+                out.push(bar.fraction());
+            }
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                walk(&c, out);
+                child = c.next_sibling();
+            }
+        }
+        let mut out = Vec::new();
+        for row in self.rows.borrow().iter() {
+            walk(row, &mut out);
+        }
+        out
+    }
+
     /// Visible row count and window offset, for the self-test.
     pub fn row_window(&self) -> (usize, usize) {
         (self.first_row.get(), self.rows.borrow().len())
@@ -2712,6 +2735,14 @@ fn tool_widget(call: &ToolCall) -> gtk::Widget {
     // `set_icon_name` is deprecated since libadwaita 1.3; add a prefix instead.
     row.add_prefix(&gtk::Image::from_icon_name(icon));
 
+    // How far a download has got. On the collapsed row, because that is
+    // where "is this nearly done?" is asked — expanding to find out would
+    // mean reading the downloader's raw meter, which is the thing this
+    // replaces.
+    if let Some(progress) = &call.progress {
+        row.add_suffix(&download_progress_widget(progress));
+    }
+
     // How big the change was, for the tools that make one. A suffix rather
     // than part of the title so it sits on the right, away from the tool
     // name, and so each side can carry its own colour — markup in a row
@@ -2736,6 +2767,44 @@ fn tool_widget(call: &ToolCall) -> gtk::Widget {
         row.add_suffix(&stat);
     }
     boxed_list(&row).upcast()
+}
+
+/// A determinate bar and its reading, for a download still in flight.
+///
+/// Determinate only: every format PiG parses carries a real percentage, and
+/// a pulsing bar would need a timer per row to animate — machinery for a
+/// state that says nothing the existing "running" title does not.
+fn download_progress_widget(progress: &crate::download_progress::DownloadProgress) -> gtk::Widget {
+    let column = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(2)
+        .valign(gtk::Align::Center)
+        .build();
+
+    let bar = gtk::ProgressBar::builder()
+        .fraction(progress.fraction())
+        .valign(gtk::Align::Center)
+        // A bar with no width request collapses to nothing in a row suffix,
+        // and one with a height request grows the row: a progress bar's
+        // natural height is already its own.
+        .width_request(120)
+        .build();
+    column.append(&bar);
+
+    let reading = progress.label();
+    column.append(
+        &gtk::Label::builder()
+            .label(&reading)
+            .xalign(1.0)
+            // The reading is a sentence of its own, so it ellipsizes at the
+            // end; a filename would ellipsize in the middle.
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["dim-label", "caption", "numeric"])
+            .build(),
+    );
+
+    column.set_tooltip_text(Some(&reading));
+    column.upcast()
 }
 
 fn expander(title: &str, body: &impl IsA<gtk::Widget>, expanded: bool) -> adw::ExpanderRow {

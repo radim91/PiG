@@ -3,6 +3,25 @@
 Notable changes, newest first. Dates are release dates; the reasoning behind
 each decision lives in `AGENTS.md` and in the commit that made it.
 
+## Unreleased
+
+### Chat
+
+- A download running inside a tool call now shows a progress bar on its
+  collapsed row, with the percentage and whatever the downloader reports
+  beside it — a transfer rate, an ETA, or the git phase. `wget`,
+  `curl --progress-bar`, `curl`'s default meter and `git --progress` are
+  read; anything else shows no bar rather than a guessed one.
+
+  `tqdm` is read too, which covers Hugging Face downloads through
+  `huggingface_hub` and `pip`. Its percent-then-bar signature identifies
+  itself, so it is trusted whatever command produced it — a bare percentage
+  from an unrecognised command is still refused.
+
+  `curl -s`, `git clone` without `--progress`, and the `hf download` command
+  print nothing to parse, so they stay invisible; none can be told apart
+  from a fast command.
+
 ## 1.0.0
 
 First stable release. PiG drives real `pi --mode rpc` children and renders real

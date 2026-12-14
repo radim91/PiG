@@ -241,6 +241,7 @@ mod tests {
             status: ToolStatus::Ok,
             output: Some("total 0\ndrwxr-xr-x  2 user user 40 Jan  1 00:00 .".to_string()),
             duration_ms: Some(150),
+            progress: None,
         }));
 
         let mut output = String::new();

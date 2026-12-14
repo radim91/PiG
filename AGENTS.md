@@ -762,6 +762,74 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   exact blocks it replaced, so counting them needs no diff algorithm. A `write` reports
   only additions, since the previous contents are not in the call and guessing zero
   would be a claim rather than an omission.
+
+  **A download running inside a tool call shows a progress bar on its collapsed
+  row** (`download_progress.rs`). A 40s download and a 40s `sleep` otherwise look
+  identical: the row says only that something is running, and nothing says how much
+  is left.
+
+  Measured against pi 1.9.1: a running `bash` tool call emits
+  `tool_execution_update` about once a second carrying the **cumulative** output so
+  far, and **stderr is included** — which is where every downloader writes its
+  progress. (The RPC `bash` command is a different path and streams
+  `bash_execution_update` with a `delta` instead.)
+
+  There is no structured progress signal anywhere in the protocol, so this is output
+  parsing by nature. Four real formats were captured and are handled; anything else
+  shows no bar rather than a guessed one:
+
+  | source | sample |
+  |---|---|
+  | `wget` | `..  0%  139K 36s` |
+  | `curl --progress-bar` | `####      1.6%` |
+  | `curl` (default meter) | `  3  5.00M   3 160.0k …` — twelve columns, **no `%` sign** |
+  | `git --progress` | `Receiving objects:  45% (450/1000)` |
+  | `tqdm` (Hugging Face, `pip`) | `model.safetensors:  34%\|███▍  \| 1.71G/5.00G […]` |
+
+  Parsing is guarded by the *command*, not only by the output: any text can contain
+  `50%` — a `grep` hit, a file being printed, the model's own prose — and a bar drawn
+  from one of those is a claim PiG cannot support. Only a `bash` call whose command
+  matches a known downloader is scanned, and only its tail, so the cost stays flat
+  however much the command has printed.
+
+  **`tqdm` is the exception, because it identifies its own format.** The `%|`
+  sequence — a percentage immediately followed by its bar — is not something
+  ordinary text produces, so it is trusted whatever the command was. That matters
+  because the Python tools reporting through it are reached as `python3 -c …`, as a
+  script, or through a wrapper, and no list of command names enumerates those. A
+  *bare* percentage from an unrecognised command is still refused.
+
+  Two measured details of Hugging Face downloads shaped that. Xet-backed transfers
+  run **two** bars at once and only one carries a percentage — `downloading bytes`
+  reports a size and a rate and never a percent, and it is the one that comes
+  *last*. `tqdm` also redraws with a carriage return, so several readings arrive
+  flattened onto one line. Taking the last line, or the last `%` on a line, finds
+  nothing in real output; the percentage is located by its marker instead.
+
+  **`hf download` itself prints nothing to parse** (measured, `huggingface_hub`
+  1.33.0): silent by default, with `--format human`, with `TQDM_POSITION=-1`, with
+  `HF_HUB_VERBOSITY=info`, and under a real pty via `script`. The CLI's logger sits
+  at `NOTSET`, which `is_tqdm_disabled` short-circuits on before it ever consults
+  `TQDM_POSITION`. The Python API (`hf_hub_download`) does report, with
+  `TQDM_POSITION=-1`. So the bar appears for the library and not for the command,
+  and that is upstream's behaviour rather than something PiG can detect.
+
+  **A reading that rounds to the percent already shown reports no change.** The
+  updates arrive at about 8 Hz — 346 of them in one measured 39s transfer — and every
+  reported change rebuilds the turn's widgets on the UI thread. Repainting for a
+  difference nobody can see is the same stall the transcript window exists to avoid.
+
+  The bar is cleared when the call ends: a finished tool reports a duration, and a bar
+  frozen at 97% beside it would claim the transfer never completed. Determinate only —
+  every parsed format carries a real percentage, and a pulsing bar would need a timer
+  per row to say nothing the existing "running" title does not.
+
+  **Some downloads are invisible however good the parser is**, because they print
+  nothing to parse: `curl -s` (the flag suppresses the meter, and models often add it),
+  `git clone` without `--progress` (git is silent when stderr is not a terminal), and
+  `hf download` (above). Measured in each case. PiG cannot tell any of them from a
+  fast command, and does not try. `cargo` is the same case: it downloads silently.
+
   **Switching a chat aborts the run, and the abort arrives late.** Measured against
   pi 1.6.1: both `switch_session` and `new_session` end work in progress, and the
   resulting `agent_settled { aborted: true }` lands ~7ms *after* the command — so it

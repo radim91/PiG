@@ -16,6 +16,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::download_progress::DownloadProgress;
 use pi_client::rpc::event::AssistantMessageEvent;
 use pi_client::rpc::{Content, ContentBlock, Event, Message, StopReason, Usage};
 
@@ -58,6 +59,13 @@ pub struct ToolCall {
     /// Result text, once the tool has run.
     pub output: Option<String>,
     pub duration_ms: Option<u64>,
+    /// How far a download inside this call has got, while it runs.
+    ///
+    /// Only ever set for a `bash` call whose command is a recognised
+    /// downloader, and cleared when the call ends: a finished tool reports a
+    /// duration, and a bar frozen at 97% beside it would claim the transfer
+    /// never completed.
+    pub progress: Option<DownloadProgress>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,6 +508,22 @@ impl Conversation {
             Event::ToolExecutionStart { tool_call_id, .. } => {
                 self.set_tool_status(tool_call_id, ToolStatus::Running, None, None)
             }
+
+            // Partial output of a running tool. Interesting only when it
+            // carries download progress: these arrive at about 8 Hz, and
+            // every reported change rebuilds the turn's widgets on the UI
+            // thread. Anything else is dropped here rather than repainting
+            // the row several times a second for no visible difference.
+            Event::ToolExecutionUpdate {
+                tool_call_id,
+                tool_name,
+                partial_result,
+                ..
+            } => {
+                let text = tool_result_text(partial_result).unwrap_or_default();
+                self.set_tool_progress(tool_call_id, tool_name, &text)
+            }
+
             Event::ToolExecutionEnd {
                 tool_call_id,
                 result,
@@ -756,13 +780,33 @@ impl Conversation {
 
     /// Project accumulated deltas onto the active turn, preserving any tool
     /// results already received.
+    ///
+    /// Download progress is carried across too. It lives on the block rather
+    /// than in `pending`, which holds only what the model streamed, so
+    /// rebuilding from `pending` alone discards it — and the rebuild runs on
+    /// every delta. A second tool call declared while the first is still
+    /// downloading is enough to clear the first one's bar.
+    #[allow(clippy::type_complexity)]
     fn rebuild_active_blocks(&mut self, idx: usize) {
-        let results: BTreeMap<String, (ToolStatus, Option<String>, Option<u64>)> = self.turns[idx]
+        let results: BTreeMap<
+            String,
+            (
+                ToolStatus,
+                Option<String>,
+                Option<u64>,
+                Option<DownloadProgress>,
+            ),
+        > = self.turns[idx]
             .tool_calls()
             .map(|tc| {
                 (
                     tc.id.clone(),
-                    (tc.status, tc.output.clone(), tc.duration_ms),
+                    (
+                        tc.status,
+                        tc.output.clone(),
+                        tc.duration_ms,
+                        tc.progress.clone(),
+                    ),
                 )
             })
             .collect();
@@ -778,11 +822,10 @@ impl Conversation {
                     name,
                     arguments,
                 } => {
-                    let (status, output, duration) =
-                        results
-                            .get(id)
-                            .cloned()
-                            .unwrap_or((ToolStatus::Pending, None, None));
+                    let (status, output, duration, progress) = results
+                        .get(id)
+                        .cloned()
+                        .unwrap_or((ToolStatus::Pending, None, None, None));
                     Block::ToolCall(ToolCall {
                         id: id.clone(),
                         name: name.clone(),
@@ -790,6 +833,7 @@ impl Conversation {
                         status,
                         output,
                         duration_ms: duration,
+                        progress,
                     })
                 }
             })
@@ -823,8 +867,46 @@ impl Conversation {
                         if duration_ms.is_some() {
                             tc.duration_ms = duration_ms;
                         }
+                        // A finished call reports a duration. A bar left at
+                        // 97% beside it would claim the transfer never
+                        // completed, which is the opposite of what happened.
+                        if status != ToolStatus::Running {
+                            tc.progress = None;
+                        }
                         return Change::Updated(idx);
                     }
+                }
+            }
+        }
+        Change::None
+    }
+
+    /// Fold a running tool's partial output into its download progress.
+    ///
+    /// Reports `Change::None` unless the row would actually look different,
+    /// so a download that streams 346 updates — measured over one 39s
+    /// transfer — repaints about once per whole percent instead.
+    fn set_tool_progress(&mut self, tool_call_id: &str, tool_name: &str, output: &str) -> Change {
+        for (idx, turn) in self.turns.iter_mut().enumerate().rev() {
+            for block in &mut turn.blocks {
+                if let Block::ToolCall(tc) = block {
+                    if tc.id != tool_call_id {
+                        continue;
+                    }
+                    let Some(progress) =
+                        crate::download_progress::for_tool_call(tool_name, &tc.arguments, output)
+                    else {
+                        return Change::None;
+                    };
+                    if tc
+                        .progress
+                        .as_ref()
+                        .is_some_and(|p| p.looks_same_as(&progress))
+                    {
+                        return Change::None;
+                    }
+                    tc.progress = Some(progress);
+                    return Change::Updated(idx);
                 }
             }
         }
@@ -882,6 +964,7 @@ fn turn_from_message(message: Message) -> Option<Turn> {
                 },
                 output: Some(output),
                 duration_ms: None,
+                progress: None,
             }));
             Some(turn)
         }
@@ -965,6 +1048,7 @@ fn blocks_from_content(content: &Content) -> Vec<Block> {
                     status: ToolStatus::Pending,
                     output: None,
                     duration_ms: None,
+                    progress: None,
                 })),
                 ContentBlock::Image { data, mime_type } => Some(Block::Image {
                     mime_type: mime_type.clone(),
@@ -1226,6 +1310,7 @@ mod tests {
             status: ToolStatus::Ok,
             output: Some("a".into()),
             duration_ms: None,
+            progress: None,
         }));
         assert!(!tool.has_answer());
 
@@ -1251,6 +1336,7 @@ mod tests {
             status: ToolStatus::Ok,
             output: Some("output".into()),
             duration_ms: None,
+            progress: None,
         }));
 
         let copied = turn.text_for_copy();
@@ -1713,5 +1799,214 @@ mod tests {
         assert!(!c.is_running(), "only agent_settled may clear the run flag");
         assert!(!c.is_empty());
         assert!(c.turns().iter().all(|t| !t.streaming));
+    }
+
+    /// A conversation holding one running `bash` call, ready for updates.
+    fn with_running_bash(command: &str) -> Conversation {
+        let mut c = Conversation::new();
+        let mut turn = Turn::new(Role::Assistant);
+        turn.blocks.push(Block::ToolCall(ToolCall {
+            id: "call-1".into(),
+            name: "bash".into(),
+            arguments: json!({ "command": command }).to_string(),
+            status: ToolStatus::Running,
+            output: None,
+            duration_ms: None,
+            progress: None,
+        }));
+        c.turns.push(turn);
+        c
+    }
+
+    fn tool_update(text: &str) -> Event {
+        ev(json!({"type":"tool_execution_update","toolCallId":"call-1",
+            "toolName":"bash","args":{},
+            "partialResult":{"content":[{"type":"text","text":text}]}}))
+    }
+
+    fn progress_of(c: &Conversation) -> Option<f64> {
+        c.turns()[0]
+            .tool_calls()
+            .next()?
+            .progress
+            .as_ref()
+            .map(|p| p.percent)
+    }
+
+    #[test]
+    fn a_downloads_partial_output_becomes_progress() {
+        let mut c = with_running_bash("wget -O out https://example.com/big.bin");
+        let change = c.apply(&tool_update("   50K ....... 12%  139K 36s"));
+        assert_eq!(change, Change::Updated(0));
+        assert_eq!(progress_of(&c), Some(12.0));
+    }
+
+    /// The repaint guard. Updates arrive at about 8 Hz and each reported
+    /// change rebuilds the turn's widgets, so a reading that rounds to the
+    /// percent already shown must report nothing.
+    #[test]
+    fn an_unchanged_reading_reports_no_change() {
+        let mut c = with_running_bash("wget -O out https://example.com/big.bin");
+        c.apply(&tool_update("12%  139K 36s"));
+        let change = c.apply(&tool_update("12%  139K 36s"));
+        assert_eq!(change, Change::None);
+
+        let change = c.apply(&tool_update("13%  139K 35s"));
+        assert_eq!(change, Change::Updated(0));
+    }
+
+    /// Most tools stream output that is not progress. Repainting for those
+    /// would cost a widget rebuild several times a second for nothing.
+    #[test]
+    fn a_non_download_update_reports_no_change() {
+        let mut c = with_running_bash("cargo build --release");
+        assert_eq!(c.apply(&tool_update("Compiling pig v1.0.0")), Change::None);
+        assert_eq!(progress_of(&c), None);
+    }
+
+    /// A bar frozen at 97% beside a reported duration would claim the
+    /// transfer never finished.
+    #[test]
+    fn finishing_the_call_clears_the_bar() {
+        let mut c = with_running_bash("wget -O out https://example.com/big.bin");
+        c.apply(&tool_update("97%  139K 1s"));
+        assert_eq!(progress_of(&c), Some(97.0));
+
+        c.apply(&ev(
+            json!({"type":"tool_execution_end","toolCallId":"call-1",
+            "toolName":"bash","result":{"content":[{"type":"text","text":"done"}]},
+            "isError":false,"durationMs":39000}),
+        ));
+        assert_eq!(progress_of(&c), None);
+    }
+
+    /// The whole path against a real recording: a model asked to `wget` a
+    /// file, captured from pi 1.9.1 over a throttled server.
+    ///
+    /// What fixture replay proves and the unit tests cannot: that the real
+    /// `partialResult` shape decodes, that the output really is cumulative,
+    /// and that the readings climb rather than jumping about.
+    #[test]
+    fn replays_a_real_download() {
+        let mut c = Conversation::new();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pi-client/tests/fixtures/transcripts/download-progress.jsonl");
+        let text = std::fs::read_to_string(&path).expect("fixture is readable");
+
+        let mut readings = Vec::new();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let Ok(pi_client::rpc::Inbound::Event(event)) = pi_client::rpc::decode_inbound(line)
+            else {
+                continue;
+            };
+            let change = c.apply(&event);
+            if matches!(change, Change::Updated(_)) {
+                if let Some(p) = c
+                    .turns()
+                    .iter()
+                    .flat_map(|t| t.tool_calls())
+                    .find_map(|tc| tc.progress.as_ref())
+                {
+                    readings.push(p.percent);
+                }
+            }
+        }
+
+        assert!(
+            readings.len() >= 4,
+            "a real download must report progress more than once, got {readings:?}"
+        );
+        assert!(
+            readings.windows(2).all(|w| w[1] > w[0]),
+            "readings must climb, got {readings:?}"
+        );
+        assert!(
+            readings.iter().all(|p| (0.0..=100.0).contains(p)),
+            "every reading must be a percentage, got {readings:?}"
+        );
+        assert!(
+            readings.last().is_some_and(|p| *p >= 80.0),
+            "a completed download must get near the end, got {readings:?}"
+        );
+
+        // The run finished, so nothing may still claim to be downloading.
+        assert!(
+            c.turns()
+                .iter()
+                .flat_map(|t| t.tool_calls())
+                .all(|tc| tc.progress.is_none()),
+            "a finished call must leave no bar behind"
+        );
+    }
+
+    /// The capture ran under a Czech locale, so wget reported its rate as
+    /// `18,9K` — a comma decimal. Nothing may depend on an English locale.
+    #[test]
+    fn the_real_download_was_recorded_in_a_localized_shell() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../pi-client/tests/fixtures/transcripts/download-progress.jsonl");
+        let text = std::fs::read_to_string(&path).expect("fixture is readable");
+        assert!(
+            text.contains("ulo\u{17e}eno"),
+            "the fixture should keep its localized wget output"
+        );
+    }
+
+    /// A delta arriving while a download runs must not clear its bar.
+    ///
+    /// The active turn's blocks are rebuilt from `pending` on every delta,
+    /// and `pending` holds only what the model streamed — so progress, which
+    /// comes from the tool rather than the model, was dropped by the next
+    /// delta. Found by rendering two downloads at once: the first lost its
+    /// bar the moment the second was declared.
+    #[test]
+    fn a_later_delta_does_not_clear_the_bar() {
+        let mut c = Conversation::new();
+        c.apply(&assistant_start());
+
+        let declare = |index: usize, id: &str, command: &str| {
+            ev(json!({"type":"message_update","assistantMessageEvent":{
+                "type":"toolcall_end","contentIndex":index,
+                "toolCall":{"id":id,"name":"bash",
+                    "arguments":{"command":command}}}}))
+        };
+
+        c.apply(&declare(0, "a", "wget -O out https://example.com/big.bin"));
+        c.apply(&ev(json!({"type":"tool_execution_update","toolCallId":"a",
+            "toolName":"bash","args":{},
+            "partialResult":{"content":[{"type":"text","text":"33% 139K 20s"}]}})));
+
+        let progress_of = |c: &Conversation, id: &str| {
+            c.turns()
+                .iter()
+                .flat_map(|t| t.tool_calls())
+                .find(|tc| tc.id == id)
+                .and_then(|tc| tc.progress.as_ref().map(|p| p.percent))
+        };
+        assert_eq!(progress_of(&c, "a"), Some(33.0));
+
+        // A second call declared in the same turn rebuilds its blocks.
+        c.apply(&declare(1, "b", "curl -o x https://example.com/y"));
+        assert_eq!(
+            progress_of(&c, "a"),
+            Some(33.0),
+            "the first download's bar must survive the rebuild"
+        );
+
+        // Plain text deltas rebuild the turn too.
+        c.apply(&delta(2, "downloading"));
+        assert_eq!(progress_of(&c, "a"), Some(33.0));
+    }
+
+    /// An update for a call that is not in the transcript must not panic or
+    /// attach progress to some other tool.
+    #[test]
+    fn an_unknown_call_id_is_ignored() {
+        let mut c = with_running_bash("wget -O out https://example.com/big.bin");
+        let stray = ev(json!({"type":"tool_execution_update","toolCallId":"other",
+            "toolName":"bash","args":{},
+            "partialResult":{"content":[{"type":"text","text":"50%"}]}}));
+        assert_eq!(c.apply(&stray), Change::None);
+        assert_eq!(progress_of(&c), None);
     }
 }

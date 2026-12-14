@@ -14,6 +14,7 @@ mod command_output;
 mod compaction;
 mod concurrency;
 mod conversation;
+mod download_progress;
 mod edit_summary;
 mod export;
 mod export_markdown;
@@ -7628,6 +7629,106 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             eprintln!(
                 "SELFTEST: stop_tool read_running visible={}",
                 session.view.stop_tool_visible()
+            );
+
+            app.quit();
+            return;
+        }
+
+        // A download's progress must reach the collapsed tool row, and must
+        // leave it when the call ends. Driven from the events directly: a
+        // real download would need a network and a model willing to start
+        // one, and neither says anything about the widget.
+        if std::env::var_os("PIG_SELFTEST_DOWNLOAD_PROGRESS").is_some() {
+            use pi_client::rpc::Event;
+
+            let session = ui.sessions.get_or_create(&project.id);
+            let args = serde_json::json!({"command": "wget -O out https://example.com/big.bin"});
+
+            session.apply(&Event::AgentStart);
+            session.apply(&Event::MessageStart {
+                message: serde_json::from_value(serde_json::json!({
+                    "role": "assistant", "content": []
+                }))
+                .expect("assistant message decodes"),
+            });
+            session.apply(&Event::MessageUpdate {
+                usage: Default::default(),
+                assistant_message_event: serde_json::from_value(serde_json::json!({
+                    "type": "toolcall_end",
+                    "contentIndex": 0,
+                    "toolCall": {"id": "dl-1", "name": "bash", "arguments": args}
+                }))
+                .expect("toolcall_end decodes"),
+            });
+            session.apply(&Event::ToolExecutionStart {
+                tool_call_id: "dl-1".into(),
+                tool_name: "bash".into(),
+                args: args.clone(),
+            });
+            for _ in 0..5 {
+                tick().await;
+            }
+            eprintln!(
+                "SELFTEST: download_progress before={:?}",
+                session.view.download_fractions()
+            );
+
+            // A real wget line, captured from a throttled transfer.
+            let update = |text: &str| Event::ToolExecutionUpdate {
+                tool_call_id: "dl-1".into(),
+                tool_name: "bash".into(),
+                args: args.clone(),
+                partial_result: serde_json::json!({
+                    "content": [{"type": "text", "text": text}]
+                }),
+            };
+            session.apply(&update("  2500K ....... 50%  139K 18s"));
+            for _ in 0..5 {
+                tick().await;
+            }
+            eprintln!(
+                "SELFTEST: download_progress halfway={:?}",
+                session.view.download_fractions()
+            );
+            let shown = session.view.visible_text();
+            eprintln!(
+                "SELFTEST: download_progress label_shown={}",
+                shown.contains("50%") && shown.contains("139K 18s")
+            );
+            if let Some(path) = std::env::var_os("PIG_SELFTEST_SHOT") {
+                // The details panel overlays the transcript, and the bar is a
+                // row *suffix* — it sits exactly where that overlay lands.
+                ui.window.details_button.set_active(false);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                capture(&ui, std::path::Path::new(&path));
+            }
+
+            // Output that is not progress must not move the bar.
+            session.apply(&update("  2500K ....... 50%  139K 18s\nalmost there"));
+            for _ in 0..5 {
+                tick().await;
+            }
+            eprintln!(
+                "SELFTEST: download_progress after_noise={:?}",
+                session.view.download_fractions()
+            );
+
+            session.apply(&Event::ToolExecutionEnd {
+                tool_call_id: "dl-1".into(),
+                tool_name: "bash".into(),
+                result: serde_json::json!({"content": [{"type": "text", "text": "saved"}]}),
+                is_error: false,
+                duration_ms: Some(39000),
+            });
+            for _ in 0..5 {
+                tick().await;
+            }
+            eprintln!(
+                "SELFTEST: download_progress finished={:?}",
+                session.view.download_fractions()
             );
 
             app.quit();

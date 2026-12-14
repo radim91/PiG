@@ -15,6 +15,14 @@ Full `pi --mode rpc` sessions captured from an actual run, replayed through
 |---|---|
 | `stream-tool-run.jsonl` | `set_model` → `prompt` → `text_start`/`text_delta`/`text_end`, `toolcall_start`/`toolcall_delta`/`toolcall_end`, `tool_execution_*`, `message_end`, `agent_end`, `agent_settled` |
 | `retry-run.jsonl` | A run that hit provider retries: `auto_retry_start`/`auto_retry_end`, repeated `agent_start`/`agent_end` before a single `agent_settled`, `entry_appended` |
+| `download-progress.jsonl` | A model running `wget` against a throttled server: `tool_execution_update` carrying **cumulative** partial output, which is what `download_progress.rs` parses. Captured from pi **1.9.1** |
+
+`download-progress.jsonl` keeps every twelfth `tool_execution_update` of the 63 the
+real run emitted, and drops `message_update` entirely; nothing else about the kept
+records is edited. It was captured under a Czech locale **on purpose** — wget reports
+its rate as `18,9K`, with a comma, and the parser must not depend on an English
+locale. `the_real_download_was_recorded_in_a_localized_shell` fails if that is ever
+normalized away.
 
 ## `sessions/` — on-disk session files (JSONL v3)
 

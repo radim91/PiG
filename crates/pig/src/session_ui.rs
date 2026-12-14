@@ -190,6 +190,8 @@ pub fn is_previous_chats_business(event: &Event) -> bool {
         // Deltas still draining from the interrupted reply.
         Event::MessageUpdate { .. } | Event::MessageEnd { .. } => true,
         Event::ToolExecutionStart { .. } | Event::ToolExecutionEnd { .. } => true,
+        // Partial output still draining from the interrupted tool call.
+        Event::ToolExecutionUpdate { .. } => true,
         _ => false,
     }
 }
