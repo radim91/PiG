@@ -158,6 +158,10 @@ pub struct ChatView {
     /// otherwise, and "waiting for a server another chat is using" is the
     /// one of them that explains why nothing is happening.
     waiting_note: std::cell::RefCell<Option<String>>,
+    /// A running chain's status line and its controls.
+    chain_bar: gtk::Box,
+    chain_label: gtk::Label,
+    chain_buttons: gtk::Box,
     /// Runs in other chats of the same project.
     background_status: gtk::Label,
     /// Shown while a run is in flight, including before it produces output.
@@ -477,6 +481,34 @@ impl ChatView {
             .build();
         command_popover.set_parent(&entry);
 
+        // A running chain's own controls, above the composer.
+        //
+        // Not in the transcript, where they would scroll out of reach just as
+        // the chain needs an answer, and not in the menu, where a paused
+        // chain would wait on something the user cannot see. Hidden entirely
+        // unless a chain is running: an empty bar on every chat is chrome
+        // that says nothing.
+        let chain_label = gtk::Label::builder()
+            .xalign(0.0)
+            .hexpand(true)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["caption"])
+            .build();
+        let chain_buttons = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .build();
+        let chain_bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .margin_start(14)
+            .margin_end(14)
+            .margin_top(6)
+            .visible(false)
+            .build();
+        chain_bar.append(&chain_label);
+        chain_bar.append(&chain_buttons);
+
         // One card holding the text and its controls.
         let composer_card = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
@@ -643,6 +675,7 @@ impl ChatView {
         root.append(&search_bar);
         root.append(&transcript);
         root.append(&attachments_box);
+        root.append(&chain_bar);
         root.append(&composer);
 
         let view = Self {
@@ -664,6 +697,9 @@ impl ChatView {
             permission_label,
             status,
             waiting_note: std::cell::RefCell::new(None),
+            chain_bar,
+            chain_label,
+            chain_buttons,
             background_status,
             busy_spinner,
             command_popover,
@@ -2124,6 +2160,46 @@ impl ChatView {
     /// What the composer is saying about a held message, for the self-test.
     pub fn waiting_note(&self) -> Option<String> {
         self.waiting_note.borrow().clone()
+    }
+
+    /// Show a running chain's state and the actions it offers.
+    ///
+    /// `None` hides the bar: a chat with no chain in it should look exactly
+    /// as it did before chains existed.
+    pub fn set_chain_bar(&self, status: Option<(&str, Vec<(String, String)>)>) {
+        while let Some(child) = self.chain_buttons.first_child() {
+            self.chain_buttons.remove(&child);
+        }
+        let Some((label, actions)) = status else {
+            self.chain_bar.set_visible(false);
+            return;
+        };
+        self.chain_label.set_text(label);
+        for (title, action) in actions {
+            let button = gtk::Button::builder()
+                .label(&title)
+                .action_name(&action)
+                .css_classes(["flat"])
+                .build();
+            self.chain_buttons.append(&button);
+        }
+        self.chain_bar.set_visible(true);
+    }
+
+    /// The chain bar's text and buttons, for the self-test.
+    pub fn chain_bar(&self) -> Option<(String, Vec<String>)> {
+        if !self.chain_bar.is_visible() {
+            return None;
+        }
+        let mut labels = Vec::new();
+        let mut child = self.chain_buttons.first_child();
+        while let Some(widget) = child {
+            if let Some(button) = widget.downcast_ref::<gtk::Button>() {
+                labels.push(button.label().map(|l| l.to_string()).unwrap_or_default());
+            }
+            child = widget.next_sibling();
+        }
+        Some((self.chain_label.text().to_string(), labels))
     }
 
     /// Say how many other chats in this project are still working.

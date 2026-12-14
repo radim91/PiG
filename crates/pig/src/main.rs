@@ -9,6 +9,7 @@ mod attachment;
 mod auto_archive;
 mod background_runs;
 mod branching;
+mod chain_run;
 mod chat_list;
 mod command_output;
 mod compaction;
@@ -127,6 +128,21 @@ struct Ui {
     stale_chats: Rc<RefCell<std::collections::HashSet<String>>>,
     /// Commands the user submitted that are still expecting their output.
     pending_commands: Rc<RefCell<command_output::PendingCommands>>,
+    /// Saved prompt chains. User data, like the project registry.
+    chains: Rc<RefCell<pi_client::chain::ChainLibrary>>,
+    /// The chain running in each project, at most one.
+    ///
+    /// Per project rather than per chat because a chain holds the chat it is
+    /// posting into, and the project is what owns the child that carries it.
+    chain_runs: Rc<RefCell<std::collections::HashMap<String, chain_run::ChainRun>>>,
+    /// Messages typed while a chain held the chat, sent once it is done.
+    ///
+    /// Held rather than refused: a chain owns the conversation while it runs,
+    /// and steering mid-chain would land between two steps of a recipe the
+    /// user wrote deliberately. Held rather than dropped for the ordinary
+    /// reason — a sentence that vanishes is indistinguishable from one that
+    /// was never sent.
+    chain_held: Rc<RefCell<std::collections::HashMap<String, Vec<String>>>>,
     /// Files and directories per project, for `@` completion.
     ///
     /// Cached because the scan would otherwise run on every keystroke. It is
@@ -171,6 +187,19 @@ struct BridgeState {
 }
 
 /// A message waiting for a local model server to become free.
+/// What the chain bar's buttons do.
+///
+/// Four separate outcomes rather than one control that changes meaning:
+/// continuing, re-running a step, giving up on a step and abandoning the
+/// chain are different decisions, and two of them lose work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainAction {
+    Continue,
+    Retry,
+    Skip,
+    Stop,
+}
+
 struct PendingSubmit {
     project_id: String,
     /// Which chat it was typed into, so it is not delivered into another one
@@ -603,6 +632,62 @@ impl Ui {
     }
 
     /// Edit the global defaults new chats start with.
+    /// The chain library, and everything it can start.
+    fn show_chains(&self) {
+        let chains: Vec<pi_client::chain::Chain> = self.chains.borrow().iter().cloned().collect();
+        let ui = self.clone();
+        ui::chain_dialog::present_library(
+            &self.window.window,
+            &chains,
+            move |action| match action {
+                ui::chain_dialog::LibraryAction::New => {
+                    ui.edit_chain(pi_client::chain::Chain::new(String::new()))
+                }
+                ui::chain_dialog::LibraryAction::Edit(id) => {
+                    let existing = ui.chains.borrow().get(&id).cloned();
+                    if let Some(chain) = existing {
+                        ui.edit_chain(chain);
+                    }
+                }
+                ui::chain_dialog::LibraryAction::Delete(id) => {
+                    if let Err(error) = ui.chains.borrow_mut().remove(&id) {
+                        tracing::error!(%error, "cannot remove chain");
+                    }
+                    ui.save_chains();
+                }
+                ui::chain_dialog::LibraryAction::Run(id) => {
+                    let Some(project_id) = ui.current.borrow().clone() else {
+                        ui.window.present(&Presentation::Toast {
+                            message: "Open a project first".into(),
+                        });
+                        return;
+                    };
+                    ui.start_chain(&project_id, &id);
+                }
+            },
+        );
+    }
+
+    /// Open the editor on one chain, saving it when the user saves.
+    fn edit_chain(&self, chain: pi_client::chain::Chain) {
+        // What pi will actually accept, so a step cannot be pointed at a
+        // model that does not resolve.
+        let models: Vec<String> = self
+            .picker
+            .borrow()
+            .models()
+            .iter()
+            .map(|m| format!("{}/{}", m.provider, m.id))
+            .collect();
+        let ui = self.clone();
+        ui::chain_dialog::present_editor(&self.window.window, &chain, &models, move |edited| {
+            ui.chains.borrow_mut().put(edited);
+            ui.save_chains();
+            // Back to the list, which is where the user was.
+            ui.show_chains();
+        });
+    }
+
     fn show_settings(&self) {
         use pi_client::project::policy::DefaultPolicy;
 
@@ -2176,6 +2261,350 @@ impl Ui {
             ));
         }
         true
+    }
+
+    // ---- prompt chains ----
+
+    /// Whether a chain currently owns this project's chat.
+    fn chain_is_active(&self, project_id: &str) -> bool {
+        self.chain_runs
+            .borrow()
+            .get(project_id)
+            .is_some_and(|run| run.is_active())
+    }
+
+    fn save_chains(&self) {
+        let path = self.paths.chains_file();
+        if let Err(error) = self.chains.borrow().save(&path) {
+            tracing::error!(%error, "cannot save the chain library");
+            self.window.present(&Presentation::Toast {
+                message: "Could not save the chain".into(),
+            });
+        }
+    }
+
+    /// Start a chain in the open chat of `project_id`.
+    ///
+    /// Into the chat that is open rather than a fresh one: a chain is a
+    /// recipe and the user chooses where its result goes, and silently
+    /// creating a chat would also end any run already in that project.
+    fn start_chain(&self, project_id: &str, chain_id: &str) {
+        let Some(chain) = self.chains.borrow().get(chain_id).cloned() else {
+            tracing::error!(chain_id, "no such chain");
+            return;
+        };
+
+        let problems = chain.problems();
+        if !problems.is_empty() {
+            self.window.present(&Presentation::Toast {
+                message: problems[0].to_string(),
+            });
+            return;
+        }
+
+        if self.open_session_id(project_id).is_none() {
+            self.window.present(&Presentation::Toast {
+                message: "Open a chat first \u{2014} a chain runs inside one".into(),
+            });
+            return;
+        }
+
+        if self.chain_is_active(project_id) {
+            self.window.present(&Presentation::Toast {
+                message: "A chain is already running in this project".into(),
+            });
+            return;
+        }
+
+        // Every model the chain names, checked before step 1. Discovering a
+        // missing one three steps in means the earlier steps have already
+        // been paid for.
+        let available: Vec<String> = self
+            .picker
+            .borrow()
+            .models()
+            .iter()
+            .map(|m| format!("{}/{}", m.provider, m.id))
+            .collect();
+        // An empty list means the model list has not arrived yet, which is
+        // not evidence that anything is missing.
+        if !available.is_empty() {
+            let missing = chain_run::unresolvable_models(&chain, &available);
+            if !missing.is_empty() {
+                self.window.present(&Presentation::Toast {
+                    message: chain_run::unresolvable_message(&missing),
+                });
+                return;
+            }
+        }
+
+        let session_id = self.open_session_id(project_id);
+        let mut run = chain_run::ChainRun::new(&chain, session_id);
+        let advance = run.start();
+        tracing::info!(
+            project_id,
+            chain_id,
+            steps = chain.steps.len(),
+            "chain started"
+        );
+        self.chain_runs
+            .borrow_mut()
+            .insert(project_id.to_string(), run);
+        self.apply_chain_advance(project_id, advance);
+    }
+
+    /// One of the chain bar's buttons.
+    fn chain_action(&self, action: ChainAction) {
+        let Some(project_id) = self.current.borrow().clone() else {
+            return;
+        };
+        if action == ChainAction::Stop {
+            if let Some(run) = self.chain_runs.borrow_mut().get_mut(&project_id) {
+                run.stop();
+            }
+            tracing::info!(project_id, "chain stopped by the user");
+            self.push_chain_note(&project_id, "Chain stopped");
+            self.chain_runs.borrow_mut().remove(&project_id);
+            self.refresh_chain_bar(&project_id);
+            // Whatever was typed while the chain held the chat is still owed
+            // a send: stopping the chain is not a reason to drop it.
+            self.release_chain_held(&project_id);
+            return;
+        }
+
+        let advance = self
+            .chain_runs
+            .borrow_mut()
+            .get_mut(&project_id)
+            .map(|run| match action {
+                ChainAction::Continue => run.resume(),
+                ChainAction::Retry => run.retry(),
+                ChainAction::Skip => run.skip(),
+                ChainAction::Stop => unreachable!("handled above"),
+            });
+        if let Some(advance) = advance {
+            self.apply_chain_advance(&project_id, advance);
+        }
+    }
+
+    /// Put the chain bar in step with the run, or hide it.
+    fn refresh_chain_bar(&self, project_id: &str) {
+        let Some(session) = self.sessions.get(project_id) else {
+            return;
+        };
+        // Only for the project on screen: the bar belongs to the chat being
+        // looked at, and another project's chain is not actionable here.
+        if !self.is_current(project_id) {
+            return;
+        }
+        let runs = self.chain_runs.borrow();
+        let Some(run) = runs.get(project_id) else {
+            session.view.set_chain_bar(None);
+            return;
+        };
+
+        let stop = ("Stop chain".to_string(), "app.chain-stop".to_string());
+        let (label, actions) = match run.status() {
+            chain_run::Status::Running => (run.progress_label(), vec![stop]),
+            chain_run::Status::Paused => (
+                format!("{} \u{2014} paused", run.progress_label()),
+                vec![
+                    ("Continue".to_string(), "app.chain-continue".to_string()),
+                    stop,
+                ],
+            ),
+            chain_run::Status::Failed { reason } => (
+                format!(
+                    "Chain stopped at step {}: {reason}",
+                    run.current_index() + 1
+                ),
+                vec![
+                    ("Retry step".to_string(), "app.chain-retry".to_string()),
+                    ("Skip step".to_string(), "app.chain-skip".to_string()),
+                    ("Abandon".to_string(), "app.chain-stop".to_string()),
+                ],
+            ),
+            chain_run::Status::Finished | chain_run::Status::Stopped => {
+                session.view.set_chain_bar(None);
+                return;
+            }
+        };
+        let actions: Vec<(String, String)> = actions;
+        session.view.set_chain_bar(Some((&label, actions)));
+    }
+
+    /// Act on what the state machine decided.
+    fn apply_chain_advance(&self, project_id: &str, advance: chain_run::Advance) {
+        match advance {
+            chain_run::Advance::Send(index) => self.send_chain_step(project_id, index),
+            chain_run::Advance::Pause(done) => {
+                let label = self
+                    .chain_runs
+                    .borrow()
+                    .get(project_id)
+                    .map(|r| r.chain_name.clone())
+                    .unwrap_or_default();
+                self.push_chain_note(
+                    project_id,
+                    &format!(
+                        "{label} \u{2014} step {} finished. Continue when you are ready.",
+                        done + 1
+                    ),
+                );
+                self.window.present(&Presentation::Toast {
+                    message: "Chain paused between steps".into(),
+                });
+                self.refresh_chain_bar(project_id);
+            }
+            chain_run::Advance::Finished => {
+                let label = self
+                    .chain_runs
+                    .borrow()
+                    .get(project_id)
+                    .map(|r| r.chain_name.clone())
+                    .unwrap_or_default();
+                if !label.is_empty() {
+                    self.push_chain_note(project_id, &format!("{label} \u{2014} chain finished"));
+                }
+                self.chain_runs.borrow_mut().remove(project_id);
+                self.refresh_chain_bar(project_id);
+                self.release_chain_held(project_id);
+            }
+            chain_run::Advance::Failed { step, reason } => {
+                self.push_chain_note(
+                    project_id,
+                    &format!("Chain stopped at step {}: {reason}", step + 1),
+                );
+                self.window.present(&Presentation::Toast {
+                    message: format!("Chain stopped at step {}", step + 1),
+                });
+                // Kept rather than dropped: the run holds the failed step so
+                // retry and skip have somewhere to start from.
+                self.refresh_chain_bar(project_id);
+            }
+        }
+    }
+
+    /// Send one step: its model first, then its prompt, in one sequence.
+    ///
+    /// One sequence rather than two sends, because `send_sequence` waits for
+    /// each response before the next. A prompt sent alongside `set_model`
+    /// would race it and could run on the previous model.
+    fn send_chain_step(&self, project_id: &str, index: usize) {
+        let Some((prompt, model, label, chat)) =
+            self.chain_runs.borrow().get(project_id).and_then(|r| {
+                r.step(index).map(|s| {
+                    (
+                        s.prompt.clone(),
+                        s.model.clone(),
+                        r.progress_label(),
+                        r.session_id.clone(),
+                    )
+                })
+            })
+        else {
+            tracing::error!(project_id, index, "chain step vanished");
+            return;
+        };
+
+        // The chat can be switched mid-chain. Sending the next step into
+        // whatever is on screen would put the middle of one recipe into
+        // another conversation, so the chain stops instead and says why.
+        let open = self.open_session_id(project_id);
+        if chat.is_some() && open != chat {
+            tracing::warn!(project_id, "chain's chat is no longer open; stopping");
+            let advance = self
+                .chain_runs
+                .borrow_mut()
+                .get_mut(project_id)
+                .map(|r| r.fail("the chat this chain was running in is no longer open"));
+            if let Some(advance) = advance {
+                self.apply_chain_advance(project_id, advance);
+            }
+            return;
+        }
+
+        let mut commands = Vec::new();
+        if let Some(qualified) = &model {
+            match qualified.split_once('/') {
+                Some((provider, model_id)) => {
+                    commands.push(ProjectCommand::SetModel {
+                        provider: provider.to_string(),
+                        model_id: model_id.to_string(),
+                    });
+                    commands.push(ProjectCommand::GetState);
+                    commands.push(ProjectCommand::GetAvailableThinkingLevels);
+                }
+                None => tracing::error!(qualified, "malformed model id in a chain step"),
+            }
+        }
+        commands.push(ProjectCommand::submit(prompt.clone(), false));
+
+        tracing::info!(project_id, index, ?model, "sending chain step");
+        if !self.host.borrow().send_sequence(project_id, commands) {
+            let advance = self
+                .chain_runs
+                .borrow_mut()
+                .get_mut(project_id)
+                .map(|r| r.fail("not connected to Pi"));
+            if let Some(advance) = advance {
+                self.apply_chain_advance(project_id, advance);
+            }
+            return;
+        }
+
+        if let Some(session) = self.sessions.get(project_id) {
+            // Echoed like any other user message: the step is what was sent,
+            // and a transcript that does not show it cannot be read back.
+            session.echo_user(prompt);
+            session.view.set_waiting_note(Some(&label));
+        }
+        self.refresh_chain_bar(project_id);
+    }
+
+    /// A chain's own commentary, as a system turn.
+    ///
+    /// A system turn because it is not part of the conversation with the
+    /// model: pi has no record of it, exactly like a local command's output.
+    fn push_chain_note(&self, project_id: &str, text: &str) {
+        if let Some(session) = self.sessions.get(project_id) {
+            let change = session
+                .conversation
+                .borrow_mut()
+                .push_command_output("Chain", text);
+            session.view.apply(&session.conversation.borrow(), &change);
+        }
+    }
+
+    /// Fold a settled run into the chain that is waiting for it.
+    fn chain_on_settled(&self, project_id: &str, aborted: bool) {
+        let advance = self
+            .chain_runs
+            .borrow_mut()
+            .get_mut(project_id)
+            .filter(|r| r.is_active())
+            .map(|r| r.on_settled(aborted));
+        if let Some(advance) = advance {
+            if let Some(session) = self.sessions.get(project_id) {
+                session.view.set_waiting_note(None);
+            }
+            self.apply_chain_advance(project_id, advance);
+        }
+    }
+
+    /// Send whatever the user typed while the chain held the chat.
+    fn release_chain_held(&self, project_id: &str) {
+        let held = self.chain_held.borrow_mut().remove(project_id);
+        let Some(messages) = held else { return };
+        for message in messages {
+            tracing::info!(project_id, "releasing a message held during a chain");
+            // Not echoed again: it was put into the transcript when it was
+            // held, so that it did not appear to have been swallowed.
+            // Echoing on release too would show the sentence twice, which the
+            // self-test caught — `["STEP-ONE", "TYPED", "STEP-TWO", "TYPED"]`.
+            let command = ProjectCommand::submit(message, false);
+            self.submit_or_queue(project_id, command);
+        }
     }
 
     /// Send the next held submission, if the local server is free now.
@@ -4077,6 +4506,25 @@ impl Ui {
             }
 
             // What Pi will do with this text decides how it must be sent, and
+            // A chain owns the conversation while it runs: steering into it
+            // would land a sentence between two steps of a recipe the user
+            // wrote deliberately. Held, not refused and not dropped, and the
+            // composer says so rather than appearing to have swallowed it.
+            if ui.chain_is_active(&id) {
+                ui.chain_held
+                    .borrow_mut()
+                    .entry(id.clone())
+                    .or_default()
+                    .push(text.clone());
+                session.echo_user(text);
+                session.view.restore_attachments(Vec::new());
+                ui.window.present(&Presentation::Toast {
+                    message: "A chain is running \u{2014} your message will be sent after it"
+                        .into(),
+                });
+                return;
+            }
+
             // whether it can be sent at all. Classified before the image
             // handling below because an extension command never reaches a
             // model, so model capabilities are irrelevant to it.
@@ -4513,6 +4961,19 @@ fn activate(
     let projects = build_project_entries(&registry, paths, &config.defaults.permission_policy);
     tracing::info!(projects = registry.len(), "loaded project registry");
 
+    // A library that cannot be read is reported and left alone: starting with
+    // an empty one would invite saving over whatever is there.
+    let chains = match pi_client::chain::ChainLibrary::load(&paths.chains_file()) {
+        Ok(chains) => {
+            tracing::info!(chains = chains.len(), "loaded chain library");
+            chains
+        }
+        Err(error) => {
+            tracing::error!(%error, "cannot read the chain library");
+            pi_client::chain::ChainLibrary::default()
+        }
+    };
+
     let sessions_root = pi_client::config::pi_sessions_dir().unwrap_or_else(|| {
         tracing::error!("cannot determine Pi's session directory");
         std::path::PathBuf::new()
@@ -4542,6 +5003,9 @@ fn activate(
         tree_before: Rc::new(RefCell::new(Default::default())),
         runtime: Rc::new(runtime.clone()),
         pending_commands: Rc::new(RefCell::new(Default::default())),
+        chains: Rc::new(RefCell::new(chains)),
+        chain_runs: Rc::new(RefCell::new(Default::default())),
+        chain_held: Rc::new(RefCell::new(Default::default())),
         background: Rc::new(RefCell::new(Default::default())),
         local_queue: Rc::new(RefCell::new(Default::default())),
         stale_chats: Rc::new(RefCell::new(Default::default())),
@@ -4953,6 +5417,33 @@ fn activate(
         move |_, _| ui.show_settings()
     ));
     app.add_action(&settings);
+
+    let chains = gtk::gio::SimpleAction::new("chains", None);
+    chains.connect_activate(glib::clone!(
+        #[strong]
+        ui,
+        move |_, _| ui.show_chains()
+    ));
+    app.add_action(&chains);
+
+    // What a paused or failed chain offers. Separate actions rather than one
+    // that changes meaning: continuing, re-running a step, giving up on a
+    // step and abandoning the chain are four different outcomes, and the
+    // destructive ones must not be reachable by muscle memory.
+    for (name, action) in [
+        ("chain-continue", ChainAction::Continue),
+        ("chain-retry", ChainAction::Retry),
+        ("chain-skip", ChainAction::Skip),
+        ("chain-stop", ChainAction::Stop),
+    ] {
+        let item = gtk::gio::SimpleAction::new(name, None);
+        item.connect_activate(glib::clone!(
+            #[strong]
+            ui,
+            move |_, _| ui.chain_action(action)
+        ));
+        app.add_action(&item);
+    }
 
     let about = gtk::gio::SimpleAction::new("about", None);
     about.connect_activate(glib::clone!(
@@ -7639,6 +8130,111 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
         // leave it when the call ends. Driven from the events directly: a
         // real download would need a network and a model willing to start
         // one, and neither says anything about the widget.
+        // A chain must actually run its steps in order against a real child,
+        // in one chat, and hold anything typed while it does. None of that is
+        // visible to the state machine's own tests, which never send
+        // anything.
+        if std::env::var_os("PIG_SELFTEST_CHAIN").is_some() {
+            use pi_client::chain::{Chain, RunMode, Step};
+
+            let chain = Chain {
+                id: "01SELFTESTCHAIN".into(),
+                name: "Self-test chain".into(),
+                run_mode: RunMode::Automatic,
+                steps: vec![
+                    Step {
+                        prompt: "CHAIN-STEP-ONE".into(),
+                        model: None,
+                    },
+                    Step {
+                        prompt: "CHAIN-STEP-TWO".into(),
+                        model: None,
+                    },
+                ],
+            };
+            ui.chains.borrow_mut().put(chain.clone());
+            ui.save_chains();
+            eprintln!(
+                "SELFTEST: chain saved={} runnable={}",
+                ui.chains.borrow().len(),
+                chain.is_runnable()
+            );
+
+            // It must survive the file, not merely the process.
+            match pi_client::chain::ChainLibrary::load(&ui.paths.chains_file()) {
+                Ok(library) => eprintln!(
+                    "SELFTEST: chain reloaded={} steps={:?}",
+                    library.len(),
+                    library
+                        .get("01SELFTESTCHAIN")
+                        .map(|c| c.steps.len())
+                        .unwrap_or(0)
+                ),
+                Err(error) => eprintln!("SELFTEST: chain reload failed: {error}"),
+            }
+
+            let session = ui.sessions.get_or_create(&project.id);
+            let before = session.conversation.borrow().turns().len();
+            ui.start_chain(&project.id, "01SELFTESTCHAIN");
+            eprintln!(
+                "SELFTEST: chain started active={} step={:?}",
+                ui.chain_is_active(&project.id),
+                ui.chain_runs
+                    .borrow()
+                    .get(&project.id)
+                    .map(|r| r.current_index())
+            );
+            // A running chain must be stoppable from the chat it is in.
+            eprintln!("SELFTEST: chain bar={:?}", session.view.chain_bar());
+
+            // Typed while the chain holds the chat: held, never dropped.
+            // Before any tick, so the hold is tested rather than raced — the
+            // stand-in agent answers fast enough that a few ticks finish the
+            // whole chain.
+            session.view.set_input("TYPED-DURING-CHAIN");
+            session.view.emit_submit();
+            eprintln!(
+                "SELFTEST: chain held={}",
+                ui.chain_held
+                    .borrow()
+                    .get(&project.id)
+                    .map(Vec::len)
+                    .unwrap_or(0)
+            );
+
+            // Both steps, then the held message, against the real child.
+            let mut settled = false;
+            for _ in 0..3000 {
+                tick().await;
+                if !ui.chain_is_active(&project.id) {
+                    settled = true;
+                    break;
+                }
+            }
+            for _ in 0..50 {
+                tick().await;
+            }
+
+            let conversation = session.conversation.borrow();
+            let text: Vec<String> = conversation
+                .turns()
+                .iter()
+                .skip(before)
+                .filter(|t| t.role == conversation::Role::User)
+                .map(|t| t.text())
+                .collect();
+            eprintln!("SELFTEST: chain finished={settled} user_turns={text:?}");
+            eprintln!(
+                "SELFTEST: chain released={}",
+                ui.chain_held.borrow().get(&project.id).is_none()
+            );
+            // The bar belongs to a running chain and must go with it.
+            eprintln!("SELFTEST: chain bar after={:?}", session.view.chain_bar());
+
+            app.quit();
+            return;
+        }
+
         if std::env::var_os("PIG_SELFTEST_DOWNLOAD_PROGRESS").is_some() {
             use pi_client::rpc::Event;
 
@@ -8409,6 +9005,14 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
             // `agent_end` is not idle; only `agent_settled` is.
             if event.is_settled() {
                 ui.state.borrow_mut().set_running(&project_id, false);
+                // A chain's step ends when its run settles. Before the rest,
+                // so the next step is on its way while the bookkeeping below
+                // happens.
+                let aborted = matches!(
+                    &*event,
+                    pi_client::rpc::Event::AgentSettled { aborted: true }
+                );
+                ui.chain_on_settled(&project_id, aborted);
                 // The local server's slot is free now, if it was this run
                 // holding it.
                 ui.flush_local_queue();

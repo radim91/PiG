@@ -365,6 +365,9 @@ with the Pi terminal, so it is edited surgically and never rewritten wholesale.
   level, permission policy) that project entries inherit unless overridden.
 - `$XDG_DATA_HOME/pig/projects.toml` — project registry (path, display name, icon,
   per-project overrides of model / thinking level / permission policy).
+- `$XDG_DATA_HOME/pig/chains.toml` — saved prompt chains (see Features → Prompt
+  chains). User-global like the registry: a chain is a recipe, not a property of
+  one repository.
 - `$XDG_STATE_HOME/pig/` — logs (`pig.log`) and `state.toml` (volatile UI state: window
   geometry, per-project last-opened chat, scroll position — things that change far more
   often than settings and aren't "configuration").
@@ -1103,6 +1106,81 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   than `git2`/`gix`: credentials, SSH agent, signing keys, hooks and `includeIf` are
   things real git already honours. `GIT_TERMINAL_PROMPT=0`, since a prompt from a GUI
   child hangs with nobody to answer it. 4ms on this repository.
+
+- **Prompt chains**: a prepared sequence of prompts that run one after another in
+  **one chat**, each step optionally on its own model (`pi-client`'s `chain/`,
+  `chain_run.rs`, `ui/chain_dialog.rs`, the primary menu). Written while idle, run
+  later — research on a cheap local model, design on a strong one, and so on.
+
+  **Measured against pi 1.9.1 before any of it was built:** a `set_model` between
+  two prompts of one session switches the model and the conversation carries
+  across it. Step 2 on `anthropic/claude-haiku-4-5` recalled a code word given to
+  step 1 on a local `llamacpp-qwen4-35b`, the switch took no retry and no
+  compaction, and `get_available_thinking_levels` sequenced after it returned the
+  *new* model's levels. That is the whole mechanism; the rest is bookkeeping.
+
+  **One session, linear only.** Steps share the conversation, which is what lets
+  step 2 say "based on step 1" with no plumbing and no `{{prev}}` substitution. No
+  DAG, no branching, no parallel steps, no loops — each of those is a different
+  feature wearing this one's clothes.
+
+  A step's model is **optional**: "carry on with whatever this chat is using" is a
+  real intention, and requiring one would break every chain the moment it ran on a
+  machine with different providers. A model the chain already names is offered by
+  the editor even when it is missing here, or opening the editor on the wrong
+  machine would silently rewrite the step.
+
+  **Models are checked before step 1**, not when the step is reached: pi answers a
+  missing model by exiting at startup, so discovering it three steps in means the
+  earlier steps have already been paid for. The message names the *step*, since
+  one model can appear in several. An empty model list is not evidence that
+  anything is missing — it means the list has not arrived yet — so it checks
+  nothing rather than refusing to start.
+
+  **A step is one `send_sequence`**, model first and prompt last. `send_sequence`
+  waits for each response before sending the next, so this is what guarantees the
+  prompt runs on the model the step asked for; sending the two separately would
+  race and could run the step on the previous model.
+
+  **Failure stops the chain and says where.** An abort is a failure, not a reason
+  to move on: the answer was never finished, so the next step would build on
+  nothing. The bar then offers Retry step, Skip step and Abandon — four separate
+  outcomes rather than one control that changes meaning, since two of them lose
+  work. Skipping is offered but never automatic: a chain whose step 2 was skipped
+  produces a step 3 built on an answer that does not exist.
+
+  **A chain owns the chat while it runs**, including while paused in review mode —
+  the next step is going into this conversation. Anything typed meanwhile is
+  **held and sent afterwards**, echoed into the transcript immediately so it does
+  not appear to have been swallowed, and *not* echoed again on release. The
+  self-test caught exactly that duplicate: `["STEP-ONE", "TYPED", "STEP-TWO",
+  "TYPED"]`. Stopping the chain still releases what was held — stopping a chain is
+  not a reason to drop the user's own sentence.
+
+  **The chain's chat is checked before every step.** A chat can be switched
+  mid-chain, and sending step 3 into whatever happens to be on screen would put
+  the middle of one recipe into another conversation, so the chain stops and says
+  so instead.
+
+  The controls live in a bar above the composer, shown only while a chain is
+  running: not in the transcript, where they would scroll out of reach just as the
+  chain needs an answer, and not in the menu, where a paused chain would be
+  waiting on something the user cannot see.
+
+  **No new chat type**, deliberately. A chain is a *recipe*; the session is the
+  result. Drafts, archiving, search and scroll position all key on chats, so a
+  second kind would double that state space to gain nothing the library view does
+  not already give.
+
+  Stored in `$XDG_DATA_HOME/pig/chains.toml`, user-global like the project
+  registry and never inside a project. Entries carry a ULID independent of the
+  name, so renaming orphans nothing.
+
+  Accepted limits: context grows with every step, so a step whose model has a
+  smaller window than the accumulated conversation is the real failure case rather
+  than the switch (gemma 32K, qwen 98K, haiku 200K on this machine); cost is
+  unbounded by design, since the user chooses the models; and a chain is only as
+  good as its prompts, which PiG cannot judge and must not try to.
 
 - **Token usage statistics**: per chat and per project, from `get_session_stats` and message usage.
 - **Usage statistics**: aggregated across every session on disk, from the primary menu

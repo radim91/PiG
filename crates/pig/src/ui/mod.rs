@@ -7,6 +7,7 @@ pub mod about_dialog;
 pub mod archive_dialog;
 pub mod bridge_dialog;
 pub mod bridge_panel;
+pub mod chain_dialog;
 pub mod chat_view;
 pub mod find_dialog;
 pub mod fork_dialog;

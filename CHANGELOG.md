@@ -5,6 +5,22 @@ each decision lives in `AGENTS.md` and in the commit that made it.
 
 ## Unreleased
 
+### Prompt chains
+
+- A chain is a prepared sequence of prompts that run one after another in
+  one chat, each step optionally on its own model — research on a cheap
+  local model, design on a strong one. Written from the primary menu's
+  **Prompt Chains…**, saved in `chains.toml`, run into the open chat.
+- Steps share the conversation, so a step can refer to what the step
+  before it produced. Linear only: no branching, no parallel steps.
+- A step may leave the model alone, so a chain still runs on a machine
+  with different providers. Models are checked before the first step, and
+  a missing one names the step rather than only the model.
+- A failed or aborted step stops the chain and offers Retry, Skip or
+  Abandon. Review mode pauses after every step instead of running on.
+- Anything typed while a chain is running is held and sent once it
+  finishes, rather than landing between two steps.
+
 ### Chat
 
 - A download running inside a tool call now shows a progress bar on its

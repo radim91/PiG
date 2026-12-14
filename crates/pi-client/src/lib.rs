@@ -14,6 +14,7 @@
 //! - [`config`] — XDG paths, `config.toml`, `state.toml`
 
 pub mod bridge;
+pub mod chain;
 pub mod config;
 pub mod git;
 pub mod project;

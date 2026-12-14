@@ -97,6 +97,11 @@ impl Paths {
         self.data_dir.join("projects.toml")
     }
 
+    /// Prompt chains. User data like the registry, never inside a project.
+    pub fn chains_file(&self) -> PathBuf {
+        self.data_dir.join("chains.toml")
+    }
+
     pub fn state_file(&self) -> PathBuf {
         self.state_dir.join("state.toml")
     }
