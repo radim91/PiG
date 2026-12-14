@@ -444,6 +444,51 @@ Leaving one — selecting another project, starting a new chat, closing the last
 — left the previous chat's name in the header, naming something that was not on
 screen and was in another project.
 
+### The primary menu is grouped by scope
+
+It was fifteen flat items with no separators, mixing three scopes: actions on
+the open chat, on the project, and on the application. In the GNOME pattern the
+primary menu is app-level and actions on a document belong to the document, so
+sorting the list alone would have left that wrong. Three moves, not one:
+
+- **Chat actions moved to the chat row's own `⋮` menu** (`chat_row_menu`).
+  Rename and Archive were suffix buttons there already; Fork, Duplicate and
+  Export were in the primary menu and acted on whichever chat happened to be
+  open. All five act on *a chat*, so they belong to the chat's row — and five
+  icons per row would be unreadable, hence one menu. Archive is in a section of
+  its own: it is the one that removes the row.
+
+  **Fork, Duplicate and Export are offered only on the open chat's row.** All
+  three act on the child's *active* session, so on another row they would
+  silently operate on the wrong conversation. Opening that row's chat first and
+  then acting is the obvious alternative and is rejected: switching a chat ends
+  any run in progress, which is far too much to do behind a menu item.
+
+- **Compaction moved beside the context figure** in the details panel's Usage
+  section. The action follows the number: compaction is what one does *because*
+  the context is full, and the panel is where that is learned. It used to be in
+  the menu, several clicks from the percentage that prompts it.
+
+- **What remains is four sections**: do something now (New Chat), look across
+  everything (Find in All Chats, Prompt Chains, Usage Statistics), configure
+  (Project Rules, Model Providers, MCP Servers, Settings), and about the
+  application (Keyboard Shortcuts, About, Quit).
+
+  **Keyboard Shortcuts was added.** The window existed and was bound to
+  `Ctrl+?`, but nothing in the UI revealed it, and a help panel nobody can find
+  is close to not having one.
+
+**Submenus were rejected.** A "Configure ▸" item would hide exactly the four
+entries a new user most needs to find, to save four lines, and a submenu in a
+primary menu is harder to aim at.
+
+The self-test walks the menu model and checks every action it names against the
+live action set (`menu_action_names`), and checks the panel's buttons the same
+way (`details_action_names`). Activating an unregistered action does nothing and
+reports nothing, so a menu entry pointing at a typo is a dead item that looks
+exactly like a working one — and regrouping a menu is precisely when that
+happens.
+
 ### Details panel
 
 Ordered Usage, MCP, View, bridge, Git. Usage is what gets read in passing while

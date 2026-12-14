@@ -21,6 +21,18 @@ each decision lives in `AGENTS.md` and in the commit that made it.
 - Anything typed while a chain is running is held and sent once it
   finishes, rather than landing between two steps.
 
+### Menus
+
+- The primary menu is grouped into four sections instead of fifteen flat
+  items: start something, look across everything, configure, about.
+- Chat actions moved to a `⋮` menu on the chat's own row — Rename, Fork,
+  Duplicate, Export and Archive, where the chat is rather than acting on
+  whichever one happened to be open.
+- Compacting the context moved next to the context figure in the details
+  panel, which is where you find out that it is full.
+- **Keyboard Shortcuts** is now in the menu. The window already existed on
+  `Ctrl+?`, but nothing revealed it.
+
 ### Chat
 
 - A download running inside a tool call now shows a progress bar on its

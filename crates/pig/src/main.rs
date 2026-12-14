@@ -2117,9 +2117,14 @@ impl Ui {
                 let rename_id = project.id.clone();
                 let background = self.background.borrow();
                 let running = background.in_project(&project.id);
+                // Which chat the child is on decides what its row can
+                // offer: fork, duplicate and export act on the active
+                // session, so they are shown only there.
+                let open = self.open_session_id(&project.id);
                 self.window.populate_chats(
                     &list.entries,
                     &running,
+                    open.as_deref(),
                     move |index| {
                         let Some(entry) = archive_ui.chats.borrow().entries.get(index).cloned()
                         else {
@@ -7119,6 +7124,29 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 }
 
                 {
+                    // Every action the menus name must exist. Activating an
+                    // unregistered name does nothing at all and reports
+                    // nothing, so a menu entry that points at a typo is a
+                    // dead item that looks exactly like a working one — and
+                    // regrouping the menu is precisely when that happens.
+                    let menu_actions = ui.window.menu_action_names();
+                    let missing: Vec<&String> = menu_actions
+                        .iter()
+                        .filter(|a| {
+                            // Row-scoped actions live on the chat row's own
+                            // group, not on the application.
+                            a.strip_prefix("app.")
+                                .is_some_and(|name| !app.list_actions().iter().any(|x| x == name))
+                        })
+                        .collect();
+                    eprintln!(
+                        "SELFTEST: menu items={} sections={} missing={missing:?}",
+                        menu_actions.len(),
+                        ui.window.menu_section_count(),
+                    );
+                }
+
+                {
                     // Filtering hides rows rather than removing them, so row
                     // indices still map back to their project.
                     let before = ui.window.visible_project_rows();
@@ -7851,6 +7879,13 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
             // top pushed the statistics off the first screenful.
             let sections = ui.window.details_section_titles();
             let position = |name: &str| sections.iter().position(|s| s == name);
+            // Compaction moved out of the primary menu to sit beside the
+            // context figure that prompts it, so the panel is where it has
+            // to be reachable now.
+            eprintln!(
+                "SELFTEST: compact controls in panel = {:?}",
+                ui.window.details_action_names()
+            );
             eprintln!(
                 "SELFTEST: details revealed={} width={} window={} bounds={:?} inside_window={} sections={sections:?} usage_first={} git_last={}",
                 ui.window.details_button.is_active(),

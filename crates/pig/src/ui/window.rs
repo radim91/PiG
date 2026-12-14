@@ -37,6 +37,8 @@ pub struct MainWindow {
     /// business knowing about the toggle, so it is not a parameter.
     /// How many toasts have been shown, for the self-test.
     toast_count: std::cell::Cell<u32>,
+    /// The primary menu's model, for the self-test.
+    primary_menu: gtk::gio::Menu,
     /// Handler for the reasoning switch in the details panel.
     #[allow(clippy::type_complexity)]
     on_thinking_toggled: std::rc::Rc<std::cell::RefCell<Option<std::rc::Rc<dyn Fn(bool)>>>>,
@@ -240,22 +242,47 @@ impl MainWindow {
             .build();
 
         // Primary menu: app-level actions that do not belong on the composer.
+        //
+        // Grouped by **scope**, in sections rather than submenus. The list
+        // was fifteen flat items mixing three scopes — actions on the open
+        // chat, on the project, and on the application — and in the GNOME
+        // pattern the primary menu is app-level, with actions on a document
+        // belonging to the document. So the chat's own actions moved to the
+        // chat row's menu and compaction moved beside the context figure it
+        // responds to, leaving the scopes here consistent.
+        //
+        // Submenus were rejected: they would hide exactly the four items a
+        // new user most needs to find, to save four lines.
         let menu = gtk::gio::Menu::new();
-        menu.append(Some("New Chat"), Some("app.new-chat"));
-        menu.append(Some("Fork Chat…"), Some("app.fork-chat"));
-        menu.append(Some("Duplicate Chat"), Some("app.clone-chat"));
-        menu.append(Some("Compact Context"), Some("app.compact"));
-        menu.append(Some("Compact Automatically"), Some("app.auto-compaction"));
-        menu.append(Some("Export Chat…"), Some("app.export-chat"));
-        menu.append(Some("MCP Servers…"), Some("app.mcp-servers"));
-        menu.append(Some("Model Providers…"), Some("app.model-providers"));
-        menu.append(Some("Usage Statistics…"), Some("app.statistics"));
-        menu.append(Some("Find in All Chats…"), Some("app.find-all"));
-        menu.append(Some("Prompt Chains…"), Some("app.chains"));
-        menu.append(Some("Project Rules…"), Some("app.project-rules"));
-        menu.append(Some("Settings…"), Some("app.settings"));
-        menu.append(Some("About PiG"), Some("app.about"));
-        menu.append(Some("Quit"), Some("app.quit"));
+
+        // Do something now.
+        let section = gtk::gio::Menu::new();
+        section.append(Some("New Chat"), Some("app.new-chat"));
+        menu.append_section(None, &section);
+
+        // Look across everything, rather than at this chat.
+        let section = gtk::gio::Menu::new();
+        section.append(Some("Find in All Chats…"), Some("app.find-all"));
+        section.append(Some("Prompt Chains…"), Some("app.chains"));
+        section.append(Some("Usage Statistics…"), Some("app.statistics"));
+        menu.append_section(None, &section);
+
+        // Configure.
+        let section = gtk::gio::Menu::new();
+        section.append(Some("Project Rules…"), Some("app.project-rules"));
+        section.append(Some("Model Providers…"), Some("app.model-providers"));
+        section.append(Some("MCP Servers…"), Some("app.mcp-servers"));
+        section.append(Some("Settings…"), Some("app.settings"));
+        menu.append_section(None, &section);
+
+        // About the application. The shortcuts window existed and was bound
+        // to Ctrl+?, but nothing in the UI revealed it — a help panel nobody
+        // can find is close to not having one.
+        let section = gtk::gio::Menu::new();
+        section.append(Some("Keyboard Shortcuts"), Some("app.shortcuts"));
+        section.append(Some("About PiG"), Some("app.about"));
+        section.append(Some("Quit"), Some("app.quit"));
+        menu.append_section(None, &section);
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .tooltip_text("Main Menu")
@@ -362,6 +389,7 @@ impl MainWindow {
             content_title,
             details_content,
             toast_count: std::cell::Cell::new(0),
+            primary_menu: menu,
             on_thinking_toggled: std::rc::Rc::new(std::cell::RefCell::new(None)),
             on_mcp_toggled: std::rc::Rc::new(std::cell::RefCell::new(None)),
             details_button,
@@ -389,6 +417,29 @@ impl MainWindow {
     }
 
     /// Section headings currently in the details panel, for the self-test.
+    /// Every action the details panel's buttons name, for the self-test.
+    ///
+    /// Compaction moved here from the primary menu, and a button whose
+    /// action does not exist looks identical to one that works.
+    pub fn details_action_names(&self) -> Vec<String> {
+        fn walk(w: &gtk::Widget, out: &mut Vec<String>) {
+            if let Some(name) = w
+                .downcast_ref::<gtk::Button>()
+                .and_then(|b| b.action_name())
+            {
+                out.push(name.to_string());
+            }
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                walk(&child, out);
+                c = child.next_sibling();
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.details_content.clone().upcast_ref(), &mut out);
+        out
+    }
+
     pub fn details_section_titles(&self) -> Vec<String> {
         fn walk(w: &gtk::Widget, out: &mut Vec<String>) {
             if w.is::<gtk::Popover>() {
@@ -487,6 +538,35 @@ impl MainWindow {
                                 .build(),
                         );
                     }
+
+                    // The action follows the number. Compaction is what one
+                    // does *because* the context is full, and this is where
+                    // that is learned — it used to be in the primary menu,
+                    // several clicks away from the percentage that prompts it.
+                    let controls = gtk::Box::builder()
+                        .orientation(gtk::Orientation::Horizontal)
+                        .spacing(6)
+                        .margin_top(6)
+                        .build();
+                    controls.append(
+                        &gtk::Button::builder()
+                            .label("Compact now")
+                            .action_name("app.compact")
+                            .css_classes(["flat"])
+                            .build(),
+                    );
+                    controls.append(
+                        &gtk::ToggleButton::builder()
+                            .label("Compact automatically")
+                            .action_name("app.auto-compaction")
+                            .tooltip_text(
+                                "Let Pi compact this chat on its own when the context fills",
+                            )
+                            .css_classes(["flat"])
+                            .build(),
+                    );
+                    body.append(&controls);
+
                     body.upcast()
                 }));
             }
@@ -886,10 +966,14 @@ impl MainWindow {
     /// Replace the chat list rows.
     ///
     /// `on_archive` and `on_rename` receive the row index of the chat acted on.
+    /// `open` is the session id of the chat the project's child is currently
+    /// on, which decides whether the row offers the actions that only work
+    /// there — see `chat_row_menu`.
     pub fn populate_chats<A, R>(
         &self,
         entries: &[crate::chat_list::ChatEntry],
         running: &[&str],
+        open: Option<&str>,
         on_archive: A,
         on_rename: R,
     ) where
@@ -914,32 +998,41 @@ impl MainWindow {
                 row.add_prefix(&spinner);
             }
 
-            // Archive, not delete: Pi exposes no delete command and PiG must
-            // never write to the session store. `view-conceal-symbolic` is in
-            // Adwaita (unlike `archive-symbolic`, which only ships in some
-            // third-party themes) and says "hide" rather than "destroy".
-            let archive = gtk::Button::builder()
-                .icon_name("view-conceal-symbolic")
-                .tooltip_text("Archive chat")
-                .valign(gtk::Align::Center)
-                .css_classes(["flat", "circular"])
-                .build();
-            let handler = on_archive.clone();
-            archive.connect_clicked(move |_| handler(index));
+            // One menu rather than a row of icons. Rename and Archive were
+            // suffix buttons; fork, duplicate and export were in the primary
+            // menu and acted on whichever chat happened to be open. Both are
+            // actions on *a chat*, so they belong to the chat's own row — and
+            // five icons per row would be unreadable.
+            //
+            // Per-row actions cannot be application actions, since each needs
+            // its own index, so the row carries an action group of its own.
+            let actions = gtk::gio::SimpleActionGroup::new();
 
             // A chat with no explicit name is titled by its first message,
             // which goes stale as the conversation moves on.
-            let rename = gtk::Button::builder()
-                .icon_name("document-edit-symbolic")
-                .tooltip_text("Rename chat")
+            let rename = gtk::gio::SimpleAction::new("rename", None);
+            let handler = on_rename.clone();
+            rename.connect_activate(move |_, _| handler(index));
+            actions.add_action(&rename);
+
+            // Archive, not delete: Pi exposes no delete command and PiG must
+            // never write to the session store.
+            let archive = gtk::gio::SimpleAction::new("archive", None);
+            let handler = on_archive.clone();
+            archive.connect_activate(move |_, _| handler(index));
+            actions.add_action(&archive);
+
+            row.insert_action_group("chat", Some(&actions));
+
+            let is_open = open.is_some_and(|id| id == entry.session_id);
+            let menu_button = gtk::MenuButton::builder()
+                .icon_name("view-more-symbolic")
+                .tooltip_text("Chat actions")
                 .valign(gtk::Align::Center)
                 .css_classes(["flat", "circular"])
+                .menu_model(&chat_row_menu(is_open))
                 .build();
-            let handler = on_rename.clone();
-            rename.connect_clicked(move |_| handler(index));
-
-            row.add_suffix(&rename);
-            row.add_suffix(&archive);
+            row.add_suffix(&menu_button);
 
             self.chat_list.append(&row);
         }
@@ -1312,6 +1405,69 @@ pub fn install_accent_styles(display: &gtk::gdk::Display) {
 }
 
 /// A sidebar row for one chat (session) inside a project.
+impl MainWindow {
+    /// Every action the primary menu names, for the self-test.
+    pub fn menu_action_names(&self) -> Vec<String> {
+        fn walk(model: &gtk::gio::MenuModel, out: &mut Vec<String>) {
+            use gtk::prelude::*;
+            for index in 0..model.n_items() {
+                if let Some(action) = model
+                    .item_attribute_value(index, "action", None)
+                    .and_then(|v| v.str().map(str::to_string))
+                {
+                    out.push(action);
+                }
+                // Sections and submenus both hold items of their own, and a
+                // dead entry inside one is no less dead.
+                for link in [gtk::gio::MENU_LINK_SECTION, gtk::gio::MENU_LINK_SUBMENU] {
+                    if let Some(child) = model.item_link(index, link) {
+                        walk(&child, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self.primary_menu.upcast_ref(), &mut out);
+        out
+    }
+
+    /// How many sections the primary menu is divided into, for the self-test.
+    pub fn menu_section_count(&self) -> i32 {
+        use gtk::prelude::*;
+        self.primary_menu.n_items()
+    }
+}
+
+/// The menu on a chat row.
+///
+/// Rename and Archive work on any chat, because they are PiG's own
+/// bookkeeping. Fork, Duplicate and Export are **only** offered on the chat
+/// the project's child is currently on: all three act on the child's active
+/// session, so on another row they would silently operate on the wrong
+/// conversation. Opening the row's chat first and then acting would be the
+/// alternative, and it is rejected — switching a chat ends any run in
+/// progress, which is far too much to do behind a menu item.
+///
+/// Archive sits in its own section: it is the one that removes the row.
+fn chat_row_menu(is_open: bool) -> gtk::gio::Menu {
+    let menu = gtk::gio::Menu::new();
+
+    let section = gtk::gio::Menu::new();
+    section.append(Some("Rename\u{2026}"), Some("chat.rename"));
+    if is_open {
+        section.append(Some("Fork\u{2026}"), Some("app.fork-chat"));
+        section.append(Some("Duplicate"), Some("app.clone-chat"));
+        section.append(Some("Export\u{2026}"), Some("app.export-chat"));
+    }
+    menu.append_section(None, &section);
+
+    let section = gtk::gio::Menu::new();
+    section.append(Some("Archive"), Some("chat.archive"));
+    menu.append_section(None, &section);
+
+    menu
+}
+
 pub fn chat_row(title: &str, subtitle: &str) -> adw::ActionRow {
     adw::ActionRow::builder()
         .title(glib::markup_escape_text(title))
