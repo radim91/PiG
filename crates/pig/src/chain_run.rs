@@ -12,6 +12,73 @@
 
 use pi_client::chain::{Chain, RunMode, Step};
 
+/// How much of a model's context window a chain may fill before PiG stops.
+///
+/// Not 100%, because the figure being compared is **tokenizer-specific**: it
+/// was counted by the model that just ran, and the next model counts the same
+/// text differently. The margin is for that error, not for politeness.
+const SAFE_FRACTION: f64 = 0.85;
+
+/// Whether the conversation fits the model a step asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fit {
+    /// It fits, or there is no evidence that it does not.
+    Fits,
+    /// The conversation is too large for this step's model.
+    Overflows { tokens: u64, window: u64 },
+}
+
+/// Decide whether a step's model can hold the conversation.
+///
+/// **Measured against pi 1.9.1** — this is why the check exists. Switching to
+/// a model whose window is smaller than the conversation is accepted in full:
+/// `set_model` answers `success: true`, the following `prompt` answers
+/// `success: true`, and the run reaches `agent_settled { aborted: false }`.
+/// But `message_end` carries `stopReason: length` with **empty text**. Pi does
+/// not compact, does not error and does not warn — `get_session_stats` simply
+/// starts reporting `percent: 130.76`.
+///
+/// So a chain would record the step as having succeeded while producing
+/// nothing, and the next step would build on an answer that does not exist.
+/// Verified against a control on the same model with a small conversation,
+/// which answered normally, so the window is the cause rather than the model.
+///
+/// Unknown numbers mean `Fits`: a missing figure is not evidence of overflow,
+/// and refusing to run on absent data would block every chain whose statistics
+/// have not arrived yet.
+pub fn fits(tokens: Option<u64>, window: Option<u64>) -> Fit {
+    let (Some(tokens), Some(window)) = (tokens, window) else {
+        return Fit::Fits;
+    };
+    if window == 0 {
+        return Fit::Fits;
+    }
+    if (tokens as f64) > (window as f64) * SAFE_FRACTION {
+        Fit::Overflows { tokens, window }
+    } else {
+        Fit::Fits
+    }
+}
+
+/// Round a token count the way a reader thinks of a context window.
+fn thousands(tokens: u64) -> String {
+    if tokens >= 1000 {
+        format!("{}K", (tokens as f64 / 1000.0).round() as u64)
+    } else {
+        tokens.to_string()
+    }
+}
+
+/// Why a step was held back, in the numbers the user needs to judge it.
+pub fn overflow_message(step: usize, model: &str, tokens: u64, window: u64) -> String {
+    format!(
+        "Step {} needs {model} ({}), but the conversation is {}",
+        step + 1,
+        thousands(window),
+        thousands(tokens)
+    )
+}
+
 /// What the runner should do next.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Advance {
@@ -24,6 +91,9 @@ pub enum Advance {
     Finished,
     /// Stop here. The step is 0-based; the reason is shown to the user.
     Failed { step: usize, reason: String },
+    /// The step's model cannot hold the conversation. Held, not failed: the
+    /// user can still send it, compact first, or stop.
+    Blocked { step: usize, reason: String },
 }
 
 /// Where a run has got to.
@@ -38,6 +108,10 @@ pub enum Status {
     Failed {
         reason: String,
     },
+    /// Held before a step whose model cannot hold the conversation.
+    Blocked {
+        reason: String,
+    },
     /// The user stopped it.
     Stopped,
 }
@@ -49,7 +123,10 @@ impl Status {
     /// conversation, and anything sent meanwhile would land between two steps
     /// of someone else's recipe.
     pub fn is_active(&self) -> bool {
-        matches!(self, Status::Running | Status::Paused)
+        matches!(
+            self,
+            Status::Running | Status::Paused | Status::Blocked { .. }
+        )
     }
 }
 
@@ -191,6 +268,27 @@ impl ChainRun {
 
     /// Retry the step that failed, from wherever it stopped.
     pub fn retry(&mut self) -> Advance {
+        self.status = Status::Running;
+        Advance::Send(self.current)
+    }
+
+    /// Hold the step because its model cannot hold the conversation.
+    pub fn block(&mut self, reason: impl Into<String>) -> Advance {
+        let reason = reason.into();
+        self.status = Status::Blocked {
+            reason: reason.clone(),
+        };
+        Advance::Blocked {
+            step: self.current,
+            reason,
+        }
+    }
+
+    /// Send the held step anyway, at the user's word.
+    ///
+    /// Re-sent unchecked: the user has seen both numbers and said to go on,
+    /// and asking the same question again would be a loop.
+    pub fn force(&mut self) -> Advance {
         self.status = Status::Running;
         Advance::Send(self.current)
     }
@@ -403,6 +501,82 @@ mod tests {
         assert_eq!(r.progress_label(), "Build a game \u{2014} step 1 of 2");
         r.on_settled(false);
         assert_eq!(r.progress_label(), "Build a game \u{2014} step 2 of 2");
+    }
+
+    /// The case the probe found: 21,424 tokens against a 16,384 window. Pi
+    /// accepts all of it and answers with an empty message, so PiG has to be
+    /// the one that notices.
+    #[test]
+    fn the_measured_overflow_is_caught() {
+        assert_eq!(
+            fits(Some(21_424), Some(16_384)),
+            Fit::Overflows {
+                tokens: 21_424,
+                window: 16_384
+            }
+        );
+        assert_eq!(
+            overflow_message(2, "local/tiny", 21_424, 16_384),
+            "Step 3 needs local/tiny (16K), but the conversation is 21K"
+        );
+    }
+
+    #[test]
+    fn a_conversation_well_inside_the_window_fits() {
+        assert_eq!(fits(Some(10_493), Some(98_304)), Fit::Fits);
+    }
+
+    /// The margin exists because the count comes from the *previous* model's
+    /// tokenizer, so a conversation close to the edge is treated as over it.
+    #[test]
+    fn the_margin_catches_a_near_miss() {
+        assert_eq!(fits(Some(8_000), Some(10_000)), Fit::Fits, "80% is fine");
+        assert!(
+            matches!(fits(Some(8_600), Some(10_000)), Fit::Overflows { .. }),
+            "86% is too close to call"
+        );
+    }
+
+    /// A missing figure is not evidence of overflow. Refusing on absent data
+    /// would block every chain whose statistics have not arrived yet.
+    #[test]
+    fn unknown_numbers_do_not_block() {
+        assert_eq!(fits(None, Some(4096)), Fit::Fits);
+        assert_eq!(fits(Some(99_999), None), Fit::Fits);
+        assert_eq!(fits(None, None), Fit::Fits);
+        assert_eq!(fits(Some(99_999), Some(0)), Fit::Fits);
+    }
+
+    /// A blocked chain still owns the chat: the step is still going into this
+    /// conversation once the user decides.
+    #[test]
+    fn a_blocked_run_is_still_active_and_can_be_forced() {
+        let mut r = run(&[("a", None), ("b", Some("x/y"))], RunMode::Automatic);
+        r.start();
+        r.on_settled(false);
+        let advance = r.block("too big");
+        assert_eq!(
+            advance,
+            Advance::Blocked {
+                step: 1,
+                reason: "too big".into()
+            }
+        );
+        assert!(r.is_active(), "a blocked chain still holds the chat");
+
+        // Forcing re-sends the same step, and does not ask again.
+        assert_eq!(r.force(), Advance::Send(1));
+        assert_eq!(*r.status(), Status::Running);
+    }
+
+    /// Stopping a blocked chain must end it like any other stop.
+    #[test]
+    fn a_blocked_run_can_be_abandoned() {
+        let mut r = run(&[("a", None)], RunMode::Automatic);
+        r.start();
+        r.block("too big");
+        r.stop();
+        assert!(!r.is_active());
     }
 
     #[test]

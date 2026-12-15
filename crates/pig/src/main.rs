@@ -135,6 +135,12 @@ struct Ui {
     /// Per project rather than per chat because a chain holds the chat it is
     /// posting into, and the project is what owns the child that carries it.
     chain_runs: Rc<RefCell<std::collections::HashMap<String, chain_run::ChainRun>>>,
+    /// A chain step waiting for fresh statistics before it is sent.
+    ///
+    /// Project to step index. The context check needs the token count as it
+    /// is *now*, and `get_session_stats` answers asynchronously, so the step
+    /// is parked here until it does.
+    chain_pending_check: Rc<RefCell<std::collections::HashMap<String, usize>>>,
     /// Messages typed while a chain held the chat, sent once it is done.
     ///
     /// Held rather than refused: a chain owns the conversation while it runs,
@@ -197,6 +203,8 @@ enum ChainAction {
     Continue,
     Retry,
     Skip,
+    /// Compact the conversation, then try the held step again.
+    Compact,
     Stop,
 }
 
@@ -2377,16 +2385,54 @@ impl Ui {
             return;
         }
 
+        // Compacting is not a chain transition: it changes the conversation
+        // and the same step is then checked again. `compact_chat` also asks
+        // for statistics, and that answer is what resumes the step.
+        if action == ChainAction::Compact {
+            let held = self
+                .chain_runs
+                .borrow()
+                .get(&project_id)
+                .map(|r| r.current_index());
+            let Some(index) = held else { return };
+            tracing::info!(project_id, index, "compacting before a held chain step");
+            self.chain_pending_check
+                .borrow_mut()
+                .insert(project_id.clone(), index);
+            // A refusal ("session too small") leaves the numbers unchanged,
+            // so the check simply holds the step again and says so once more.
+            self.compact_chat(&project_id);
+            return;
+        }
+
+        let blocked = self
+            .chain_runs
+            .borrow()
+            .get(&project_id)
+            .is_some_and(|r| matches!(r.status(), chain_run::Status::Blocked { .. }));
+
         let advance = self
             .chain_runs
             .borrow_mut()
             .get_mut(&project_id)
             .map(|run| match action {
+                // On a held step, Continue means "send it anyway". It must
+                // not re-run the check that held it, or it would loop.
+                ChainAction::Continue if blocked => run.force(),
                 ChainAction::Continue => run.resume(),
                 ChainAction::Retry => run.retry(),
                 ChainAction::Skip => run.skip(),
-                ChainAction::Stop => unreachable!("handled above"),
+                ChainAction::Compact | ChainAction::Stop => unreachable!("handled above"),
             });
+
+        // Forcing bypasses the check; everything else takes the ordinary
+        // path, which performs it.
+        if blocked && action == ChainAction::Continue {
+            if let Some(chain_run::Advance::Send(index)) = advance {
+                self.send_chain_step_now(&project_id, index);
+            }
+            return;
+        }
         if let Some(advance) = advance {
             self.apply_chain_advance(&project_id, advance);
         }
@@ -2427,6 +2473,18 @@ impl Ui {
                     ("Retry step".to_string(), "app.chain-retry".to_string()),
                     ("Skip step".to_string(), "app.chain-skip".to_string()),
                     ("Abandon".to_string(), "app.chain-stop".to_string()),
+                ],
+            ),
+            // Three real choices, and none of them taken on the user's
+            // behalf. Sending anyway produces an empty answer (measured);
+            // compacting summarises the very output the next step was
+            // written to build on. Only the user can weigh those.
+            chain_run::Status::Blocked { reason } => (
+                reason.clone(),
+                vec![
+                    ("Compact first".to_string(), "app.chain-compact".to_string()),
+                    ("Send anyway".to_string(), "app.chain-continue".to_string()),
+                    ("Stop".to_string(), "app.chain-stop".to_string()),
                 ],
             ),
             chain_run::Status::Finished | chain_run::Status::Stopped => {
@@ -2475,6 +2533,14 @@ impl Ui {
                 self.refresh_chain_bar(project_id);
                 self.release_chain_held(project_id);
             }
+            chain_run::Advance::Blocked { step, reason } => {
+                tracing::info!(project_id, step, %reason, "chain held: context too large");
+                self.push_chain_note(project_id, &reason);
+                self.window.present(&Presentation::Toast {
+                    message: format!("Chain held before step {}", step + 1),
+                });
+                self.refresh_chain_bar(project_id);
+            }
             chain_run::Advance::Failed { step, reason } => {
                 self.push_chain_note(
                     project_id,
@@ -2490,12 +2556,93 @@ impl Ui {
         }
     }
 
+    /// Hold a step until fresh statistics say whether its model can hold the
+    /// conversation.
+    ///
+    /// The check needs the token count *now*, and `get_session_stats` is
+    /// asynchronous, so the step waits for the answer rather than deciding on
+    /// the figure left over from the previous step — which is always smaller,
+    /// and would wave through exactly the step that does not fit.
+    ///
+    /// Only for a step that names a model. A step carrying on with the
+    /// current one cannot change what the window is, so there is nothing to
+    /// check and nothing to wait for.
+    fn send_chain_step(&self, project_id: &str, index: usize) {
+        let model = self
+            .chain_runs
+            .borrow()
+            .get(project_id)
+            .and_then(|r| r.step(index).and_then(|s| s.model.clone()));
+
+        let Some(model) = model else {
+            self.send_chain_step_now(project_id, index);
+            return;
+        };
+        // A window PiG does not know is not evidence of anything, so the step
+        // goes out rather than waiting for an answer that will not come.
+        if self.model_window(&model).is_none() {
+            self.send_chain_step_now(project_id, index);
+            return;
+        }
+
+        self.chain_pending_check
+            .borrow_mut()
+            .insert(project_id.to_string(), index);
+        self.refresh_usage(project_id);
+    }
+
+    /// The declared context window of a `provider/model`, if PiG knows it.
+    fn model_window(&self, qualified: &str) -> Option<u64> {
+        self.picker
+            .borrow()
+            .models()
+            .iter()
+            .find(|m| format!("{}/{}", m.provider, m.id) == qualified)
+            .and_then(|m| m.context_window)
+    }
+
+    /// Fresh statistics arrived: decide whether the held step can go.
+    ///
+    /// `tokens` is passed in rather than read from `self.usage`, which only
+    /// holds the *focused* project's figures — a chain running in a project
+    /// the user is not looking at would otherwise be judged on another
+    /// conversation's size, or on nothing at all.
+    fn chain_context_check(&self, project_id: &str, tokens: Option<u64>) {
+        let Some(index) = self.chain_pending_check.borrow_mut().remove(project_id) else {
+            return;
+        };
+        let model = self
+            .chain_runs
+            .borrow()
+            .get(project_id)
+            .and_then(|r| r.step(index).and_then(|s| s.model.clone()));
+        let Some(model) = model else {
+            self.send_chain_step_now(project_id, index);
+            return;
+        };
+
+        match chain_run::fits(tokens, self.model_window(&model)) {
+            chain_run::Fit::Fits => self.send_chain_step_now(project_id, index),
+            chain_run::Fit::Overflows { tokens, window } => {
+                let reason = chain_run::overflow_message(index, &model, tokens, window);
+                let advance = self
+                    .chain_runs
+                    .borrow_mut()
+                    .get_mut(project_id)
+                    .map(|r| r.block(reason));
+                if let Some(advance) = advance {
+                    self.apply_chain_advance(project_id, advance);
+                }
+            }
+        }
+    }
+
     /// Send one step: its model first, then its prompt, in one sequence.
     ///
     /// One sequence rather than two sends, because `send_sequence` waits for
     /// each response before the next. A prompt sent alongside `set_model`
     /// would race it and could run on the previous model.
-    fn send_chain_step(&self, project_id: &str, index: usize) {
+    fn send_chain_step_now(&self, project_id: &str, index: usize) {
         let Some((prompt, model, label, chat)) =
             self.chain_runs.borrow().get(project_id).and_then(|r| {
                 r.step(index).map(|s| {
@@ -5010,6 +5157,7 @@ fn activate(
         pending_commands: Rc::new(RefCell::new(Default::default())),
         chains: Rc::new(RefCell::new(chains)),
         chain_runs: Rc::new(RefCell::new(Default::default())),
+        chain_pending_check: Rc::new(RefCell::new(Default::default())),
         chain_held: Rc::new(RefCell::new(Default::default())),
         background: Rc::new(RefCell::new(Default::default())),
         local_queue: Rc::new(RefCell::new(Default::default())),
@@ -5439,6 +5587,7 @@ fn activate(
         ("chain-continue", ChainAction::Continue),
         ("chain-retry", ChainAction::Retry),
         ("chain-skip", ChainAction::Skip),
+        ("chain-compact", ChainAction::Compact),
         ("chain-stop", ChainAction::Stop),
     ] {
         let item = gtk::gio::SimpleAction::new(name, None);
@@ -8208,6 +8357,50 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 Err(error) => eprintln!("SELFTEST: chain reload failed: {error}"),
             }
 
+            // The context guard, driven through the real bar. Measured
+            // against pi 1.9.1: a step whose model cannot hold the
+            // conversation is accepted in full and answers with an empty
+            // message, so this is the only thing standing between a chain and
+            // a step that silently produces nothing.
+            {
+                use chain_run::fits;
+                eprintln!(
+                    "SELFTEST: chain fit over={:?} under={:?} unknown={:?}",
+                    fits(Some(21_424), Some(16_384)),
+                    fits(Some(10_493), Some(98_304)),
+                    fits(None, Some(16_384)),
+                );
+
+                let mut run = chain_run::ChainRun::new(&chain, Some("s".into()));
+                run.start();
+                let advance =
+                    run.block(chain_run::overflow_message(1, "local/tiny", 21_424, 16_384));
+                ui.chain_runs.borrow_mut().insert(project.id.clone(), run);
+                ui.apply_chain_advance(&project.id, advance);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: chain blocked bar={:?} active={}",
+                    ui.sessions
+                        .get(&project.id)
+                        .and_then(|s| s.view.chain_bar()),
+                    ui.chain_is_active(&project.id),
+                );
+                // Abandoning a held chain must end it like any other stop.
+                ui.chain_action(ChainAction::Stop);
+                for _ in 0..5 {
+                    tick().await;
+                }
+                eprintln!(
+                    "SELFTEST: chain blocked cleared={} bar={:?}",
+                    !ui.chain_is_active(&project.id),
+                    ui.sessions
+                        .get(&project.id)
+                        .and_then(|s| s.view.chain_bar()),
+                );
+            }
+
             let session = ui.sessions.get_or_create(&project.id);
             let before = session.conversation.borrow().turns().len();
             ui.start_chain(&project.id, "01SELFTESTCHAIN");
@@ -9268,10 +9461,14 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                             cost = summary.cost,
                             "session stats"
                         );
+                        let context_tokens = summary.context.map(|c| c.tokens);
                         if ui.is_current(&project_id) {
                             *ui.usage.borrow_mut() = Some(summary);
                             ui.refresh_details(&project_id);
                         }
+                        // A chain step may be parked waiting for exactly
+                        // this answer.
+                        ui.chain_context_check(&project_id, context_tokens);
                     }
                     Err(e) => tracing::error!(error = %e, "cannot decode session stats"),
                 }

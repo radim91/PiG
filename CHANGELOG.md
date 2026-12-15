@@ -20,6 +20,11 @@ each decision lives in `AGENTS.md` and in the commit that made it.
   Abandon. Review mode pauses after every step instead of running on.
 - Anything typed while a chain is running is held and sent once it
   finishes, rather than landing between two steps.
+- A step whose model cannot hold the conversation is **held before it is
+  sent**, naming both numbers, and offers Compact first / Send anyway /
+  Stop. Measured against pi 1.9.1: such a step is otherwise accepted in
+  full and answers with an empty message while reporting success, so the
+  next step would build on an answer that does not exist.
 
 ### Menus
 

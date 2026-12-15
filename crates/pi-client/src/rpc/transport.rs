@@ -281,6 +281,26 @@ impl Transport {
                 .lock()
                 .expect("pending map poisoned")
                 .remove(&id);
+            // A write that fails because the pipe is gone *is* a
+            // disconnection, and callers branch on `Disconnected`. Reporting
+            // it as a raw I/O error made one event look like two different
+            // failures depending on which side lost the race: a child that
+            // exits before the write gives `BrokenPipe`, one that exits after
+            // it gives `Disconnected`. That is also why the test for this
+            // failed intermittently rather than never.
+            if matches!(
+                &err,
+                TransportError::Io(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected
+                    )
+            ) {
+                return Err(TransportError::Disconnected {
+                    command: command.type_name().to_string(),
+                    id,
+                });
+            }
             return Err(err);
         }
 

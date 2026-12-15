@@ -1221,11 +1221,53 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   registry and never inside a project. Entries carry a ULID independent of the
   name, so renaming orphans nothing.
 
-  Accepted limits: context grows with every step, so a step whose model has a
-  smaller window than the accumulated conversation is the real failure case rather
-  than the switch (gemma 32K, qwen 98K, haiku 200K on this machine); cost is
-  unbounded by design, since the user chooses the models; and a chain is only as
-  good as its prompts, which PiG cannot judge and must not try to.
+  **A step whose model cannot hold the conversation is held, not sent**
+  (`chain_run::fits`). Context grows with every step, so this — not the switch —
+  is the real failure case, and pi does nothing about it.
+
+  **Measured against pi 1.9.1**, with a throwaway `HOME` and a `models.json`
+  declaring the same local server twice, once with a deliberately small window.
+  With 21,424 tokens of conversation against a 16,384 window:
+
+  | step | result |
+  |---|---|
+  | `set_model` to the small model | `success: true` |
+  | `get_session_stats` after it | `percent: 130.76` |
+  | `prompt` | `success: true` |
+  | `message_end` | `stopReason: length`, **empty text** |
+  | `agent_settled` | `aborted: false` |
+
+  No `compaction_start`, no error, nothing on stderr. So the run *looks* like a
+  success and produces nothing, and the next step would build on an answer that
+  does not exist — which is exactly the outcome a chain must not reach silently.
+  Verified against a control on the same model with a small conversation, which
+  answered normally, so the window is the cause rather than the model. (The
+  control earned its place: the first attempt used `maxTokens` equal to the
+  window, which produces the same empty-and-`length` result on a *fresh*
+  session and would have been read as proof of something it did not show.)
+
+  So the step is held before it is sent, and the bar offers **Compact first**,
+  **Send anyway** and **Stop**. None of the three is taken on the user's behalf:
+  sending produces nothing, and compaction summarises the very output the next
+  step was written to build on. Only the user can weigh that.
+
+  The check runs on **fresh** statistics. `get_session_stats` is asynchronous, so
+  the step waits for the answer rather than deciding on the figure left over from
+  the previous step — which is always smaller, and would wave through precisely
+  the step that does not fit. It is passed the token count directly rather than
+  reading `self.usage`, which holds only the *focused* project's figures.
+
+  The threshold is 85% of the window, not 100%: the token count comes from the
+  tokenizer of the model that just ran, and the next model counts the same text
+  differently. The margin is for that error. An unknown count or an unknown
+  window means *fits* — a missing figure is not evidence of overflow, and
+  refusing on absent data would block every chain whose statistics have not
+  arrived. A step that names no model is never checked, since it cannot change
+  what the window is.
+
+  Accepted limits that remain: cost is unbounded by design, since the user
+  chooses the models; and a chain is only as good as its prompts, which PiG
+  cannot judge and must not try to.
 
 - **Token usage statistics**: per chat and per project, from `get_session_stats` and message usage.
 - **Usage statistics**: aggregated across every session on disk, from the primary menu
@@ -1862,6 +1904,14 @@ during a run still ending it (`agent_settled { aborted: true }`, 0.05s later).
   wrapping it in an outer mutex reintroduces head-of-line blocking and makes
   `abort_bash` unreachable, since the lock holder is the `bash` it exists to interrupt
   (measured: the abort waited out the command's full 20s).
+- A write that fails because the child's pipe is gone is reported as
+  `Disconnected`, not as a raw `Io(BrokenPipe)`. Callers branch on
+  `Disconnected`, and the two outcomes are the same event seen from either side
+  of a race: a child that exits *before* the write gives `BrokenPipe`, one that
+  exits *after* it gives `Disconnected`. Leaving both made
+  `pending_request_errors_when_child_exits` fail intermittently rather than
+  never — which is what a timing-dependent error type looks like from the
+  outside.
 - Errors from Pi (`success: false`, process exit, malformed record) surface as user-visible,
   actionable messages — never a silent swallow. See Error handling & logging for the
   mechanism (event bus, severity mapping).
