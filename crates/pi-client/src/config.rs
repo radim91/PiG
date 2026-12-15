@@ -234,6 +234,16 @@ pub struct State {
     /// Keyed by project id (ULID), not path, so renames do not orphan entries.
     #[serde(default)]
     pub projects: BTreeMap<String, ProjectState>,
+    /// `provider/model` ids the last connected child reported.
+    ///
+    /// Volatile and advisory, which is why it lives here rather than in
+    /// configuration: it exists so the chain editor can offer a model list
+    /// before any project is connected. `get_available_models` is answered by
+    /// a running child, so with no child the list is empty and the editor
+    /// silently offers one option — which reads as broken rather than as
+    /// not-yet-known.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_models: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -499,6 +509,7 @@ level = "info"
                 maximized: true,
             },
             projects: BTreeMap::new(),
+            known_models: vec!["anthropic/haiku".into()],
         };
         state.projects.insert(
             "01JA3ZXG3VQ8K4N7R2E9P6H1YB".into(),

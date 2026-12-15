@@ -369,8 +369,10 @@ with the Pi terminal, so it is edited surgically and never rewritten wholesale.
   chains). User-global like the registry: a chain is a recipe, not a property of
   one repository.
 - `$XDG_STATE_HOME/pig/` — logs (`pig.log`) and `state.toml` (volatile UI state: window
-  geometry, per-project last-opened chat, scroll position — things that change far more
-  often than settings and aren't "configuration").
+  geometry, per-project last-opened chat, scroll position, and `known_models` — the
+  model list the last connected child reported, cached so the chain editor can offer
+  one before any project is connected — things that change far more often than
+  settings and aren't "configuration").
 
 All three files are TOML and carry a top-level `schema_version` integer for future
 migrations. A project is simply a registered directory plus this metadata. PiG writes no
@@ -1174,6 +1176,29 @@ would otherwise leave the view somewhere the stored value no longer reaches.
   machine with different providers. A model the chain already names is offered by
   the editor even when it is missing here, or opening the editor on the wrong
   machine would silently rewrite the step.
+
+  **The editor's model list does not depend on a child being connected**
+  (`model_check::offer_models`). Reported as "I cannot pick a model for the
+  step": a chain is written from the primary menu, which is reachable with no
+  project open, while `get_available_models` is answered by a *running child* —
+  so until one connects the list is empty and the dropdown offers its single
+  "Keep the current model" entry, which reads as broken rather than as an answer
+  that has not arrived.
+
+  Three sources, in order. A connected child's list is authoritative and nothing
+  is merged into it. Failing that, the list the last connected child reported,
+  kept in `state.toml` as `known_models` — the only source that can name pi's
+  **built-in** models, since those never appear in `models.json`, so the file
+  alone would offer the local providers and silently omit every Anthropic one.
+  Failing that, `models.json` itself, which covers a fresh install where nothing
+  has connected yet.
+
+  `known_models` is written only when the answer has something in it: an empty
+  list would otherwise erase a good one, and "the child has not said yet" is not
+  evidence that the models are gone. It lives in `state.toml` rather than in
+  configuration because it is a cache of something observed, not a setting. An
+  unreadable `models.json` contributes nothing rather than an empty list
+  presented as fact.
 
   **Models are checked before step 1**, not when the step is reached: pi answers a
   missing model by exiting at startup, so discovering it three steps in means the

@@ -678,15 +678,11 @@ impl Ui {
 
     /// Open the editor on one chain, saving it when the user saves.
     fn edit_chain(&self, chain: pi_client::chain::Chain) {
-        // What pi will actually accept, so a step cannot be pointed at a
-        // model that does not resolve.
-        let models: Vec<String> = self
-            .picker
-            .borrow()
-            .models()
-            .iter()
-            .map(|m| format!("{}/{}", m.provider, m.id))
-            .collect();
+        // What pi will accept, when a child is connected to say so; what it
+        // last said, or what `models.json` declares, when none is. A chain is
+        // written from the primary menu with no project open, so an empty
+        // list here is the ordinary case rather than the exception.
+        let models = self.offerable_models();
         let ui = self.clone();
         ui::chain_dialog::present_editor(&self.window.window, &chain, &models, move |edited| {
             ui.chains.borrow_mut().put(edited);
@@ -911,6 +907,71 @@ impl Ui {
         if let Err(e) = state.save(&file) {
             tracing::error!(error = %e, "failed to persist the chat scroll position");
         }
+    }
+
+    /// Remember what a connected child offers, for when none is connected.
+    ///
+    /// The chain editor is reached from the primary menu with no project
+    /// open, and `get_available_models` is answered by a running child — so
+    /// without this the step's model list is empty and the dropdown offers a
+    /// single option, which reads as broken rather than as not-yet-known.
+    ///
+    /// Written only when the list has something in it: an empty answer would
+    /// otherwise erase a good list, and "the child has not told us yet" is
+    /// not evidence that the models are gone.
+    fn remember_models(&self, models: &[pi_client::rpc::Model]) {
+        if models.is_empty() {
+            return;
+        }
+        let known: Vec<String> = models
+            .iter()
+            .map(|m| format!("{}/{}", m.provider, m.id))
+            .collect();
+
+        let file = self.paths.state_file();
+        let mut state = State::load(&file).unwrap_or_default();
+        if state.known_models == known {
+            return;
+        }
+        state.known_models = known;
+        if let Err(e) = state.save(&file) {
+            tracing::error!(error = %e, "failed to remember the model list");
+        }
+    }
+
+    /// Every `provider/model` the chain editor can offer right now.
+    fn offerable_models(&self) -> Vec<String> {
+        let live: Vec<String> = self
+            .picker
+            .borrow()
+            .models()
+            .iter()
+            .map(|m| format!("{}/{}", m.provider, m.id))
+            .collect();
+        if !live.is_empty() {
+            return live;
+        }
+
+        let remembered = State::load(&self.paths.state_file())
+            .map(|s| s.known_models)
+            .unwrap_or_default();
+
+        // An unreadable `models.json` contributes nothing rather than an
+        // empty list presented as fact: not being able to read the file is
+        // not evidence that it declares no models.
+        let from_file: Vec<String> = pi_client::project::providers::models_file()
+            .and_then(|path| pi_client::project::providers::read(&path).ok())
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|p| {
+                p.models
+                    .iter()
+                    .map(move |m| format!("{}/{}", p.id, m.id))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+
+        model_check::offer_models(&live, &remembered, &from_file)
     }
 
     /// Keep an unfinished message for the chat being left.
@@ -8357,6 +8418,19 @@ fn run_selftest(app: &adw::Application, ui: Ui) {
                 Err(error) => eprintln!("SELFTEST: chain reload failed: {error}"),
             }
 
+            // A chain is written from the primary menu with no project open,
+            // and the model list is answered by a running child. Reported:
+            // picking a model for a step was impossible until a project had
+            // connected, which looks like a broken dropdown.
+            {
+                let live = ui.picker.borrow().models().len();
+                ui.picker.borrow_mut().set_models(Vec::new());
+                eprintln!(
+                    "SELFTEST: chain models live={live} without_child={}",
+                    ui.offerable_models().len()
+                );
+            }
+
             // The context guard, driven through the real bar. Measured
             // against pi 1.9.1: a step whose model cannot hold the
             // conversation is accepted in full and answers with an empty
@@ -9480,6 +9554,7 @@ fn handle_ui_message(message: UiMessage, ui: &Ui) {
                 ) {
                     Ok(models) => {
                         tracing::debug!(count = models.len(), "models available");
+                        ui.remember_models(&models);
                         ui.picker.borrow_mut().set_models(models);
                         ui.refresh_model_controls(&project_id);
                     }

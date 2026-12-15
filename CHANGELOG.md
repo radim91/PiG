@@ -20,6 +20,9 @@ each decision lives in `AGENTS.md` and in the commit that made it.
   Abandon. Review mode pauses after every step instead of running on.
 - Anything typed while a chain is running is held and sent once it
   finishes, rather than landing between two steps.
+- The chain editor offers a model list even with no project connected.
+  It used to come only from a running child, so composing a chain before
+  opening a project left one unusable "Keep the current model" entry.
 - A step whose model cannot hold the conversation is **held before it is
   sent**, naming both numbers, and offers Compact first / Send anyway /
   Stop. Measured against pi 1.9.1: such a step is otherwise accepted in

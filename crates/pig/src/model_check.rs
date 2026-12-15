@@ -22,6 +22,39 @@
 /// that runs every time a project starts.
 pub const BUILTIN_PROVIDERS: &[&str] = &["anthropic", "openai", "google", "xai", "groq"];
 
+/// The `provider/model` ids to offer when choosing a model for a chain step.
+///
+/// `live` is what a connected child reported, and is authoritative when it
+/// has anything in it. The rest exist because a chain is written from the
+/// primary menu, which is reachable with **no project open at all** — and
+/// `get_available_models` is answered by a running child, so until one
+/// connects the list is empty and the editor offers a single option. That
+/// looks like a broken dropdown rather than like an answer that has not
+/// arrived.
+///
+/// `remembered` is what the last connected child reported, kept in
+/// `state.toml`. It is the only source that can name pi's **built-in**
+/// models: those never appear in `models.json`, so the file alone would
+/// offer local providers and silently omit every Anthropic model.
+///
+/// `from_file` is `models.json`, which covers a fresh install where nothing
+/// has connected yet and nothing is remembered.
+///
+/// Order is preserved and duplicates are dropped, so a model named by two
+/// sources appears once, where the more trustworthy source put it.
+pub fn offer_models(live: &[String], remembered: &[String], from_file: &[String]) -> Vec<String> {
+    if !live.is_empty() {
+        return live.to_vec();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for id in remembered.iter().chain(from_file) {
+        if !out.iter().any(|existing| existing == id) {
+            out.push(id.clone());
+        }
+    }
+    out
+}
+
 /// What to spawn a project with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelChoice {
@@ -95,6 +128,53 @@ mod tests {
 
     fn custom() -> Vec<String> {
         vec!["einfra".into(), "llamacpp-qwen4-35b".into()]
+    }
+
+    #[test]
+    fn a_connected_child_decides_the_offered_list() {
+        let live = vec!["anthropic/haiku".to_string(), "local/qwen".to_string()];
+        assert_eq!(
+            offer_models(&live, &["stale/model".into()], &["other/model".into()]),
+            live,
+            "a live list is authoritative and nothing is merged into it"
+        );
+    }
+
+    /// The case this exists for: the chain editor opened with no project
+    /// connected. Without a fallback the dropdown offers one option and
+    /// reads as broken rather than as not-yet-known.
+    #[test]
+    fn with_no_child_the_remembered_list_is_offered() {
+        let remembered = vec!["anthropic/haiku".to_string(), "local/qwen".to_string()];
+        assert_eq!(offer_models(&[], &remembered, &[]), remembered);
+    }
+
+    /// `models.json` never contains pi's built-in providers, so the file
+    /// alone would offer the local models and silently omit every Anthropic
+    /// one. The remembered list is what can name them.
+    #[test]
+    fn the_file_fills_in_what_was_never_remembered() {
+        let remembered = vec!["anthropic/haiku".to_string()];
+        let from_file = vec!["local/qwen".to_string(), "anthropic/haiku".to_string()];
+        assert_eq!(
+            offer_models(&[], &remembered, &from_file),
+            vec!["anthropic/haiku", "local/qwen"],
+            "remembered first, file adds what it does not have, no duplicates"
+        );
+    }
+
+    /// A fresh install: nothing connected yet and nothing remembered.
+    #[test]
+    fn the_file_alone_is_better_than_nothing() {
+        let from_file = vec!["local/qwen".to_string()];
+        assert_eq!(offer_models(&[], &[], &from_file), from_file);
+    }
+
+    /// Unreadable or absent sources offer nothing rather than a wrong
+    /// something; the editor still shows "Keep the current model".
+    #[test]
+    fn no_sources_offer_nothing() {
+        assert!(offer_models(&[], &[], &[]).is_empty());
     }
 
     #[test]
